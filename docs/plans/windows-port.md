@@ -421,6 +421,24 @@ Read from the tower's firmware on 2026-11-27; the round trip has not been tried.
 - If this loop proves clumsy, the fallback is a Claude Code session on Windows itself,
   starting from this file.
 
+### What is already on the tower's Windows disk
+
+Read from the Windows partition mounted read-only in Linux, 2026-11-28. Nothing was run.
+
+- **FTDI's D3XX kernel driver is installed, version 1.3.0.10** (`FTDIBUS3.sys`, driver date
+  2024-03-27, installed 2024-11-25): the minimum this plan asks for, so not the one that
+  reorders. An installer for 1.3.0.8 lies in a `plugin-GUI` source checkout under a
+  user's Documents; it is not what is installed, and is not to be run.
+- **Open Ephys GUI 0.6.7** in `C:\Program Files\Open Ephys`, with its board plugin's
+  files in `C:\ProgramData\Open Ephys\shared-api8`: `liboni.dll` and
+  `libonidriver_ft600.dll` (2024-09-26). That driver DLL imports no `FTD3XX.dll`: FTDI's
+  library is linked into it. So there is no `FTD3XX.dll` on the disk, and building our
+  own driver needs FTDI's static library or their DLL fetched from FTDI. Whether Open
+  Ephys's DLL would load under dimna's liboni (same driver interface version or not) is
+  a thing to check, not assumed.
+- Present: Bitvise SSH Server, Git, Visual Studio (2015 and a later one), Windows Kits,
+  the Vulkan runtime, an NVIDIA driver, Anaconda. Not seen: Zig.
+
 ### First things to do on Windows
 
 1. `dimna-headless.exe --sim --record` into a test folder for a minute; Ctrl-C; check it
