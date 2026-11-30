@@ -3,7 +3,8 @@
 //! `Presented`) and the choice of this system's backend, at compile time: `Window` is the
 //! backend's own, so a caller calls the backend's functions directly; there is no indirect
 //! call. Linux: `window_wayland.zig` (a Wayland xdg_toplevel). macOS: `window_appkit.zig`
-//! (an AppKit window with a CAMetalLayer view, through `appkit_shim.m`).
+//! (an AppKit window with a CAMetalLayer view, through `appkit_shim.m`). Windows:
+//! `window_win32.zig` (a Win32 window).
 //!
 //! What a backend's `Window` must keep, because the callers rely on it (main.zig,
 //! control.zig, tiles.zig; display.zig, notes.zig and script.zig read `Input`):
@@ -59,6 +60,7 @@ const builtin = @import("builtin");
 const backend = switch (builtin.os.tag) {
     .linux => @import("window_wayland.zig"),
     .macos => @import("window_appkit.zig"),
+    .windows => @import("window_win32.zig"),
     else => @compileError("dimna has no window backend for this system yet"),
 };
 pub const Window = backend.Window;
@@ -69,8 +71,9 @@ pub const alert = if (@hasDecl(backend, "alert")) backend.alert else {};
 /// returns what `body` returns (its status, or its error). main.zig runs the display's
 /// work in it: its window, the loop and the teardown.
 ///
-/// Linux (`window_wayland.zig`): calls `body` on the calling thread, the process's main
-/// thread, and returns its result; nothing else. Each window has its own connection there,
+/// Linux (`window_wayland.zig`) and Windows (`window_win32.zig`): calls `body` on the
+/// calling thread, the process's main thread, and returns its result; nothing else. Each
+/// window has its own connection there (on Windows: belongs to the thread that made it),
 /// so the control window's and the tiles' threads make theirs themselves. Both functions
 /// and the call of `body` are inlined, so `body` is compiled into its caller as when it
 /// was written there (main.zig's `main` is the code it was before `runDisplay` was cut

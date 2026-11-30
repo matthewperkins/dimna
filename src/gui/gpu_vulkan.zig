@@ -1,13 +1,19 @@
-//! Vulkan for the trace window: instance and device on a Wayland surface, the swapchain, a
-//! ring of sample history that the GPU reads directly, and the pipeline that draws traces
-//! from it (`shaders/traces.vert`). The Linux backend of `gpu.zig`, which declares the
-//! types used here and says what a backend must offer.
+//! Vulkan for the trace window: instance and device on the window's surface (Wayland on
+//! Linux, Win32 on Windows), the swapchain, a ring of sample history that the GPU reads
+//! directly, and the pipeline that draws traces from it (`shaders/traces.vert`). The Linux
+//! and Windows backend of `gpu.zig`, which declares the types used here and says what a
+//! backend must offer.
+//!
+//! What is Windows's own here (the surface, its instance extension, how the Vulkan library
+//! is found, a window with no size) was written and compiled on Linux and has **not yet
+//! run on Windows** (docs/plans/windows-port.md).
 //!
 //! Only new samples cross to the GPU: each block is written once into the history ring
 //! (mapped memory, device-local when the driver offers it). Everything per pixel (min/max
 //! per column, scaling, layout) happens in the vertex shader.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vk = @import("vulkan");
 const font = @import("font.zig");
 const theme = @import("theme.zig");
@@ -28,10 +34,42 @@ const column_region = gpu.column_region;
 const max_rows = gpu.max_rows;
 const max_gain_panels = gpu.max_gain_panels;
 
+const windows = builtin.os.tag == .windows;
+
+/// Linux: the system's libvulkan, linked.
 extern fn vkGetInstanceProcAddr(instance: ?vk.Instance, name: [*:0]const u8) vk.PfnVoidFunction;
 
-/// Where frames go: a Wayland surface, which the compositor shows.
-pub const Target = struct { display: *anyopaque, surface: *anyopaque };
+/// Windows: `vulkan-1.dll`, which the graphics driver's installer puts in the system's
+/// folder, loaded when the first renderer is made and kept for the life of the process.
+/// Nothing is linked, so the program starts (and can say why it cannot draw) on a machine
+/// without Vulkan.
+const vulkan_dll = struct {
+    const GetInstanceProcAddr = vk.PfnGetInstanceProcAddr;
+
+    extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn GetProcAddress(module: *anyopaque, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+
+    var loaded: std.atomic.Value(?GetInstanceProcAddr) = .init(null);
+
+    fn getInstanceProcAddr() !GetInstanceProcAddr {
+        if (loaded.load(.acquire)) |f| return f;
+        // A second thread here loads the same library again, which only counts it twice.
+        const dll = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("vulkan-1.dll")) orelse {
+            log.err("vulkan-1.dll was not found: the graphics driver's Vulkan support is not installed", .{});
+            return error.NoVulkan;
+        };
+        const f: GetInstanceProcAddr = @ptrCast(GetProcAddress(dll, "vkGetInstanceProcAddr") orelse return error.NoVulkan);
+        loaded.store(f, .release);
+        return f;
+    }
+};
+
+/// Where frames go: the window's surface. Linux: a Wayland surface on its connection, which
+/// the compositor shows. Windows: a window of this program.
+pub const Target = if (windows)
+    struct { hinstance: *anyopaque, hwnd: *anyopaque }
+else
+    struct { display: *anyopaque, surface: *anyopaque };
 
 /// The trace colours (`theme.trace`, 12 floats) follow `TraceParams` in the push constants.
 const Palette = extern struct {
@@ -160,7 +198,7 @@ pub const Gpu = struct {
     /// own (it must outlive this one). A second window needs this: with two instances in
     /// one process, NVIDIA's driver crashed in the first once the second was destroyed.
     pub fn init(gpa: std.mem.Allocator, target: Target, mode: PresentMode, share: ?*const Gpu) !Gpu {
-        const vkb = vk.BaseWrapper.load(vkGetInstanceProcAddr);
+        const vkb = if (windows) vk.BaseWrapper.load(try vulkan_dll.getInstanceProcAddr()) else vk.BaseWrapper.load(vkGetInstanceProcAddr);
         const instance_handle = if (share) |s| s.instance.handle else try createInstance(vkb);
         const vki = if (share) |s| s.vki else try gpa.create(vk.InstanceWrapper);
         errdefer if (share == null) gpa.destroy(vki);
@@ -171,10 +209,10 @@ pub const Gpu = struct {
         const pdevs = try instance.enumeratePhysicalDevicesAlloc(gpa);
         defer gpa.free(pdevs);
 
-        const surface = try instance.createWaylandSurfaceKHR(
-            &.{ .display = @ptrCast(target.display), .surface = @ptrCast(target.surface) },
-            null,
-        );
+        const surface = if (windows)
+            try instance.createWin32SurfaceKHR(&.{ .hinstance = @ptrCast(target.hinstance), .hwnd = @ptrCast(target.hwnd) }, null)
+        else
+            try instance.createWaylandSurfaceKHR(&.{ .display = @ptrCast(target.display), .surface = @ptrCast(target.surface) }, null);
         errdefer instance.destroySurfaceKHR(surface, null);
 
         const pdev, const chosen_family = try pickDevice(gpa, instance, pdevs, surface);
@@ -214,7 +252,7 @@ pub const Gpu = struct {
     }
 
     fn createInstance(vkb: vk.BaseWrapper) !vk.Instance {
-        const instance_exts = [_][*:0]const u8{ "VK_KHR_surface", "VK_KHR_wayland_surface" };
+        const instance_exts = [_][*:0]const u8{ "VK_KHR_surface", if (windows) "VK_KHR_win32_surface" else "VK_KHR_wayland_surface" };
         return vkb.createInstance(&.{
             .p_application_info = &.{
                 .p_application_name = "dimna",
@@ -1049,11 +1087,21 @@ pub const Gpu = struct {
         try dev.deviceWaitIdle();
         self.destroySwapchainViews();
         const caps = try self.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(self.pdev, self.surface);
-        // On Wayland the surface has no size of its own: the swapchain defines it.
-        self.extent = if (caps.current_extent.width != 0xFFFF_FFFF) caps.current_extent else .{
+        // On Wayland the surface has no size of its own: the swapchain defines it. On
+        // Windows it is the window's, and nothing while the window is minimised.
+        const extent: vk.Extent2D = if (caps.current_extent.width != 0xFFFF_FFFF) caps.current_extent else .{
             .width = std.math.clamp(width, caps.min_image_extent.width, caps.max_image_extent.width),
             .height = std.math.clamp(height, caps.min_image_extent.height, caps.max_image_extent.height),
         };
+        if (extent.width == 0 or extent.height == 0) {
+            // No swapchain can be made for it: there is none (`unsized`) until a `resize`
+            // finds a size again, and `draw` says `.busy` meanwhile. `pixelSize` stays the
+            // last one, so what is laid out to it meanwhile has a size to work with.
+            if (self.swapchain != .null) dev.destroySwapchainKHR(self.swapchain, null);
+            self.swapchain = .null;
+            return;
+        }
+        self.extent = extent;
         var count = @max(caps.min_image_count + 1, 3);
         if (caps.max_image_count > 0) count = @min(count, caps.max_image_count);
         const old = self.swapchain;
@@ -1104,7 +1152,8 @@ pub const Gpu = struct {
         }
     }
 
-    /// No swapchain yet: `resize` has not been called (nothing can be drawn).
+    /// No swapchain: `resize` has not been called, or found a window with no size
+    /// (nothing can be drawn).
     pub fn unsized(self: *const Gpu) bool {
         return self.swapchain == .null;
     }
@@ -1137,6 +1186,7 @@ pub const Gpu = struct {
         comptime before_present: fn (@TypeOf(context)) void,
     ) !DrawResult {
         const dev = self.dev;
+        if (self.swapchain == .null) return .busy;
         _ = try dev.waitForFences(&[_]vk.Fence{self.in_flight}, .true, std.math.maxInt(u64));
         // Glyphs drawn on demand since the last frame: their rows, kept until copied.
         if (self.text_font) |f| if (f.takeDirty()) |d| {

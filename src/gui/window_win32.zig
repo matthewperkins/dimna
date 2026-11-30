@@ -1,0 +1,745 @@
+//! One Win32 window, with the input and timing the trace display needs. The Windows backend
+//! of `window.zig`, which declares the types used here and says what a backend must keep.
+//! The system's declarations are its headers', translated by the build (`win32.h`).
+//!
+//! Written and compiled on Linux for `x86_64-windows`; **not yet run on Windows**
+//! (docs/plans/windows-port.md). What is assumed and not seen is marked "to check".
+//!
+//! A window belongs to the thread that made it: `init`, `pump` and `deinit` are called on
+//! one thread, and the window's messages are handled inside its `pump`. Three windows on
+//! three threads need nothing shared but the window class.
+//!
+//! What differs from the Wayland backend, and what the callers see of it:
+//!
+//! - **Sizes are pixels.** The process declares itself aware of each monitor's scale, so
+//!   `width`, `height` and the pointer are in the pixels Vulkan draws; the first size is
+//!   1280 x 800 at 100 % and grows with the system's scale.
+//! - **`frame_ready` and the presentation times are worked out, not reported.** Windows
+//!   has no frame callback and tells a Vulkan swapchain nothing about when a frame reached
+//!   the screen. This backend reads the time of a refresh and the refresh period from the
+//!   compositor (`DwmGetCompositionTimingInfo`, on the performance counter, which is the
+//!   clock `nowNs` reads) and takes each frame as shown at the first refresh after it was
+//!   handed over. That is right for a frame the screen takes directly at a refresh, a
+//!   refresh early for one the compositor puts together first (a window that is not
+//!   fullscreen), and up to a refresh late for one shown at once with tearing. So the
+//!   latency read-out is an estimate here until it is checked against a photodiode, and
+//!   the log says so once. To check: that the compositor's timing is that of the monitor
+//!   the window is on (it is believed to be the primary monitor's).
+//! - **While the user drags the window's edge or title bar**, Windows runs a loop of its
+//!   own inside `pump`, which does not return until the button is let go: the display
+//!   stands still for that long. Acquisition and recording are on other threads.
+//! - **Pinch** is not read: `Input.pinch` stays 1. A precision touchpad's two-finger scroll
+//!   arrives as wheel messages and works.
+//! - **Monitors** are named as Windows names them, without the `\\.\` in front:
+//!   `DISPLAY1`, `DISPLAY2`. Fullscreen is a window without a frame that covers the
+//!   monitor, which is what lets the graphics driver hand its frames to the screen
+//!   directly.
+//! - **A logoff or a shutdown** sets `closed`, as the user closing the window does, and
+//!   asks Windows to wait until the program has ended. To check: that Windows does go on
+//!   by itself once it has.
+//! - `app_id` has no meaning here (a program may place its own windows).
+
+const std = @import("std");
+const w = @import("win32");
+const os = @import("dimna").os;
+const log = std.log.scoped(.window);
+
+// What every backend and its callers agree on, declared once in window.zig.
+const window = @import("window.zig");
+const Key = window.Key;
+const Cursor = window.Cursor;
+const Input = window.Input;
+const Presented = window.Presented;
+const Target = @import("gpu.zig").Target;
+
+// The system's cursors are named by small numbers passed where a string goes; an odd one
+// is not a valid address of 16-bit characters, so the name is declared as a number here.
+extern "user32" fn LoadCursorW(instance: ?*anyopaque, name: usize) callconv(.winapi) w.HCURSOR;
+const idc_arrow = 32512;
+const idc_hand = 32649;
+const idc_size_all = 32646;
+
+const class_name = std.unicode.utf8ToUtf16LeStringLiteral("dimna");
+
+/// `window.run` on Windows: nothing to set up; `body` runs on the calling thread, inlined
+/// into it.
+pub inline fn run(comptime body: anytype, args: anytype) @TypeOf(@call(.auto, body, args)) {
+    return @call(.always_inline, body, args);
+}
+
+const Monitor = struct {
+    name_buf: [32]u8 = undefined,
+    name_len: usize = 0,
+    x: i32 = 0,
+    y: i32 = 0,
+    width: i32 = 0,
+    height: i32 = 0,
+
+    fn name(self: *const Monitor) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// A frame handed over, and the refresh it is taken as shown at.
+const Pending = struct { tag: u64, shown_ns: i128 };
+
+var estimate_said: std.atomic.Value(bool) = .init(false);
+
+pub const Window = struct {
+    hwnd: w.HWND = null,
+    /// A high-resolution timer for `pump`'s wait (an ordinary wait is 1 to 15 ms long,
+    /// whatever is asked for); null where Windows refuses one.
+    timer: w.HANDLE = null,
+    /// DIMNA_KEY_DEBUG=1 logs keyboard focus and every key.
+    key_debug: bool = false,
+
+    /// The client area in pixels.
+    width: u32 = 1280,
+    height: u32 = 800,
+    /// Set when the size changed; the renderer clears it after rebuilding the swapchain.
+    resized: bool = true,
+    closed: bool = false,
+    /// True when a refresh has passed since the last frame was handed over.
+    frame_ready: bool = true,
+    /// For a message only: 1, the number Linux gives its monotonic clock, since
+    /// presentation times here are on the clock `nowNs` reads (the performance counter).
+    presentation_clock: i64 = 1,
+
+    input: Input = .{},
+    cursor: Cursor = .default,
+    cursors: [3]w.HCURSOR = @splat(null),
+    /// Windows has been asked to say when the pointer leaves.
+    tracking_leave: bool = false,
+    /// The first half of a character sent as two 16-bit units.
+    high_surrogate: u16 = 0,
+
+    monitors: [8]Monitor = undefined,
+    num_monitors: usize = 0,
+
+    /// The performance counter's ticks per second.
+    qpc_per_s: i64 = 0,
+    /// A refresh's time and the refresh period, as last read from the compositor (0: not
+    /// known, and then nothing is reported as presented).
+    vblank_ns: i128 = 0,
+    refresh_ns: u32 = 0,
+    timing_read_ns: i128 = 0,
+    /// When the frame last handed over is taken as shown.
+    frame_at_ns: i128 = 0,
+    pending: [32]Pending = undefined,
+    num_pending: usize = 0,
+    presented: [64]Presented = undefined,
+    num_presented: usize = 0,
+
+    /// Creates the window on the calling thread, which must be the one that calls `pump`.
+    /// `self` must stay at a fixed address.
+    pub fn init(self: *Window, title: [:0]const u8, app_id: [:0]const u8, key_debug: bool) !void {
+        _ = app_id;
+        self.* = .{ .key_debug = key_debug };
+        // Sizes in pixels on every monitor. It fails when already set, by an earlier
+        // window of this process: that is the state wanted.
+        _ = w.SetProcessDpiAwarenessContext(w.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        var per_s: w.LARGE_INTEGER = undefined;
+        _ = w.QueryPerformanceFrequency(&per_s);
+        self.qpc_per_s = per_s.QuadPart;
+
+        const instance = w.GetModuleHandleW(null);
+        var class: w.WNDCLASSEXW = std.mem.zeroes(w.WNDCLASSEXW);
+        class.cbSize = @sizeOf(w.WNDCLASSEXW);
+        class.lpfnWndProc = wndProc;
+        class.hInstance = instance;
+        class.lpszClassName = class_name;
+        // The class is the process's: the second window's thread finds it there.
+        if (w.RegisterClassExW(&class) == 0 and w.GetLastError() != w.ERROR_CLASS_ALREADY_EXISTS) return error.Win32WindowClass;
+
+        self.cursors = .{ LoadCursorW(null, idc_arrow), LoadCursorW(null, idc_hand), LoadCursorW(null, idc_size_all) };
+        self.listMonitors();
+
+        const style: w.DWORD = w.WS_OVERLAPPEDWINDOW;
+        const dpi = w.GetDpiForSystem();
+        var rect: w.RECT = .{
+            .left = 0,
+            .top = 0,
+            .right = @intCast(@as(u64, self.width) * dpi / 96),
+            .bottom = @intCast(@as(u64, self.height) * dpi / 96),
+        };
+        _ = w.AdjustWindowRectExForDpi(&rect, style, 0, 0, dpi);
+        var title_buf: [256:0]u16 = undefined;
+        self.hwnd = w.CreateWindowExW(
+            0,
+            class_name,
+            wide(&title_buf, title),
+            style,
+            w.CW_USEDEFAULT,
+            w.CW_USEDEFAULT,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            null,
+            null,
+            instance,
+            self,
+        );
+        if (self.hwnd == null) return error.Win32Window;
+        errdefer _ = w.DestroyWindow(self.hwnd);
+        var client: w.RECT = undefined;
+        if (w.GetClientRect(self.hwnd, &client) != 0 and client.right > 0 and client.bottom > 0) {
+            self.width = @intCast(client.right);
+            self.height = @intCast(client.bottom);
+        }
+        self.resized = true;
+        self.timer = w.CreateWaitableTimerExW(null, null, w.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, w.TIMER_ALL_ACCESS);
+        if (self.timer == null) log.info("no high-resolution timer: the window's waits are a millisecond or more longer than asked", .{});
+        _ = w.ShowWindow(self.hwnd, w.SW_SHOWNORMAL);
+
+        self.readTiming(os.nowNs());
+        if (!estimate_said.swap(true, .acq_rel)) {
+            if (self.refresh_ns == 0)
+                log.warn("the compositor gives no refresh timing: display latency cannot be estimated", .{})
+            else
+                log.info("refresh {d:.2} ms; a frame is taken as shown at the first refresh after it is handed over (Windows does not report it): the latency figures are estimates", .{@as(f64, @floatFromInt(self.refresh_ns)) / 1e6});
+        }
+    }
+
+    pub fn deinit(self: *Window) void {
+        if (self.hwnd != null) _ = w.DestroyWindow(self.hwnd);
+        self.hwnd = null;
+        if (self.timer != null) _ = w.CloseHandle(self.timer);
+        self.timer = null;
+    }
+
+    /// Makes the window fullscreen on the monitor with this name (`DISPLAY1`): no frame,
+    /// covering the monitor. Returns false if there is no such monitor.
+    pub fn fullscreenOn(self: *Window, monitor: []const u8) bool {
+        for (self.monitors[0..self.num_monitors]) |*m| {
+            if (!std.ascii.eqlIgnoreCase(m.name(), monitor)) continue;
+            const style: w.DWORD = w.WS_POPUP | w.WS_VISIBLE;
+            _ = w.SetWindowLongPtrW(self.hwnd, w.GWL_STYLE, style);
+            _ = w.SetWindowPos(self.hwnd, null, m.x, m.y, m.width, m.height, w.SWP_FRAMECHANGED | w.SWP_NOZORDER | w.SWP_NOOWNERZORDER);
+            return true;
+        }
+        return false;
+    }
+
+    /// Nothing to declare on Windows.
+    pub fn declareLowLatency(self: *Window) bool {
+        _ = self;
+        return false;
+    }
+
+    /// Nothing to ask on Windows: tearing is the GPU's present mode (`immediate`), and
+    /// whether a window that is not fullscreen may tear is the compositor's and the
+    /// graphics driver's decision.
+    pub fn preferTearing(self: *Window) bool {
+        _ = self;
+        return true;
+    }
+
+    pub fn setTitle(self: *Window, title: [:0]const u8) void {
+        var buf: [256:0]u16 = undefined;
+        _ = w.SetWindowTextW(self.hwnd, wide(&buf, title));
+    }
+
+    /// What the GPU draws into: this window, of this program.
+    pub fn gpuTarget(self: *const Window) Target {
+        return .{ .hinstance = @ptrCast(w.GetModuleHandleW(null)), .hwnd = @ptrCast(self.hwnd) };
+    }
+
+    /// The name (`DISPLAY1`, ...) of monitor `i`, or null past the last one.
+    pub fn monitorName(self: *const Window, i: usize) ?[]const u8 {
+        return if (i < self.num_monitors) self.monitors[i].name() else null;
+    }
+
+    /// The times given are refreshes on the performance counter, which `clock.nowNs` reads.
+    pub fn presentsOnNowClock(self: *const Window) bool {
+        _ = self;
+        return true;
+    }
+
+    /// Handles the window's messages, waiting up to `timeout_ms` (negative: no limit) for
+    /// some to arrive, and no longer than until the frame last handed over is shown.
+    pub fn pump(self: *Window, timeout_ms: i32) !void {
+        var wait_ns: i128 = if (timeout_ms < 0) std.math.maxInt(i64) else @as(i128, timeout_ms) * std.time.ns_per_ms;
+        const before = os.nowNs();
+        if (!self.frame_ready or self.num_pending > 0) wait_ns = @min(wait_ns, @max(self.frame_at_ns - before, 0));
+        if (wait_ns > 0) self.wait(wait_ns, timeout_ms < 0 and self.frame_ready and self.num_pending == 0);
+
+        var msg: w.MSG = undefined;
+        while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+            _ = w.TranslateMessage(&msg);
+            _ = w.DispatchMessageW(&msg);
+        }
+
+        const now = os.nowNs();
+        if (now - self.timing_read_ns > 100 * std.time.ns_per_ms) self.readTiming(now);
+        if (!self.frame_ready and now >= self.frame_at_ns) self.frame_ready = true;
+        var kept: usize = 0;
+        for (self.pending[0..self.num_pending]) |p| {
+            if (p.shown_ns > now) {
+                self.pending[kept] = p;
+                kept += 1;
+            } else if (self.num_presented < self.presented.len) {
+                self.presented[self.num_presented] = .{ .tag = p.tag, .time_ns = p.shown_ns, .refresh_ns = self.refresh_ns };
+                self.num_presented += 1;
+            }
+        }
+        self.num_pending = kept;
+    }
+
+    /// Waits for a message or for `ns` to pass (`forever`: for a message only).
+    fn wait(self: *Window, ns: i128, forever: bool) void {
+        const flags: w.DWORD = w.MWMO_INPUTAVAILABLE;
+        if (forever) {
+            _ = w.MsgWaitForMultipleObjectsEx(0, null, w.INFINITE, w.QS_ALLINPUT, flags);
+            return;
+        }
+        const ms: w.DWORD = @intCast(@min(@divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms), 60_000));
+        if (self.timer != null) {
+            // Negative: from now, in units of 100 ns.
+            var due: w.LARGE_INTEGER = undefined;
+            due.QuadPart = -@as(i64, @intCast(@max(@divFloor(@min(ns, 60 * std.time.ns_per_s), 100), 1)));
+            if (w.SetWaitableTimer(self.timer, &due, 0, null, null, 0) != 0) {
+                // The limit in milliseconds is a second net under the timer.
+                _ = w.MsgWaitForMultipleObjectsEx(1, &self.timer, ms + 20, w.QS_ALLINPUT, flags);
+                return;
+            }
+        }
+        _ = w.MsgWaitForMultipleObjectsEx(0, null, ms, w.QS_ALLINPUT, flags);
+    }
+
+    /// Returns what the user did since the last call and starts collecting anew.
+    pub fn takeInput(self: *Window) Input {
+        const in = self.input;
+        self.input.scroll_x = 0;
+        self.input.scroll_y = 0;
+        self.input.pinch = 1;
+        self.input.num_keys = 0;
+        self.input.clicks = 0;
+        self.input.right_clicks = 0;
+        self.input.middle_clicks = 0;
+        self.input.text_len = 0;
+        return in;
+    }
+
+    /// Returns the frames taken as presented since the last call (valid until the next
+    /// `pump`).
+    pub fn takePresented(self: *Window) []const Presented {
+        const n = self.num_presented;
+        self.num_presented = 0;
+        return self.presented[0..n];
+    }
+
+    /// Call right before a frame is handed over (vkQueuePresentKHR): the next frame is
+    /// wanted, and this one taken as shown, at the first refresh after now.
+    pub fn beforePresent(self: *Window, tag: u64) void {
+        const now = os.nowNs();
+        self.frame_ready = false;
+        if (refreshAfter(self.vblank_ns, self.refresh_ns, now)) |shown| {
+            self.frame_at_ns = shown;
+            if (self.num_pending < self.pending.len) {
+                self.pending[self.num_pending] = .{ .tag = tag, .shown_ns = shown };
+                self.num_pending += 1;
+            }
+        } else {
+            // No timing: the next `pump` says the next frame is wanted.
+            self.frame_at_ns = now;
+        }
+    }
+
+    /// The pointer's shape over this window: the arrow, a hand over something that can be
+    /// dragged, or the four arrows while it is dragged.
+    pub fn setCursor(self: *Window, cursor: Cursor) void {
+        if (cursor == self.cursor) return;
+        self.cursor = cursor;
+        if (self.input.pointer_inside) _ = w.SetCursor(self.cursors[@backingInt(cursor)]);
+    }
+
+    // ------------------------------------------------------------------ timing
+
+    fn qpcNs(self: *const Window, count: u64) i128 {
+        return @divFloor(@as(i128, count) * std.time.ns_per_s, @max(self.qpc_per_s, 1));
+    }
+
+    /// The compositor's last refresh and its period.
+    fn readTiming(self: *Window, now: i128) void {
+        self.timing_read_ns = now;
+        var info: w.DWM_TIMING_INFO = std.mem.zeroes(w.DWM_TIMING_INFO);
+        info.cbSize = @sizeOf(w.DWM_TIMING_INFO);
+        if (w.DwmGetCompositionTimingInfo(null, &info) != 0) return;
+        const period = self.qpcNs(info.qpcRefreshPeriod);
+        // Between 1 and 1000 Hz, or it is not a monitor's.
+        if (period < std.time.ns_per_ms or period > std.time.ns_per_s) return;
+        self.vblank_ns = self.qpcNs(info.qpcVBlank);
+        self.refresh_ns = @intCast(period);
+    }
+
+    // ------------------------------------------------------------------ monitors
+
+    fn listMonitors(self: *Window) void {
+        self.num_monitors = 0;
+        _ = w.EnumDisplayMonitors(null, null, onMonitor, @bitCast(@intFromPtr(self)));
+    }
+
+    fn onMonitor(monitor: w.HMONITOR, _: w.HDC, _: w.LPRECT, param: w.LPARAM) callconv(.c) w.WINBOOL {
+        const self: *Window = @ptrFromInt(@as(usize, @bitCast(param)));
+        if (self.num_monitors == self.monitors.len) return 0;
+        var info: w.MONITORINFOEXW = std.mem.zeroes(w.MONITORINFOEXW);
+        // The longer structure begins with the shorter one, whose size field says which.
+        const base: *w.MONITORINFO = @ptrCast(&info);
+        base.cbSize = @sizeOf(w.MONITORINFOEXW);
+        if (w.GetMonitorInfoW(monitor, base) == 0) return 1;
+        const m = &self.monitors[self.num_monitors];
+        m.* = .{
+            .x = base.rcMonitor.left,
+            .y = base.rcMonitor.top,
+            .width = base.rcMonitor.right - base.rcMonitor.left,
+            .height = base.rcMonitor.bottom - base.rcMonitor.top,
+        };
+        m.name_len = monitorNameOf(&m.name_buf, std.mem.sliceTo(&info.szDevice, 0));
+        if (m.name_len > 0) self.num_monitors += 1;
+        return 1;
+    }
+
+    // ------------------------------------------------------------------ messages
+
+    fn wndProc(hwnd: w.HWND, msg: w.UINT, wp: w.WPARAM, lp: w.LPARAM) callconv(.c) w.LRESULT {
+        if (msg == w.WM_NCCREATE) {
+            // The window's first message: keep the `Window` it was created for.
+            const created: *const w.CREATESTRUCTW = @ptrFromInt(@as(usize, @bitCast(lp)));
+            _ = w.SetWindowLongPtrW(hwnd, w.GWLP_USERDATA, @bitCast(@intFromPtr(created.lpCreateParams)));
+            return w.DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        const user: usize = @bitCast(w.GetWindowLongPtrW(hwnd, w.GWLP_USERDATA));
+        if (user == 0) return w.DefWindowProcW(hwnd, msg, wp, lp);
+        const self: *Window = @ptrFromInt(user);
+        return self.handle(hwnd, msg, wp, lp) orelse w.DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    /// Handles one message; null: Windows does what it does by itself.
+    fn handle(self: *Window, hwnd: w.HWND, msg: w.UINT, wp: w.WPARAM, lp: w.LPARAM) ?w.LRESULT {
+        const in = &self.input;
+        const lparam: usize = @bitCast(lp);
+        switch (msg) {
+            w.WM_CLOSE => {
+                self.closed = true;
+                return 0;
+            },
+            // A logoff or a shutdown: taken as the window being closed, so the program ends
+            // as it does then, closing a recording in progress first. Windows is told to
+            // wait for that (it shows the reason to the user); it goes on when the process
+            // has ended. Without this Windows may end the process before the recording's
+            // last blocks and its index are written.
+            w.WM_QUERYENDSESSION => {
+                self.closed = true;
+                _ = w.ShutdownBlockReasonCreate(hwnd, std.unicode.utf8ToUtf16LeStringLiteral("dimna is closing its recording"));
+                return 0;
+            },
+            w.WM_SIZE => {
+                // A minimised window has no size; the last one is kept.
+                const width: u32 = @intCast(lparam & 0xFFFF);
+                const height: u32 = @intCast((lparam >> 16) & 0xFFFF);
+                if (wp != w.SIZE_MINIMIZED and width > 0 and height > 0 and (width != self.width or height != self.height)) {
+                    self.width = width;
+                    self.height = height;
+                    self.resized = true;
+                }
+                return 0;
+            },
+            // Vulkan draws all of it.
+            w.WM_ERASEBKGND => return 1,
+            w.WM_PAINT => {
+                _ = w.ValidateRect(hwnd, null);
+                return 0;
+            },
+            w.WM_SETCURSOR => {
+                if ((lparam & 0xFFFF) != w.HTCLIENT) return null;
+                _ = w.SetCursor(self.cursors[@backingInt(self.cursor)]);
+                return 1;
+            },
+            w.WM_MOUSEMOVE => {
+                in.pointer_x = @floatFromInt(signed16(lparam));
+                in.pointer_y = @floatFromInt(signed16(lparam >> 16));
+                in.pointer_inside = true;
+                if (!self.tracking_leave) {
+                    var track: w.TRACKMOUSEEVENT = std.mem.zeroes(w.TRACKMOUSEEVENT);
+                    track.cbSize = @sizeOf(w.TRACKMOUSEEVENT);
+                    track.dwFlags = w.TME_LEAVE;
+                    track.hwndTrack = hwnd;
+                    self.tracking_leave = w.TrackMouseEvent(&track) != 0;
+                }
+                self.readModifiers();
+                return 0;
+            },
+            w.WM_MOUSELEAVE => {
+                self.tracking_leave = false;
+                in.pointer_inside = false;
+                return 0;
+            },
+            w.WM_LBUTTONDOWN => {
+                in.clicks += 1;
+                in.left_down = true;
+                // The drag goes on when the pointer leaves the window.
+                _ = w.SetCapture(hwnd);
+                self.readModifiers();
+                return 0;
+            },
+            w.WM_LBUTTONUP => {
+                in.left_down = false;
+                _ = w.ReleaseCapture();
+                return 0;
+            },
+            w.WM_CAPTURECHANGED => {
+                in.left_down = false;
+                return 0;
+            },
+            w.WM_RBUTTONDOWN => {
+                in.right_clicks += 1;
+                self.readModifiers();
+                return 0;
+            },
+            w.WM_MBUTTONDOWN => {
+                in.middle_clicks += 1;
+                self.readModifiers();
+                return 0;
+            },
+            w.WM_MOUSEWHEEL => {
+                self.readModifiers();
+                in.scroll_y += wheelUnits(signed16(wp >> 16), .vertical);
+                return 0;
+            },
+            w.WM_MOUSEHWHEEL => {
+                self.readModifiers();
+                in.scroll_x += wheelUnits(signed16(wp >> 16), .horizontal);
+                return 0;
+            },
+            w.WM_KEYDOWN, w.WM_SYSKEYDOWN => {
+                self.readModifiers();
+                // Bit 30: the key was already down, so this is the keyboard's repeat.
+                const repeat = (lparam & (1 << 30)) != 0;
+                const key = keyOf(@intCast(wp & 0xFFFF_FFFF));
+                if (self.key_debug) log.info("key 0x{x} pressed{s}: {?}", .{ wp, if (repeat) " (repeat)" else "", key });
+                if (!repeat and in.num_keys < in.keys.len) if (key) |k| {
+                    in.keys[in.num_keys] = k;
+                    in.num_keys += 1;
+                };
+                // With Alt, Windows goes on to its own keys (Alt+F4).
+                return if (msg == w.WM_KEYDOWN) 0 else null;
+            },
+            w.WM_KEYUP, w.WM_SYSKEYUP => {
+                self.readModifiers();
+                if (self.key_debug) log.info("key 0x{x} released", .{wp});
+                return if (msg == w.WM_KEYUP) 0 else null;
+            },
+            w.WM_CHAR => {
+                if ((lparam & (1 << 30)) == 0) self.typed(@intCast(wp & 0xFFFF));
+                return 0;
+            },
+            // Alt with a character: nothing typed, and no beep for a menu that is not there.
+            // Alt+Space stays the window's own menu.
+            w.WM_SYSCHAR => return if (wp == ' ') null else 0,
+            w.WM_SYSCOMMAND => {
+                // Alt or F10 alone would put the keyboard in the (absent) menu until the next key.
+                if ((wp & 0xFFF0) == w.SC_KEYMENU and lparam != ' ') return 0;
+                return null;
+            },
+            w.WM_SETFOCUS => {
+                if (self.key_debug) log.info("keyboard focus: gained", .{});
+                self.readModifiers();
+                return 0;
+            },
+            w.WM_KILLFOCUS => {
+                if (self.key_debug) log.info("keyboard focus: lost", .{});
+                in.shift = false;
+                in.ctrl = false;
+                in.alt = false;
+                self.high_surrogate = 0;
+                return 0;
+            },
+            w.WM_DISPLAYCHANGE => {
+                self.listMonitors();
+                return null;
+            },
+            else => return null,
+        }
+    }
+
+    /// The modifiers as they were when the message being handled was sent.
+    fn readModifiers(self: *Window) void {
+        self.input.shift = w.GetKeyState(w.VK_SHIFT) < 0;
+        self.input.ctrl = w.GetKeyState(w.VK_CONTROL) < 0;
+        self.input.alt = w.GetKeyState(w.VK_MENU) < 0;
+    }
+
+    /// One 16-bit unit of what a key press typed.
+    fn typed(self: *Window, unit: u16) void {
+        const cp = codePoint(&self.high_surrogate, unit) orelse return;
+        appendText(&self.input, cp);
+    }
+};
+
+/// The key a virtual-key code stands for: a named key, or the character the key types
+/// without modifiers in the layout in use; null for a key dimna has no use for.
+fn keyOf(vk: u32) ?Key {
+    return switch (vk) {
+        w.VK_ESCAPE => .{ .named = .escape },
+        w.VK_RETURN => .{ .named = .enter },
+        w.VK_BACK => .{ .named = .backspace },
+        w.VK_TAB => .{ .named = .tab },
+        w.VK_HOME => .{ .named = .home },
+        w.VK_END => .{ .named = .end },
+        w.VK_PRIOR => .{ .named = .page_up },
+        w.VK_NEXT => .{ .named = .page_down },
+        w.VK_LEFT => .{ .named = .left },
+        w.VK_UP => .{ .named = .up },
+        w.VK_RIGHT => .{ .named = .right },
+        w.VK_DOWN => .{ .named = .down },
+        else => charKey(w.MapVirtualKeyW(vk, w.MAPVK_VK_TO_CHAR)),
+    };
+}
+
+/// From what `MapVirtualKeyW` gives for a key: its character without modifiers, a letter in
+/// upper case, with the top bit set for a key that only adds an accent to the next one.
+fn charKey(mapped: u32) ?Key {
+    const c = mapped & 0x7FFF_FFFF;
+    if (c < 0x20 or c > 0x7e) return null;
+    return .{ .char = std.ascii.toLower(@intCast(c)) };
+}
+
+/// A wheel message's amount in the callers' unit: about 15 for one click of a wheel (which
+/// Windows counts as 120), positive down or to the right. Windows counts a turn away from
+/// the user (up) and a tilt to the right as positive.
+fn wheelUnits(delta: i16, axis: enum { vertical, horizontal }) f64 {
+    const units = @as(f64, @floatFromInt(delta)) * 15.0 / 120.0;
+    return if (axis == .vertical) -units else units;
+}
+
+fn signed16(bits: usize) i16 {
+    return @bitCast(@as(u16, @truncate(bits)));
+}
+
+/// The first refresh after `t`, counted on from a known one; null while none is known.
+fn refreshAfter(vblank_ns: i128, refresh_ns: u32, t: i128) ?i128 {
+    if (refresh_ns == 0) return null;
+    const period: i128 = refresh_ns;
+    return vblank_ns + (@divFloor(t - vblank_ns, period) + 1) * period;
+}
+
+/// The character a 16-bit unit completes: itself, or with the first half kept in `high`
+/// from the unit before. Null for a first half (kept) and for a half without its other.
+fn codePoint(high: *u16, unit: u16) ?u21 {
+    if (unit >= 0xD800 and unit <= 0xDBFF) {
+        high.* = unit;
+        return null;
+    }
+    defer high.* = 0;
+    if (unit >= 0xDC00 and unit <= 0xDFFF) {
+        if (high.* == 0) return null;
+        return 0x10000 + ((@as(u21, high.* - 0xD800) << 10) | (unit - 0xDC00));
+    }
+    return unit;
+}
+
+/// Adds a typed character to `in.text` as UTF-8, if it is one that shows (not a control
+/// character, which is what Ctrl with a letter sends) and there is room for all of it.
+fn appendText(in: *Input, cp: u21) void {
+    if (cp < 0x20 or cp == 0x7f) return;
+    var utf8: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &utf8) catch return;
+    if (in.text_len + n > in.text.len) return;
+    @memcpy(in.text[in.text_len..][0..n], utf8[0..n]);
+    in.text_len += n;
+}
+
+/// A monitor's name from the system's device name (`\\.\DISPLAY1`): what follows the last
+/// backslash, as ASCII. Returns its length (0: no usable name).
+fn monitorNameOf(buf: *[32]u8, device: []const u16) usize {
+    var start: usize = 0;
+    for (device, 0..) |unit, i| {
+        if (unit == '\\') start = i + 1;
+    }
+    var n: usize = 0;
+    for (device[start..]) |unit| {
+        if (unit < 0x21 or unit > 0x7e or n == buf.len) return 0;
+        buf[n] = @intCast(unit);
+        n += 1;
+    }
+    return n;
+}
+
+/// `text` as zero-terminated UTF-16 in `buf`, cut where it does not fit; empty if it is
+/// not UTF-8.
+fn wide(buf: *[256:0]u16, text: []const u8) [*:0]const u16 {
+    var n: usize = 0;
+    var it = (std.unicode.Utf8View.init(text) catch std.unicode.Utf8View.initComptime("")).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp >= 0x10000) {
+            if (n + 2 > buf.len) break;
+            const v = cp - 0x10000;
+            buf[n] = @intCast(0xD800 + (v >> 10));
+            buf[n + 1] = @intCast(0xDC00 + (v & 0x3FF));
+            n += 2;
+        } else {
+            if (n + 1 > buf.len) break;
+            buf[n] = @intCast(cp);
+            n += 1;
+        }
+    }
+    buf[n] = 0;
+    return buf[0..n :0];
+}
+
+const testing = std.testing;
+
+test "the first refresh after a time, from a refresh before or after it" {
+    // 60 Hz from a refresh at 1 s.
+    const period = 16_666_667;
+    const base = 1_000_000_000;
+    try testing.expectEqual(base + period, refreshAfter(base, period, base + 1).?);
+    try testing.expectEqual(base + 3 * period, refreshAfter(base, period, base + 2 * period + 5).?);
+    // On a refresh exactly: the next one (that one has begun).
+    try testing.expectEqual(base + period, refreshAfter(base, period, base).?);
+    // The known refresh is slightly ahead of the time asked about.
+    try testing.expectEqual(base, refreshAfter(base, period, base - 1).?);
+    try testing.expectEqual(base - period, refreshAfter(base, period, base - period - 1).?);
+    try testing.expectEqual(null, refreshAfter(base, 0, base));
+}
+
+test "wheel: 15 per click, positive down and right" {
+    try testing.expectEqual(-15, wheelUnits(120, .vertical));
+    try testing.expectEqual(15, wheelUnits(-120, .vertical));
+    try testing.expectEqual(15, wheelUnits(120, .horizontal));
+    try testing.expectEqual(-3.75, wheelUnits(30, .vertical));
+    try testing.expectEqual(-5, signed16(0xFFFB));
+    try testing.expectEqual(120, signed16(0x1234_0078));
+}
+
+test "keys from what the layout maps: letters in lower case, accents' top bit dropped" {
+    try testing.expectEqual(Key{ .char = 'r' }, charKey('R').?);
+    try testing.expectEqual(Key{ .char = '/' }, charKey('/').?);
+    try testing.expectEqual(Key{ .char = ' ' }, charKey(' ').?);
+    try testing.expectEqual(Key{ .char = '`' }, charKey(0x8000_0000 | '`').?);
+    // No character (Shift, F5), and a letter outside ASCII: not ours.
+    try testing.expectEqual(null, charKey(0));
+    try testing.expectEqual(null, charKey(0xE9));
+}
+
+test "typed text: UTF-8 from 16-bit units, pairs joined, control characters left out" {
+    var in: Input = .{};
+    var high: u16 = 0;
+    for ([_]u16{ 'a', 0x03, 0xE9, 0xD83D, 0xDE00, 0x7f, 0xDC00, 0x0633 }) |unit| {
+        if (codePoint(&high, unit)) |cp| appendText(&in, cp);
+    }
+    try testing.expectEqualStrings("a\u{e9}\u{1F600}\u{633}", in.text[0..in.text_len]);
+    // What does not fit whole is left out.
+    in.text_len = in.text.len - 1;
+    appendText(&in, 0xE9);
+    try testing.expectEqual(in.text.len - 1, in.text_len);
+}
+
+test "monitor names and titles" {
+    var buf: [32]u8 = undefined;
+    const device = std.unicode.utf8ToUtf16LeStringLiteral("\\\\.\\DISPLAY2");
+    try testing.expectEqualStrings("DISPLAY2", buf[0..monitorNameOf(&buf, device)]);
+    try testing.expectEqual(0, monitorNameOf(&buf, std.unicode.utf8ToUtf16LeStringLiteral("\\\\.\\")));
+    var title: [256:0]u16 = undefined;
+    const t = wide(&title, "dimna \u{2014} \u{1F600}");
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("dimna \u{2014} \u{1F600}"), std.mem.span(t));
+}

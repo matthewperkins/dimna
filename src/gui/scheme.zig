@@ -12,6 +12,7 @@
 //! tested from pixel arrays.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const stb = @import("stb");
 const dimna = @import("dimna");
 const files = @import("files.zig");
@@ -590,7 +591,8 @@ pub const Diagnostics = struct {
 /// relative to the config file's folder. Null if it does not fit `buf`.
 pub fn resolvePath(buf: []u8, path: []const u8, home: []const u8, config_dir: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, path, "~/")) return std.fmt.bufPrint(buf, "{s}/{s}", .{ home, path[2..] }) catch null;
-    if (std.mem.startsWith(u8, path, "/")) return std.fmt.bufPrint(buf, "{s}", .{path}) catch null;
+    if (std.mem.startsWith(u8, path, "/") or (builtin.os.tag == .windows and std.fs.path.isAbsoluteWindows(path)))
+        return std.fmt.bufPrint(buf, "{s}", .{path}) catch null;
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ config_dir, path }) catch null;
 }
 

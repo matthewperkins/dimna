@@ -2,8 +2,9 @@
 //! file holds what every backend and its callers agree on (the data handed to the GPU, the
 //! constants, the result of a frame) and the choice of this system's backend, at compile
 //! time: `Gpu` and `Target` are the backend's own, so a caller calls the backend's
-//! functions directly; there is no indirect call. Linux: `gpu_vulkan.zig` (Vulkan on a
-//! Wayland surface); macOS: `gpu_metal.zig` (Metal on the window's CAMetalLayer).
+//! functions directly; there is no indirect call. Linux and Windows: `gpu_vulkan.zig`
+//! (Vulkan on a Wayland surface, or on a Win32 window); macOS: `gpu_metal.zig` (Metal on
+//! the window's CAMetalLayer).
 //!
 //! What a backend's `Gpu` must offer, because the callers use it (main.zig, control.zig,
 //! tiles.zig, display.zig, session.zig, pipeline.zig):
@@ -57,7 +58,7 @@
 const builtin = @import("builtin");
 
 const backend = switch (builtin.os.tag) {
-    .linux => @import("gpu_vulkan.zig"),
+    .linux, .windows => @import("gpu_vulkan.zig"),
     .macos => @import("gpu_metal.zig"),
     else => @compileError("dimna has no GPU backend for this system yet"),
 };

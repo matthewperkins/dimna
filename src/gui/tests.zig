@@ -23,8 +23,13 @@ test {
     _ = @import("tiles.zig");
     _ = @import("ui.zig");
     _ = @import("window.zig");
-    // The Mac's backends with tests of their own (Linux's are reached through the files
-    // above, or have none).
+    // Windows' and the Mac's backends with tests of their own (Linux's are reached through
+    // the files above, or have none).
+    if (@import("builtin").os.tag == .windows) {
+        _ = @import("audio_wasapi.zig");
+        _ = @import("text_dwrite.zig");
+        _ = @import("window_win32.zig");
+    }
     if (@import("builtin").os.tag == .macos) {
         _ = @import("audio_coreaudio.zig");
     }

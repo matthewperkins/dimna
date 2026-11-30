@@ -3,7 +3,8 @@
 //! agree on and the choice of this system's backend, at compile time: the types are the
 //! backend's own, so a caller calls the backend's functions directly; there is no indirect
 //! call. Linux uses `text_freetype.zig` (FreeType; HarfBuzz and FriBidi loaded at run time),
-//! macOS `text_coretext.zig` (Core Text, CoreGraphics, ICU: all macOS's own).
+//! macOS `text_coretext.zig` (Core Text, CoreGraphics, ICU: all macOS's own), Windows
+//! `text_dwrite.zig` (DirectWrite and Windows' character tables: all Windows' own).
 //!
 //! What is shared policy and stays in `font.zig` and `shape.zig`: the fixed glyphs and their
 //! fast path; whether a string needs shaping at all; the paragraph direction rule and the
@@ -72,6 +73,7 @@ const builtin = @import("builtin");
 const backend = switch (builtin.os.tag) {
     .linux => @import("text_freetype.zig"),
     .macos => @import("text_coretext.zig"),
+    .windows => @import("text_dwrite.zig"),
     else => @compileError("dimna has no text backend for this system yet"),
 };
 

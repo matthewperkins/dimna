@@ -344,6 +344,97 @@ Not done, and the first things to look at on Windows:
 - `libonidriver_ft600.dll` itself: liboni's FT600 driver built for Windows against FTDI's
   library. Not attempted; FTDI's files are not in this repository.
 
+## The display's backends, as written (2026-11-30, on the office host)
+
+Written and compiled for `x86_64-windows`; **nothing of it has run**. `zig build
+-Dtarget=x86_64-windows` now makes `dimna.exe` beside `dimna-headless.exe`, and `zig build
+test -Dtarget=x86_64-windows` compiles the core's and the GUI's tests for Windows (it
+cannot run them on Linux). On Linux the tests are as before, with one more (the config
+file's place): 314 of 319 pass, 5 skipped.
+
+`dimna.exe` needs nothing installed beside it: it imports `user32`, `dwmapi`, `ole32`,
+`avrt`, `DWrite`, `kernel32` and the C runtime that is part of Windows 10, and loads
+`vulkan-1.dll` (the graphics driver's) when it makes its first renderer. It is a console
+program for now, so its log is seen.
+
+**Window and Vulkan**
+
+- `src/gui/window_win32.zig`: the Win32 backend of `window.zig`. Its header says what
+  differs from Wayland. Decisions in it the owner may want otherwise:
+  - **Presentation times are worked out, not reported**: each frame is taken as shown at
+    the first refresh after it is handed over, from the compositor's timing
+    (`DwmGetCompositionTimingInfo`). The pacer and the latency read-out work from that, and
+    the log says once that the figures are estimates. `VK_EXT_present_timing` is in the
+    vendored registry and would give real times where the driver has it: to check on the
+    tower.
+  - **Pinch is not read**, and the display stands still while the user drags the window's
+    edge (Windows runs its own loop inside the message pump).
+  - **A logoff or a shutdown** is taken as the window being closed, and Windows is asked to
+    wait (`ShutdownBlockReasonCreate`) until the program has closed its recording and ended.
+- `src/gui/win32.h`: the system's headers, translated by the build from Zig's own copy.
+- `src/gui/gpu_vulkan.zig`: the surface (`VK_KHR_win32_surface`) and its `Target`;
+  `vulkan-1.dll` loaded at run time, nothing linked; a window with no size (minimised)
+  leaves the renderer without a swapchain and `draw` says `.busy` until a `resize` finds a
+  size again. On Linux the last is not reachable.
+
+**Paths, interrupts, memory**
+
+- The config file is `%APPDATA%/dimna/config.toml` (`env.configPath`), the view file
+  beside it; `~/` is `%USERPROFILE%`; the notes log is `%LOCALAPPDATA%/dimna/notes.log`.
+  Folders are joined with `/`, which Windows takes beside its own separator (assumed, as
+  in step 1). A `scheme_image` path that starts with a drive is absolute.
+- Ctrl-C, Ctrl-Break and the console being closed end the display as SIGINT does on Linux,
+  through `os.onInterrupt`, which the headless program already used.
+- Memory: `os.growLockable` and `os.lockRegion` (`VirtualLock`, after raising the
+  process's working set), which do nothing elsewhere. The acquisition ring's blocks
+  (`ring.zig`) and the display's history (`feed.zig`) are locked with them, with a warning
+  if Windows refuses. `os.lockMemory` stays false on Windows, so the line "mlockall
+  failed; pages may be swapped out" is still logged there, as on the Mac.
+
+**Sound**
+
+- `src/gui/audio_wasapi.zig` with `wasapi_shim.c`: the default device in shared mode,
+  event-driven, in the mixer's own format. The period is the nearest to `audio_period`
+  that the mixer allows (`IAudioClient3`); many drivers allow only 10 ms. Its header says
+  what the latency figure leaves out, and that a change of the default device silences
+  the monitor until the next start.
+
+**Text** (question 5, answered 2026-11-30: DirectWrite)
+
+- `src/gui/text_dwrite.zig` with `dwrite_shim.c`, after `text_coretext.zig`: `sans-serif`
+  is Segoe UI and `monospace` Consolas; fallback fonts, bidi and shaping are DirectWrite's
+  (a line is laid out by `IDWriteTextLayout` and its runs read back); bidi classes come
+  from `GetStringTypeW`. Nothing is carried for any language.
+
+**What has been checked, and how**
+
+- Everything compiles and links for Windows, debug and `--release=safe`, and both C shims
+  with `-Wall -Wextra` without a warning.
+- The tests that are plain arithmetic (in `window_win32.zig`, `audio_wasapi.zig`,
+  `text_dwrite.zig`: refresh times, wheel units, keys, typed text, the mixer's period, a
+  run's glyphs from the left, bidi classes, patterns) are compiled only for Windows, so
+  they were run on Linux from copies of their functions, and each property broken once
+  there. `env.configPath`'s test runs on Linux as it is.
+- The tests named "Windows: ..." in `text_dwrite.zig` call DirectWrite and have never run.
+
+**To look at first on Windows**, besides whether a window appears and draws:
+
+- the unit tests (`zig build test --summary all` on the tower), the DirectWrite ones
+  first: font names, grey levels in a glyph's bitmap (if all are 0 or 255, the texture
+  type in `dimna_dw_render` is wrong), Persian in visual order and joined;
+- the stored layouts (`src/gui/testdata/*.txt`), which were made with Linux's fonts and
+  may differ;
+- keys on a layout that is not US; `--monitor DISPLAY1`; minimise and restore; that
+  `frame_ready` paces the control window and the tiles to the refresh; how long `pump`'s
+  2 ms wait takes; the compositor's timing against the monitor the window is on;
+- sound: the period the mixer gives, and the latency by the measurement the Mac's got;
+- whether the ring's lock is granted to an ordinary user at its real size.
+
+Not written: the hardware-safety statement for Windows in `docs/hardware.md` with its
+test (no source names `FT_SetChipConfiguration`), `libonidriver_ft600.dll`, the `--help`
+text and `docs/` for Windows' paths, an icon and a program without a console, a
+`windows-latest` CI job, packaging.
+
 ## The day on Windows
 
 The Windows machine is the rig, booted the other way. That shapes the work:
@@ -382,10 +473,13 @@ Read `docs/plans/README.md` first, then this file from the top.
   goal, headless only a milestone; `current` is a junction on Windows; Vulkan with
   `VK_KHR_win32_surface`, not Direct3D 12.
 - Nothing has run on Windows. Steps 2 to 6 of "A possible order" are open. Not written at
-  all: the Win32 window backend, the Vulkan win32 surface, text, WASAPI sound, the GUI's
-  signal handling and config paths (`%APPDATA%`), `VirtualLock` of the rings and the
-  display history, `libonidriver_ft600.dll`, a `windows-latest` CI job.
-- Open questions for the owner: 5 (text: DirectWrite or FreeType) and 6 (is "record
+  all at the time of this handoff: the Win32 window backend, the Vulkan win32 surface,
+  text, WASAPI sound, the GUI's signal handling and config paths (`%APPDATA%`),
+  `VirtualLock` of the rings and the display history, `libonidriver_ft600.dll`, a
+  `windows-latest` CI job. Since written, all but the last two: see "The display's
+  backends, as written".
+- Open questions for the owner: 5 (text: DirectWrite or FreeType; answered since,
+  DirectWrite) and 6 (is "record
   animals on Linux, Windows for looking and bench work" an acceptable first state).
 
 ### Switching the tower
@@ -480,7 +574,7 @@ Read from the Windows partition mounted read-only in Linux, 2026-11-28. Nothing 
 3. Answered (2026-11-27): the rig itself (gallbladder), which also boots Windows, for a
    day. See "The day on Windows".
 4. Answered (2026-11-27): a junction. Linux keeps its link; no text file anywhere.
-5. Text: DirectWrite (nothing to ship) or FreeType built in (less new code)?
+5. Answered (2026-11-30): DirectWrite.
 6. Is "record animals on Linux; Windows for looking and for bench work" an acceptable
    first state, as it is for the Mac?
 

@@ -34,10 +34,11 @@ const builtin = @import("builtin");
 const dimna = @import("dimna");
 const audio = dimna.audio;
 // The sound device, chosen at compile time (the name is the Linux backend's, kept so that
-// nothing else here changed): ALSA on Linux, Core Audio on macOS.
+// nothing else here changed): ALSA on Linux, Core Audio on macOS, WASAPI on Windows.
 const audio_alsa = switch (@import("builtin").os.tag) {
     .linux => @import("audio_alsa.zig"),
     .macos => @import("audio_coreaudio.zig"),
+    .windows => @import("audio_wasapi.zig"),
     else => @compileError("dimna has no sound output for this system yet"),
 };
 const Atomic = std.atomic.Value;

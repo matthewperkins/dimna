@@ -9,7 +9,10 @@
 //! does the attaching and freeing.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const os = @import("os.zig");
 const Block = @import("types.zig").Block;
+const log = std.log.scoped(.ring);
 const Atomic = std.atomic.Value;
 
 pub const max_consumers = 4;
@@ -46,7 +49,24 @@ pub const BlockRing = struct {
             @memset(b.ttl, 0);
             made += 1;
         }
+        if (builtin.os.tag == .windows) lockInRam(slots);
         return .{ .slots = slots, .mask = n - 1 };
+    }
+
+    /// Windows cannot lock all of a process in RAM (`os.lockMemory`), so the blocks, which
+    /// the acquisition thread writes, are locked one by one. Said once if refused: the ring
+    /// works the same, and a block may then wait for its page to be read back in.
+    fn lockInRam(slots: []const Block) void {
+        var total: usize = 0;
+        for (slots) |*b| total += std.mem.sliceAsBytes(b.data).len + std.mem.sliceAsBytes(b.hw_time).len + std.mem.sliceAsBytes(b.ttl).len;
+        var locked = os.growLockable(total);
+        if (locked) for (slots) |*b| {
+            locked = os.lockRegion(std.mem.sliceAsBytes(b.data)) and
+                os.lockRegion(std.mem.sliceAsBytes(b.hw_time)) and
+                os.lockRegion(std.mem.sliceAsBytes(b.ttl));
+            if (!locked) break;
+        };
+        if (!locked) log.warn("could not lock the acquisition ring ({d} MB) in memory; its pages may be swapped out", .{total >> 20});
     }
 
     pub fn deinit(self: *BlockRing, gpa: std.mem.Allocator) void {

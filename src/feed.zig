@@ -36,6 +36,7 @@
 //!                   maximum over the samples that fall in it (`traces.vert`: "cols").
 
 const std = @import("std");
+const os = @import("os.zig");
 const types = @import("types.zig");
 const panels = @import("panels.zig");
 const dsp = @import("dsp.zig");
@@ -136,6 +137,11 @@ pub const Feed = struct {
         };
         errdefer self.deinit(gpa);
         @memset(self.raw, 0);
+        // Windows cannot lock all of a process in RAM, so the display's history is locked
+        // by itself (elsewhere these two do nothing). Unlocked it works the same.
+        const raw_bytes = std.mem.sliceAsBytes(self.raw);
+        if (!os.growLockable(raw_bytes.len) or !os.lockRegion(raw_bytes))
+            std.log.scoped(.feed).warn("could not lock the display's history ({d} MB) in memory; its pages may be swapped out", .{raw_bytes.len >> 20});
         self.mean_buf = try gpa.alloc(f64, max_block);
         for (set.slice(), 0..) |*p, i| {
             if (p.kind == .ttl) {

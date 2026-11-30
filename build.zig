@@ -143,7 +143,14 @@ pub fn build(b: *std.Build) void {
     // Both are lazy dependencies, fetched only for a build with the GUI. While one is not
     // fetched yet, lazyImport and lazyDependency return null; the build runner then fetches
     // what was asked for and runs this function again.
-    const wayland: ?*std.Build.Module = if (b.lazyImport(@This(), "wayland")) |zig_wayland| waylandBindings(b, zig_wayland.Scanner) else null;
+    // Windows (see addWinGui) has the Vulkan binding and the shaders of this, and no Wayland.
+    const windows = target.result.os.tag == .windows;
+    const wayland: ?*std.Build.Module = if (windows)
+        null
+    else if (b.lazyImport(@This(), "wayland")) |zig_wayland|
+        waylandBindings(b, zig_wayland.Scanner)
+    else
+        null;
 
     // Vulkan bindings are generated from the vendored registry (vendor/vulkan/vk.xml);
     // -Dvk-registry=<path> overrides it, e.g. with the system's vulkan-headers copy.
@@ -153,11 +160,11 @@ pub fn build(b: *std.Build) void {
         b.path("vendor/vulkan/vk.xml");
     const vulkan_dep = b.lazyDependency("vulkan", .{ .registry = vk_registry }) orelse return;
     const vulkan = vulkan_dep.module("vulkan-zig");
-    if (wayland == null) return;
+    if (wayland == null and !windows) return;
 
     // FreeType's headers live in their own directory; ask pkg-config where.
     var gui_include_dirs: std.ArrayList([]const u8) = .empty;
-    {
+    if (!windows) {
         const flags = b.run(&.{ "pkg-config", "--cflags-only-I", "freetype2", "fontconfig" });
         var it = std.mem.tokenizeAny(u8, flags, " \n");
         while (it.next()) |f| {
@@ -202,6 +209,20 @@ pub fn build(b: *std.Build) void {
         shader_check_mod.addAnonymousImport("compiled/" ++ name ++ ".spv", .{ .root_source_file = compiled orelse checked_in });
     }
     shaders_step.dependOn(&update_shaders.step);
+
+    // ---- Windows: dimna with Win32 and the same Vulkan renderer (see addWinGui). ----
+    if (windows) {
+        const gui = addWinGui(b, target, optimize, vulkan, shaders, core.dimna);
+        b.installArtifact(gui.gui);
+        const run_gui = b.addRunArtifact(gui.gui);
+        run_gui.step.dependOn(b.getInstallStep());
+        run_gui.addPassthruArgs();
+        gui_step.dependOn(&run_gui.step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "gui-test", .root_module = gui.gui_test_mod })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "shader-check", .root_module = shader_check_mod })).step);
+        release_step.dependOn(&b.addFail("`zig build release` builds the Linux tarballs; it runs on Linux").step);
+        return;
+    }
 
     const inputs: Inputs = .{
         .wayland = wayland.?,
@@ -426,6 +447,73 @@ fn addGui(
     // checked after the link (packaging/check-release.sh). The musl link does not need it:
     // lld does not refuse there (those libraries need libc.so.6, which is not in that link).
     if (system_dirs != null and target.result.abi.isGnu()) gui.linker_allow_shlib_undefined = true;
+    return .{ .gui = gui, .gui_test_mod = gui_test_mod };
+}
+
+/// dimna and the GUI's test module for Windows, over the core's `dimna` module. The same
+/// two modules over the same files as `addGui`, with what Windows has: the window is Win32
+/// (src/gui/window_win32.zig), whose declarations are the system's headers translated
+/// (src/gui/win32.h; Zig brings the headers and the import libraries, so a build on Linux
+/// needs nothing of Windows installed); the renderer is the Vulkan one, with the same
+/// SPIR-V, and loads vulkan-1.dll when it starts, so no Vulkan library is linked. Text is
+/// DirectWrite's (src/gui/text_dwrite.zig) and sound goes through WASAPI
+/// (src/gui/audio_wasapi.zig), each through a C shim beside it, since both are COM:
+/// nothing is installed or carried for either.
+fn addWinGui(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    vulkan: *std.Build.Module,
+    shaders: [shader_names.len]std.Build.LazyPath,
+    dimna: *std.Build.Module,
+) Gui {
+    const stb_c = b.addTranslateC(.{ .root_source_file = b.path("vendor/stb/stb.h"), .target = target, .optimize = optimize });
+    const stb_mod = stb_c.createModule();
+    const win32_c = b.addTranslateC(.{ .root_source_file = b.path("src/gui/win32.h"), .target = target, .optimize = optimize });
+    const win32_mod = win32_c.createModule();
+    // Sound: WASAPI, whose COM calls are in a C shim.
+    const wasapi_c = b.addTranslateC(.{ .root_source_file = b.path("src/gui/wasapi_shim.h"), .target = target, .optimize = optimize });
+    const wasapi_mod = wasapi_c.createModule();
+    // Text: DirectWrite, likewise.
+    const dwrite_c = b.addTranslateC(.{ .root_source_file = b.path("src/gui/dwrite_shim.h"), .target = target, .optimize = optimize });
+    const dwrite_mod = dwrite_c.createModule();
+    const gui_mod = b.createModule(.{
+        .root_source_file = b.path("src/gui/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const gui_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/gui/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    for ([_]*std.Build.Module{ gui_mod, gui_test_mod }) |m| {
+        m.addImport("dimna", dimna);
+        m.addImport("vulkan", vulkan);
+        m.addImport("win32", win32_mod);
+        m.addImport("wasapi_shim", wasapi_mod);
+        m.addCSourceFile(.{ .file = b.path("src/gui/wasapi_shim.c"), .flags = &.{"-Wall"} });
+        m.linkSystemLibrary("ole32", .{});
+        m.linkSystemLibrary("avrt", .{});
+        m.addImport("dwrite_shim", dwrite_mod);
+        m.addCSourceFile(.{ .file = b.path("src/gui/dwrite_shim.c"), .flags = &.{"-Wall"} });
+        m.linkSystemLibrary("dwrite", .{});
+        m.addImport("stb", stb_mod);
+        m.addCSourceFile(.{
+            .file = b.path("vendor/stb/stb_impl.c"),
+            .flags = &.{ "-DNDEBUG", "-w", "-fno-sanitize=undefined" },
+        });
+        m.addIncludePath(b.path("vendor/stb"));
+        // The window; the compositor's refresh timing.
+        m.linkSystemLibrary("user32", .{});
+        m.linkSystemLibrary("dwmapi", .{});
+        inline for (shader_names, shaders) |name, spv| {
+            m.addAnonymousImport(name ++ ".spv", .{ .root_source_file = spv });
+        }
+    }
+    const gui = b.addExecutable(.{ .name = "dimna", .root_module = gui_mod });
     return .{ .gui = gui, .gui_test_mod = gui_test_mod };
 }
 

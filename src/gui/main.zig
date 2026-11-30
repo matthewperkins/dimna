@@ -62,7 +62,8 @@ const renderViews = files.renderViews;
 const writeAtomic = files.writeAtomic;
 const session = @import("session.zig");
 const Pacer = @import("pacing.zig").Pacer;
-const Env = @import("env.zig").Env;
+const env_mod = @import("env.zig");
+const Env = env_mod.Env;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const tile_link = @import("tile_link.zig");
 
@@ -91,7 +92,20 @@ fn onStopSignal(sig: std.posix.SIG) callconv(.c) void {
     stop_signal.store(sig, .release);
 }
 
+/// Windows has no signals: Ctrl-C, Ctrl-Break and the console being closed set this
+/// (`os.onInterrupt`), with the same effect. A logoff or a shutdown comes to the windows
+/// instead, which report it as closed (window_win32.zig).
+var stop_asked: std.atomic.Value(bool) = .init(false);
+
+fn onInterrupt() void {
+    stop_asked.store(true, .release);
+}
+
 fn catchStopSignals() void {
+    if (builtin.os.tag == .windows) {
+        dimna.os.onInterrupt(&onInterrupt);
+        return;
+    }
     const act: std.posix.Sigaction = .{
         .handler = .{ .handler = onStopSignal },
         .mask = std.posix.sigemptyset(),
@@ -110,10 +124,13 @@ pub fn main(init: std.process.Init) !u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Not a label: a path too long for the buffer is "", and the run starts without a
     // config, as if there were none, without saying why.
-    const config_path = if (init.environ_map.get("XDG_CONFIG_HOME")) |x|
-        std.fmt.bufPrint(&path_buf, "{s}/dimna/config.toml", .{x}) catch ""
-    else
-        std.fmt.bufPrint(&path_buf, "{s}/.config/dimna/config.toml", .{init.environ_map.get("HOME") orelse ""}) catch "";
+    const config_path = env_mod.configPath(
+        &path_buf,
+        builtin.os.tag,
+        init.environ_map.get("XDG_CONFIG_HOME"),
+        init.environ_map.get("HOME"),
+        init.environ_map.get("APPDATA"),
+    );
     const config_text: []const u8 = Io.Dir.cwd().readFileAlloc(io, config_path, init.arena.allocator(), .limited(1 << 16)) catch "";
     if (config_text.len > 0) log.info("config: {s}", .{config_path});
     var toml_diag: dimna.toml.Diagnostics = .{};
@@ -432,7 +449,12 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     var carried: session.Alarms.Counts = .{};
     catchStopSignals();
     while (!win.closed) {
-        if (@backingInt(stop_signal.load(.acquire)) != 0) {
+        if (builtin.os.tag == .windows) {
+            if (stop_asked.load(.acquire)) {
+                log.info("interrupted (Ctrl-C, or the console closed): quitting{s}", .{if (recording.active()) "; the recording is closed first" else ""});
+                break;
+            }
+        } else if (@backingInt(stop_signal.load(.acquire)) != 0) {
             log.info("signal {t}: quitting{s}", .{ stop_signal.load(.acquire), if (recording.active()) "; the recording is closed first" else "" });
             break;
         }

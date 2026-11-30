@@ -145,10 +145,38 @@ pub fn setThreadIdle() E {
     return if (SetThreadPriority(GetCurrentThread(), idle) != 0) .SUCCESS else .PERM;
 }
 
-/// Always false: Windows has no call that locks a process's present and future pages
-/// (`VirtualLock` locks named regions only; not done yet).
+/// Always false: Windows has no call that locks a process's present and future pages.
+/// What can be had is `lockRegion`, for memory named piece by piece.
 pub fn lockMemory() bool {
     return false;
+}
+
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+extern "kernel32" fn GetProcessWorkingSetSize(process: HANDLE, min: *usize, max: *usize) callconv(.winapi) BOOL;
+extern "kernel32" fn SetProcessWorkingSetSize(process: HANDLE, min: usize, max: usize) callconv(.winapi) BOOL;
+extern "kernel32" fn VirtualLock(addr: *const anyopaque, size: usize) callconv(.winapi) BOOL;
+
+/// Raises the least and the most memory Windows keeps in RAM for this process (its working
+/// set) by `bytes`: a process may lock a little less than the least, which is 200 kB to
+/// begin with. Not safe from two threads at once (the sizes are read, then set); the
+/// callers lock at start-up, on one thread. To check: that an ordinary user may raise it
+/// by the hundreds of megabytes the acquisition ring takes.
+pub fn growLockable(bytes: usize) bool {
+    const process = GetCurrentProcess();
+    var min: usize = 0;
+    var max: usize = 0;
+    if (GetProcessWorkingSetSize(process, &min, &max) == 0) return false;
+    // The least may not come within a few pages of the most.
+    const new_min = min +| bytes;
+    const new_max = @max(max, new_min +| (16 << 20));
+    return SetProcessWorkingSetSize(process, new_min, new_max) != 0;
+}
+
+/// Keeps the pages `bytes` lies in in RAM (`VirtualLock`), until the memory is freed or the
+/// process ends. Room for it is made with `growLockable` first.
+pub fn lockRegion(bytes: []const u8) bool {
+    if (bytes.len == 0) return true;
+    return VirtualLock(bytes.ptr, bytes.len) != 0;
 }
 
 /// The bytes free to this user on the disk holding the folder `path`.

@@ -76,6 +76,21 @@ pub fn lockMemory() bool {
     return impl.lockMemory();
 }
 
+/// Windows only, where `lockMemory` cannot be had: keeps given memory in RAM instead.
+/// `growLockable(bytes)` first makes room for that much more locked memory in what the
+/// process may keep (once for everything about to be locked), then `lockRegion` locks each
+/// piece. False if refused. Elsewhere both do nothing and say true: Linux has `lockMemory`,
+/// and macOS neither.
+pub fn growLockable(bytes: usize) bool {
+    if (builtin.os.tag != .windows) return true;
+    return impl.growLockable(bytes);
+}
+
+pub fn lockRegion(bytes: []const u8) bool {
+    if (builtin.os.tag != .windows) return true;
+    return impl.lockRegion(bytes);
+}
+
 /// Free bytes (for an unprivileged user) on the filesystem holding `path`, or null.
 pub fn freeBytes(path: [*:0]const u8) ?u64 {
     return impl.freeBytes(path);

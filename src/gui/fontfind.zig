@@ -43,6 +43,8 @@ const backend = switch (builtin.os.tag) {
     // Core Text itself (`text_coretext.zig`): fonts are objects there, not files, so only
     // `findFont` and `anyFontHas` exist; a `Matcher` is FreeType's need (Linux).
     .macos => @import("text_coretext.zig"),
+    // DirectWrite itself (`text_dwrite.zig`), as on the Mac: fonts are objects, not files.
+    .windows => @import("text_dwrite.zig"),
     else => @compileError("dimna has no font lookup for this system yet"),
 };
 
