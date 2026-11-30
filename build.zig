@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
     // zig-wayland and vulkan-zig (lazy dependencies) are not fetched.
     const with_gui = b.option(bool, "gui", "Build the GUI, dimna (default: true; false: the core and dimna-headless only)") orelse true;
     const vk_registry_option = b.option([]const u8, "vk-registry", "Path to vk.xml (default: vendor/vulkan/vk.xml)");
+    const ftd3xx_dir = b.option([]const u8, "ftd3xx", "Windows (x86_64): the folder of FTDI's D3XX library as its zip unpacks (FTD3XX.h, x64/DLL/FTD3XX.dll and .lib); builds libonidriver_ft600.dll and puts both DLLs beside the programs");
     const use_git = b.option(bool, "git", "Ask git which commit is built, for meta.toml's software_commit (default: true; false: the key is left out)") orelse true;
 
     // Made first, so that `zig build --help` lists the steps in the order it always has.
@@ -107,6 +108,7 @@ pub fn build(b: *std.Build) void {
     const build_info = addBuildInfo(b, use_git);
     const core = addCore(b, target, optimize, null, build_info);
     b.installArtifact(core.headless);
+    if (ftd3xx_dir) |dir| addFt600Driver(b, target, optimize, dir);
 
     const run = b.addRunArtifact(core.headless);
     run.step.dependOn(b.getInstallStep());
@@ -361,6 +363,37 @@ fn addCore(
         }),
     });
     return .{ .dimna = dimna, .headless = headless };
+}
+
+/// -Dftd3xx=<folder>, for Windows on x86_64: liboni's FT600 driver (vendor/liboni/drivers/ft600,
+/// the source the chip-configuration test in src/ft600.zig reads) as libonidriver_ft600.dll,
+/// which `--driver d3xx` loads, linked against FTDI's FTD3XX.dll. Both are installed beside
+/// the programs, where the driver is looked for and where Windows finds what it needs.
+/// FTDI's files are not in this repository and are FTDI's to distribute: `dir` is their
+/// library's zip unpacked (FTD3XXLibrary_1.3.0.10 is the one this was written against).
+/// Their DLL is linked, never their static library, which is built for Microsoft's C
+/// runtime and not for the one Zig builds with.
+fn addFt600Driver(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, dir: []const u8) void {
+    if (target.result.os.tag != .windows or target.result.cpu.arch != .x86_64) {
+        b.getInstallStep().dependOn(&b.addFail("-Dftd3xx builds libonidriver_ft600.dll, for -Dtarget=x86_64-windows only").step);
+        return;
+    }
+    const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    mod.addCSourceFiles(.{
+        .root = b.path("vendor/liboni/drivers/ft600"),
+        .files = &.{ "onidriver_ft600.c", "circbuffer.c" },
+        // As liboni itself: asserts off, no UBSan trap in third-party C.
+        .flags = &.{ "-DNDEBUG", "-w", "-fno-sanitize=undefined" },
+    });
+    // The driver includes <Windows.h>; Zig's headers name it windows.h (see addCore).
+    const shim = b.addWriteFiles();
+    _ = shim.add("Windows.h", "#include <windows.h>\n");
+    mod.addIncludePath(shim.getDirectory());
+    mod.addIncludePath(.{ .cwd_relative = dir });
+    mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "x64", "DLL", "FTD3XX.lib" }) });
+    const driver = b.addLibrary(.{ .linkage = .dynamic, .name = "libonidriver_ft600", .root_module = mod });
+    b.installArtifact(driver);
+    b.getInstallStep().dependOn(&b.addInstallBinFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "x64", "DLL", "FTD3XX.dll" }) }, "FTD3XX.dll").step);
 }
 
 /// dimna and the GUI's test module for one target, over the core's `dimna` module.

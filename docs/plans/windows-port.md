@@ -430,8 +430,36 @@ program for now, so its log is seen.
 - sound: the period the mixer gives, and the latency by the measurement the Mac's got;
 - whether the ring's lock is granted to an ordinary user at its real size.
 
-Not written: the hardware-safety statement for Windows in `docs/hardware.md` with its
-test (no source names `FT_SetChipConfiguration`), `libonidriver_ft600.dll`, the `--help`
+**The driver library and the safety rule** (same day)
+
+- `zig build -Dtarget=x86_64-windows -Dftd3xx=<folder>` builds `libonidriver_ft600.dll`
+  from the vendored driver and puts it and FTDI's `FTD3XX.dll` beside the programs.
+  `<folder>` is FTDI's library zip unpacked (`FTD3XXLibrary_1.3.0.10`: `FTD3XX.h`,
+  `x64/DLL/`); it is not in the repository. Built and linked on the office host; the DLL
+  exports liboni's eleven driver functions and imports seventeen of `FTD3XX.dll`'s, by
+  number (FTDI's import library has it so): read back against that DLL's own list they
+  are the calls the driver's source makes, and the one that writes the chip
+  configuration (number 114) is not among them. By number means the driver goes with
+  the `FTD3XX.dll` it was built against, the one installed beside it, and not with
+  another version's. Not loaded anywhere yet.
+- The other route needs no build: Open Ephys's own `libonidriver_ft600.dll`
+  (`C:\ProgramData\Open Ephys\shared-api8`, FTDI's library inside it), with
+  `ONI_DRIVER_PATH` set to that folder. It is built with Microsoft's compiler, which is
+  no obstacle (the interface is plain C and each side frees its own memory); whether its
+  interface is our liboni's version is to check. It is outside the chip-configuration test.
+- `docs/hardware.md` says what holds with FTDI's library, and a test in `src/ft600.zig`
+  fails if a file under `src/` or `vendor/liboni/` names the call that writes the chip
+  configuration.
+- On Windows the board is not opened through an FTDI driver older than 1.3.0.10
+  (`board.min_ftdi_driver`). To check: that 1.3.0.10 reads as `0x0103000A`; the log line
+  "FTDI driver" shows what was read.
+- liboni's loader joins the driver's path with a backslash on Windows (a patch beside
+  oers's in `onidriverloader.c`), and the driver's folder is added to those Windows
+  searches for the driver's own libraries (`os.addLibraryDir`). The loader's call takes
+  the path in the system's code page, not UTF-8: a folder with letters outside ASCII in
+  its name may not be found.
+
+Not written: the `--help`
 text and `docs/` for Windows' paths, an icon and a program without a console, a
 `windows-latest` CI job, packaging.
 
