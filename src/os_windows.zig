@@ -165,18 +165,30 @@ pub fn growLockable(bytes: usize) bool {
     const process = GetCurrentProcess();
     var min: usize = 0;
     var max: usize = 0;
-    if (GetProcessWorkingSetSize(process, &min, &max) == 0) return false;
-    // The least may not come within a few pages of the most.
-    const new_min = min +| bytes;
+    if (GetProcessWorkingSetSize(process, &min, &max) == 0) {
+        log.info("the working set's size could not be read (error {d})", .{GetLastError()});
+        return false;
+    }
+    // A process may lock "slightly less" than the least (Windows' documentation gives no
+    // number): 64 pages over. And the least may not come within a few pages of the most.
+    const new_min = min +| bytes +| 64 * 4096;
     const new_max = @max(max, new_min +| (16 << 20));
-    return SetProcessWorkingSetSize(process, new_min, new_max) != 0;
+    if (SetProcessWorkingSetSize(process, new_min, new_max) == 0) {
+        log.info("the working set could not be raised from {d} to {d} kB at least (error {d})", .{ min >> 10, new_min >> 10, GetLastError() });
+        return false;
+    }
+    return true;
 }
 
 /// Keeps the pages `bytes` lies in in RAM (`VirtualLock`), until the memory is freed or the
 /// process ends. Room for it is made with `growLockable` first.
 pub fn lockRegion(bytes: []const u8) bool {
     if (bytes.len == 0) return true;
-    return VirtualLock(bytes.ptr, bytes.len) != 0;
+    if (VirtualLock(bytes.ptr, bytes.len) == 0) {
+        log.info("{d} bytes could not be locked in memory (error {d})", .{ bytes.len, GetLastError() });
+        return false;
+    }
+    return true;
 }
 
 /// The bytes free to this user on the disk holding the folder `path`.

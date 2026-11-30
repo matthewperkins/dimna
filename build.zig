@@ -324,7 +324,9 @@ fn addCore(
     // onidriverloader.h includes <Windows.h>; the headers Zig brings for Windows name it
     // windows.h, which is another file on a system whose file names tell case apart (a
     // build for Windows made on Linux).
-    if (target.result.os.tag == .windows) {
+    // Not when the build itself runs on Windows: there the two names are one file, and
+    // the stand-in would include itself.
+    if (target.result.os.tag == .windows and b.graph.host.result.os.tag != .windows) {
         const shim = b.addWriteFiles();
         _ = shim.add("Windows.h", "#include <windows.h>\n");
         liboni_mod.addIncludePath(shim.getDirectory());
@@ -386,9 +388,11 @@ fn addFt600Driver(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
         .flags = &.{ "-DNDEBUG", "-w", "-fno-sanitize=undefined" },
     });
     // The driver includes <Windows.h>; Zig's headers name it windows.h (see addCore).
-    const shim = b.addWriteFiles();
-    _ = shim.add("Windows.h", "#include <windows.h>\n");
-    mod.addIncludePath(shim.getDirectory());
+    if (b.graph.host.result.os.tag != .windows) {
+        const shim = b.addWriteFiles();
+        _ = shim.add("Windows.h", "#include <windows.h>\n");
+        mod.addIncludePath(shim.getDirectory());
+    }
     mod.addIncludePath(.{ .cwd_relative = dir });
     mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, "x64", "DLL", "FTD3XX.lib" }) });
     const driver = b.addLibrary(.{ .linkage = .dynamic, .name = "libonidriver_ft600", .root_module = mod });
@@ -731,6 +735,17 @@ fn addRelease(b: *std.Build, release_step: *std.Build.Step, inputs: Inputs, buil
 /// imports it is rebuilt otherwise.
 fn addBuildInfo(b: *std.Build, use_git: bool) *std.Build.Module {
     const version = @import("build.zig.zon").version;
+    // A build made on Windows without a POSIX shell (Git's is not on the path there):
+    // the same file with no commit, as -Dgit=false gives.
+    if (b.graph.host.result.os.tag == .windows and b.findProgram(.{ .names = &.{"sh"} }) == null) {
+        const written = b.addWriteFiles();
+        return b.createModule(.{ .root_source_file = written.add("build_info.zig", b.fmt(
+            \\//! Made by build.zig (addBuildInfo), without a shell to ask git with.
+            \\pub const version: []const u8 = "{s}";
+            \\pub const commit: ?[]const u8 = null;
+            \\
+        , .{version})) });
+    }
     const gen = b.addSystemCommand(&.{ "sh", "-c", build_info_sh, "build-info", version, if (use_git) "git" else "no-git" });
     gen.setCwd(b.path("."));
     gen.has_side_effects = true;

@@ -534,6 +534,11 @@ test "Persian: lam-alef is one glyph in a font that has the ligature" {
     defer f.deinit(testing.allocator);
     const e = f.engine orelse return skipBecause("no engine for the font");
     if (!e.fonts.covers(0, 0x644)) return skipBecause("DejaVu Sans not installed");
+    // Where another font stands in for a family that is not installed and has the letter
+    // itself (Windows: Segoe UI, which draws lam-alef as two glyphs), it is not DejaVu.
+    var found_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const found = backend.findFont("DejaVu Sans", &found_buf) catch return skipBecause("DejaVu Sans not installed");
+    if (std.mem.indexOf(u8, found, "DejaVu") == null) return skipBecause("DejaVu Sans not installed");
     const la = try shapedCopy(&f, "\u{644}\u{627}");
     defer testing.allocator.free(la);
     try testing.expectEqual(1, la.len);

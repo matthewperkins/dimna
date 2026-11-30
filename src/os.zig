@@ -240,16 +240,21 @@ test "no file under src/ calls the system directly, except the Linux backends" {
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         files += 1;
-        if (std.mem.eql(u8, entry.path, "os_linux.zig")) seen_backend = true;
-        if (std.mem.eql(u8, entry.path, "gui/notes.zig")) seen_gui = true;
+        // The folders' separator as on Linux, whatever this system's is.
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const name = name_buf[0..entry.path.len];
+        @memcpy(name, entry.path);
+        std.mem.replaceScalar(u8, name, '\\', '/');
+        if (std.mem.eql(u8, name, "os_linux.zig")) seen_backend = true;
+        if (std.mem.eql(u8, name, "gui/notes.zig")) seen_gui = true;
         const excepted = for (exceptions) |x| {
-            if (std.mem.eql(u8, entry.path, x)) break true;
+            if (std.mem.eql(u8, name, x)) break true;
         } else false;
         if (excepted) continue;
         const text = try src.readFileAlloc(io, entry.path, gpa, .limited(16 << 20));
         defer gpa.free(text);
         var allowed: ?[2]usize = null;
-        if (std.mem.eql(u8, entry.path, fork_file)) {
+        if (std.mem.eql(u8, name, fork_file)) {
             const start = std.mem.indexOf(u8, text, fork_test) orelse {
                 std.debug.print("src/{s}: its write-failure test is not there\n", .{fork_file});
                 return error.TestUnexpectedResult;
@@ -279,7 +284,7 @@ test "no file under src/ calls the system directly, except the Linux backends" {
                     continue;
                 }
             }
-            std.debug.print("src/{s}:{d}: calls the system directly (use os.zig): {s}\n", .{ entry.path, line_no, std.mem.trim(u8, line, " ") });
+            std.debug.print("src/{s}:{d}: calls the system directly (use os.zig): {s}\n", .{ name, line_no, std.mem.trim(u8, line, " ") });
             bad += 1;
         }
         if (allowed != null and uses_in_fork_test != 1) {

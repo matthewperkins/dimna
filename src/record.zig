@@ -602,6 +602,17 @@ pub const Recorder = struct {
     }
 
     fn syncDir(self: *Recorder) !void {
+        // Windows has no sync of a folder: the call is refused for one (seen on the tower,
+        // 2026-11-30: AccessDenied). Both calls of this follow `writeMeta`, whose rename is
+        // what must reach the disk, so there the file under its new name is synced
+        // instead: that writes out the file's own record, which holds its name. To check:
+        // that this is as good as Linux's sync of the folder (it rests on how NTFS keeps
+        // names, not on a promise in Windows' documentation).
+        if (builtin.os.tag == .windows) {
+            var meta = try self.dir.openFile(self.io, "meta.toml", .{ .mode = .read_write });
+            defer meta.close(self.io);
+            return os.syncToDisk(self.io, meta);
+        }
         const f: Io.File = .{ .handle = self.dir.handle, .flags = .{ .nonblocking = false } };
         try os.syncToDisk(self.io, f);
     }

@@ -134,7 +134,9 @@ fn installedFamily(family: []const u8, buf: *[256]u8) ?[:0]const u8 {
     @memcpy(name[0..family.len], family);
     name[family.len] = 0;
     if (c.dimna_dw_family(&name, buf, buf.len) == 0) return null;
-    return std.mem.sliceTo(buf[0 .. buf.len - 1 :0], 0);
+    // The shim ends the name with a zero; the rest of `buf` is as it was.
+    const n = std.mem.indexOfScalar(u8, buf, 0) orelse return null;
+    return buf[0..n :0];
 }
 
 /// The font for `p` at `px` pixels, owned by the caller; null if the family is not

@@ -463,6 +463,50 @@ Not written: the `--help`
 text and `docs/` for Windows' paths, an icon and a program without a console, a
 `windows-latest` CI job, packaging.
 
+## First runs on the tower (2026-11-30, over ssh from the office host)
+
+Windows 10 Pro 22H2 (19045), Zig 0.17.1 unzipped in the user's folder, everything of
+dimna's under `%TEMP%\dimna-test`. No board touched: simulator only.
+
+What ran:
+
+- `dimna-headless.exe --sim 32,16 --seconds 60 --record ...` (built on the office host,
+  `--release=safe`): 1,800,096 samples, no drops or gaps, "CLEAN". `tools/dimna_read.py`
+  says OK and complete, both on the office host from a copy and on the tower (`uv run
+  --with numpy`). `created` in `meta.toml` has the local time with its offset.
+- The unit tests, built and run on the tower by Zig there (`zig build test -Dgit=false`):
+  the core's 159 of 162 pass, 3 skipped (the two that fork, and the one that reads
+  `/proc`); the GUI's 159 of 171 pass, 12 skipped. The seven DirectWrite tests pass: grey
+  levels in a glyph, Persian right to left and joined, a fallback font for a character.
+
+What was wrong and is mended:
+
+- **A folder cannot be synced on Windows** (AccessDenied): the recorder synced the
+  recording's folder after writing `meta.toml` and failed there, with the files made.
+  There it now syncs `meta.toml` itself, under its new name (`record.zig`, `syncDir`).
+- **The ring's lock was refused** (error 1453, quota): locked memory is counted in pages,
+  and thousands of small pieces touch more pages than their bytes. Room is now asked for
+  the pages the pieces lie in (`ring.zig`); the lock is granted to an ordinary user.
+- **`zig build` on Windows itself**: the build wanted `sh` for the version file (now
+  written without it where there is none, with no commit), and the `Windows.h` stand-in
+  included itself on a disk that does not tell case apart (now only made on other hosts).
+- **Two tests that walk `src/`** compared paths with `/`; Windows gives `\`.
+- **`text_dwrite.zig`**: `installedFamily` read past the name it was given (a crash in a
+  safe build whenever a family was asked for by name).
+- A test of `shape.zig` took Segoe UI for DejaVu Sans (it stands in and has the letter).
+
+Seen, and not changed:
+
+- A Chinese character falls back to **Yu Gothic UI**, a Japanese font: the line is laid
+  out with no language named. Naming the language in use (`zh-CN`) to DirectWrite should
+  give Microsoft YaHei; not done.
+- Segoe UI draws Persian itself, so the tests that want a separate Persian font skip.
+- The link from the office host dropped once for a minute or two and came back.
+
+Not yet run: the display (a program started over ssh is not on the desktop;
+`run-display.cmd` in the test folder starts it on the simulator for whoever sits at the
+tower), Ctrl-C, sound, the board, the driver DLL.
+
 ## The day on Windows
 
 The Windows machine is the rig, booted the other way. That shapes the work:

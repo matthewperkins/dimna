@@ -390,9 +390,14 @@ test "no other file under src/ calls a control transfer, and only USB backends d
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         files += 1;
-        if (std.mem.eql(u8, entry.path, "gui/notes.zig")) seen_gui = true;
-        const backend = std.mem.startsWith(u8, entry.path, "usb_");
-        const this_file = std.mem.eql(u8, entry.path, "ft600.zig");
+        // The folders' separator as on Linux, whatever this system's is.
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const name = name_buf[0..entry.path.len];
+        @memcpy(name, entry.path);
+        std.mem.replaceScalar(u8, name, '\\', '/');
+        if (std.mem.eql(u8, name, "gui/notes.zig")) seen_gui = true;
+        const backend = std.mem.startsWith(u8, name, "usb_");
+        const this_file = std.mem.eql(u8, name, "ft600.zig");
         const text = try src.readFileAlloc(io, entry.path, gpa, .limited(16 << 20));
         defer gpa.free(text);
         var line_no: usize = 1;
@@ -402,12 +407,12 @@ test "no other file under src/ calls a control transfer, and only USB backends d
                 if (backend) {
                     backend_defs += 1;
                 } else {
-                    std.debug.print("src/{s}:{d}: defines a control transfer outside a USB backend: {s}\n", .{ entry.path, line_no, std.mem.trim(u8, line, " ") });
+                    std.debug.print("src/{s}:{d}: defines a control transfer outside a USB backend: {s}\n", .{ name, line_no, std.mem.trim(u8, line, " ") });
                     bad += 1;
                 }
             }
             if (!this_file and std.mem.indexOf(u8, line, call) != null) {
-                std.debug.print("src/{s}:{d}: calls a control transfer (only ft600.zig may): {s}\n", .{ entry.path, line_no, std.mem.trim(u8, line, " ") });
+                std.debug.print("src/{s}:{d}: calls a control transfer (only ft600.zig may): {s}\n", .{ name, line_no, std.mem.trim(u8, line, " ") });
                 bad += 1;
             }
         }

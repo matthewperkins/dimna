@@ -17,6 +17,39 @@ const Atomic = std.atomic.Value;
 
 pub const max_consumers = 4;
 
+/// The pages a piece of memory lies in: from `first` up to, not including, `end`.
+const PageSpan = struct {
+    first: usize,
+    end: usize,
+
+    fn of(bytes: []const u8) PageSpan {
+        if (bytes.len == 0) return .{ .first = 0, .end = 0 };
+        const page = std.heap.page_size_min;
+        const start = @intFromPtr(bytes.ptr);
+        return .{ .first = start / page, .end = (start + bytes.len - 1) / page + 1 };
+    }
+
+    fn before(_: void, a: PageSpan, b: PageSpan) bool {
+        return a.first < b.first;
+    }
+};
+
+/// How many different pages `spans` cover between them (a page two pieces share counts
+/// once). Sorts `spans`.
+fn pagesCovered(spans: []PageSpan) usize {
+    std.mem.sort(PageSpan, spans, {}, PageSpan.before);
+    var pages: usize = 0;
+    var covered_to: usize = 0;
+    for (spans) |s| {
+        const from = @max(s.first, covered_to);
+        if (s.end > from) {
+            pages += s.end - from;
+            covered_to = s.end;
+        }
+    }
+    return pages;
+}
+
 const Tail = struct {
     pos: Atomic(usize) align(std.atomic.cache_line) = .init(0),
     /// While true the producer does not reuse slots this reader has not released.
@@ -49,16 +82,30 @@ pub const BlockRing = struct {
             @memset(b.ttl, 0);
             made += 1;
         }
-        if (builtin.os.tag == .windows) lockInRam(slots);
+        if (builtin.os.tag == .windows) lockInRam(gpa, slots);
         return .{ .slots = slots, .mask = n - 1 };
     }
 
     /// Windows cannot lock all of a process in RAM (`os.lockMemory`), so the blocks, which
     /// the acquisition thread writes, are locked one by one. Said once if refused: the ring
     /// works the same, and a block may then wait for its page to be read back in.
-    fn lockInRam(slots: []const Block) void {
-        var total: usize = 0;
-        for (slots) |*b| total += std.mem.sliceAsBytes(b.data).len + std.mem.sliceAsBytes(b.hw_time).len + std.mem.sliceAsBytes(b.ttl).len;
+    ///
+    /// Windows counts locked memory in whole pages, so room is asked for the pages the
+    /// pieces lie in, not for their bytes: thousands of small pieces touch more pages than
+    /// their sizes add up to (asking for the bytes alone was refused on the tower,
+    /// 2026-11-30, with "insufficient quota" at a 3 kB piece).
+    fn lockInRam(gpa: std.mem.Allocator, slots: []const Block) void {
+        const spans = gpa.alloc(PageSpan, slots.len * 3) catch {
+            log.warn("could not lock the acquisition ring in memory (out of memory counting its pages); its pages may be swapped out", .{});
+            return;
+        };
+        defer gpa.free(spans);
+        for (slots, 0..) |*b, k| {
+            spans[3 * k] = .of(std.mem.sliceAsBytes(b.data));
+            spans[3 * k + 1] = .of(std.mem.sliceAsBytes(b.hw_time));
+            spans[3 * k + 2] = .of(std.mem.sliceAsBytes(b.ttl));
+        }
+        const total = pagesCovered(spans) * std.heap.page_size_min;
         var locked = os.growLockable(total);
         if (locked) for (slots) |*b| {
             locked = os.lockRegion(std.mem.sliceAsBytes(b.data)) and
@@ -401,4 +448,28 @@ test "a reader attaches while blocks flow, sees every block from then on, and it
         _ = r.writeSlot().?;
         r.commit();
     }
+}
+
+test "the pages pieces of memory lie in: shared pages once, gaps not at all" {
+    const page = std.heap.page_size_min;
+    // Three small pieces in one page, one straddling into the next, one far away, one empty.
+    var spans = [_]PageSpan{
+        .{ .first = 10, .end = 11 },
+        .{ .first = 10, .end = 11 },
+        .{ .first = 10, .end = 12 },
+        .{ .first = 500, .end = 503 },
+        .{ .first = 0, .end = 0 },
+        .{ .first = 11, .end = 12 },
+    };
+    try std.testing.expectEqual(5, pagesCovered(&spans));
+    var none = [_]PageSpan{};
+    try std.testing.expectEqual(0, pagesCovered(&none));
+    // From addresses: one byte is one page; a piece ending on a page's last byte stays in
+    // it, one byte more reaches the next.
+    const base: [*]const u8 = @ptrFromInt(64 * page);
+    try std.testing.expectEqual(PageSpan{ .first = 64, .end = 65 }, PageSpan.of(base[0..1]));
+    try std.testing.expectEqual(PageSpan{ .first = 64, .end = 65 }, PageSpan.of(base[0..page]));
+    try std.testing.expectEqual(PageSpan{ .first = 64, .end = 66 }, PageSpan.of(base[0 .. page + 1]));
+    try std.testing.expectEqual(PageSpan{ .first = 64, .end = 66 }, PageSpan.of(base[page - 1 .. page + 1]));
+    try std.testing.expectEqual(PageSpan{ .first = 0, .end = 0 }, PageSpan.of(base[0..0]));
 }
