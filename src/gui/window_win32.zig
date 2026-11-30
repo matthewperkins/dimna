@@ -25,9 +25,14 @@
 //!   latency read-out is an estimate here until it is checked against a photodiode, and
 //!   the log says so once. To check: that the compositor's timing is that of the monitor
 //!   the window is on (it is believed to be the primary monitor's).
-//! - **While the user drags the window's edge or title bar**, Windows runs a loop of its
-//!   own inside `pump`, which does not return until the button is let go: the display
-//!   stands still for that long. Acquisition and recording are on other threads.
+//! - **While the user drags the window's edge or title bar** (or has its menu open),
+//!   Windows runs a loop of its own inside the handling of a message and does not come
+//!   back until the button is let go. So that `pump` returns all the same and the display
+//!   goes on drawing, messages are handled on a second stack of the same thread (a fiber):
+//!   `pump` switches to it, and it switches back when the messages waiting are done or,
+//!   inside Windows' loop, on a timer set for the length of the drag. The timer is
+//!   Windows' ordinary one, 10 to 16 ms apart, so during a drag `pump` returns about 60
+//!   times a second and no oftener.
 //! - **Pinch** is not read: `Input.pinch` stays 1. A precision touchpad's two-finger scroll
 //!   arrives as wheel messages and works.
 //! - **Monitors** are named as Windows names them, without the `\\.\` in front:
@@ -60,6 +65,8 @@ const idc_hand = 32649;
 const idc_size_all = 32646;
 
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("dimna");
+/// The timer that runs while Windows is in a loop of its own (see the file's header).
+const modal_timer = 0x64696D;
 
 /// `window.run` on Windows: nothing to set up; `body` runs on the calling thread, inlined
 /// into it.
@@ -130,6 +137,18 @@ pub const Window = struct {
     presented: [64]Presented = undefined,
     num_presented: usize = 0,
 
+    /// The thread's own stack as a fiber, and the fiber that handles messages (see the
+    /// file's header); null where Windows gave none, and then messages are handled on the
+    /// thread's stack and a drag stops the display.
+    main_fiber: ?*anyopaque = null,
+    pump_fiber: ?*anyopaque = null,
+    /// This `init` made the thread a fiber (and `deinit` makes it a thread again).
+    converted: bool = false,
+    /// The message fiber is running.
+    in_pump_fiber: bool = false,
+    /// Windows is in a loop of its own (a drag, a menu), with the timer set.
+    in_modal: bool = false,
+
     /// Creates the window on the calling thread, which must be the one that calls `pump`.
     /// `self` must stay at a fixed address.
     pub fn init(self: *Window, title: [:0]const u8, app_id: [:0]const u8, key_debug: bool) !void {
@@ -150,6 +169,15 @@ pub const Window = struct {
         class.lpszClassName = class_name;
         // The class is the process's: the second window's thread finds it there.
         if (w.RegisterClassExW(&class) == 0 and w.GetLastError() != w.ERROR_CLASS_ALREADY_EXISTS) return error.Win32WindowClass;
+
+        // Before the window: its first messages come during `CreateWindowExW`, on this stack.
+        if (w.IsThreadAFiber() == 0) {
+            self.main_fiber = w.ConvertThreadToFiber(null);
+            self.converted = self.main_fiber != null;
+            if (self.main_fiber != null) self.pump_fiber = w.CreateFiber(256 * 1024, pumpFiber, self);
+        }
+        if (self.pump_fiber == null) log.info("no second stack for the window's messages: the display stands still while the window is dragged", .{});
+        errdefer self.freeFibers();
 
         self.cursors = .{ LoadCursorW(null, idc_arrow), LoadCursorW(null, idc_hand), LoadCursorW(null, idc_size_all) };
         self.listMonitors();
@@ -204,6 +232,34 @@ pub const Window = struct {
         self.hwnd = null;
         if (self.timer != null) _ = w.CloseHandle(self.timer);
         self.timer = null;
+        self.freeFibers();
+    }
+
+    fn freeFibers(self: *Window) void {
+        if (self.pump_fiber) |f| w.DeleteFiber(f);
+        self.pump_fiber = null;
+        if (self.converted) _ = w.ConvertFiberToThread();
+        self.converted = false;
+        self.main_fiber = null;
+    }
+
+    /// The message fiber: handles what is waiting, then gives the thread back to `pump`,
+    /// for ever. It never returns (a fiber's return would end the thread).
+    fn pumpFiber(param: ?*anyopaque) callconv(.c) void {
+        const self: *Window = @ptrCast(@alignCast(param.?));
+        while (true) {
+            drainMessages();
+            self.in_pump_fiber = false;
+            w.SwitchToFiber(self.main_fiber);
+        }
+    }
+
+    fn drainMessages() void {
+        var msg: w.MSG = undefined;
+        while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
+            _ = w.TranslateMessage(&msg);
+            _ = w.DispatchMessageW(&msg);
+        }
     }
 
     /// Makes the window fullscreen on the monitor with this name (`DISPLAY1`): no frame,
@@ -262,11 +318,11 @@ pub const Window = struct {
         if (!self.frame_ready or self.num_pending > 0) wait_ns = @min(wait_ns, @max(self.frame_at_ns - before, 0));
         if (wait_ns > 0) self.wait(wait_ns, timeout_ms < 0 and self.frame_ready and self.num_pending == 0);
 
-        var msg: w.MSG = undefined;
-        while (w.PeekMessageW(&msg, null, 0, 0, w.PM_REMOVE) != 0) {
-            _ = w.TranslateMessage(&msg);
-            _ = w.DispatchMessageW(&msg);
-        }
+        if (self.pump_fiber) |fiber| {
+            // It comes back when the messages are done, or from inside a drag on its timer.
+            self.in_pump_fiber = true;
+            w.SwitchToFiber(fiber);
+        } else drainMessages();
 
         const now = os.nowNs();
         if (now - self.timing_read_ns > 100 * std.time.ns_per_ms) self.readTiming(now);
@@ -440,6 +496,29 @@ pub const Window = struct {
                     self.width = width;
                     self.height = height;
                     self.resized = true;
+                }
+                return 0;
+            },
+            // Windows begins a loop of its own (a drag of the frame, the window's menu) and
+            // will not come back until it is over: a timer brings `pump` back meanwhile.
+            w.WM_ENTERSIZEMOVE, w.WM_ENTERMENULOOP => {
+                if (self.pump_fiber != null and !self.in_modal) {
+                    self.in_modal = w.SetTimer(hwnd, modal_timer, 1, null) != 0;
+                }
+                return null;
+            },
+            w.WM_EXITSIZEMOVE, w.WM_EXITMENULOOP => {
+                if (self.in_modal) _ = w.KillTimer(hwnd, modal_timer);
+                self.in_modal = false;
+                return null;
+            },
+            w.WM_TIMER => {
+                if (wp != modal_timer) return null;
+                // Back to `pump`'s caller; the next `pump` comes back to here, and Windows'
+                // loop goes on from where it was.
+                if (self.in_modal and self.in_pump_fiber) {
+                    self.in_pump_fiber = false;
+                    w.SwitchToFiber(self.main_fiber);
                 }
                 return 0;
             },

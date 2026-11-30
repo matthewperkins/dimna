@@ -503,9 +503,29 @@ Seen, and not changed:
 - Segoe UI draws Persian itself, so the tests that want a separate Persian font skip.
 - The link from the office host dropped once for a minute or two and came back.
 
-Not yet run: the display (a program started over ssh is not on the desktop;
-`run-display.cmd` in the test folder starts it on the simulator for whoever sits at the
-tower), Ctrl-C, sound, the board, the driver DLL.
+**The display, started by the owner at the tower the same day** (simulator, an NVIDIA RTX
+2000 Ada, a 60 Hz screen): the display, the control window and the tiles appear and draw,
+text included.
+
+- **Frames aimed at the refresh hitched**, in a window and fullscreen (`--monitor
+  DISPLAY1`), though the log counted every frame as on time: the refresh times are worked
+  out from the compositor's timing, not reported, and are not good enough to aim at. A
+  wider margin (8 or 14 ms) looked better until the machine was busy. **Frames shown at
+  once, drawn as samples arrive** (`--tearing`) scrolled evenly in a window and fullscreen,
+  also with the machine compiling. That is now the default on Windows (`args.zig`:
+  `tearing`, present mode `immediate`); `tearing = false` in the config goes back.
+  The latency figure in that mode is still an estimate.
+- **Dragging the window stopped the display.** Messages are now handled on a fiber, and a
+  timer brings `pump` back during a drag (`window_win32.zig`'s header): the owner saw the
+  data go on painting while dragging.
+- Sound: the mixer allows 480 frames a period and nothing shorter on this machine; the
+  log's figure was about 35 ms (queue 14, device 20), which leaves out what the header of
+  `audio_wasapi.zig` says it leaves out.
+
+Not yet run: Ctrl-C, a recording from the display, the board, the driver DLL. (A program
+started over ssh is not on the desktop;
+`run-display.cmd` in the test folder starts the display on the simulator for whoever sits
+at the tower.)
 
 ## The day on Windows
 

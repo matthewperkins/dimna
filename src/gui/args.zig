@@ -16,7 +16,19 @@ const mac_control_font_px = 24;
 
 /// macOS waits for the refresh by default (the owner's choice by eye, 2026-11-16: about 20
 /// ms behind, but the scroll is even on a 60 Hz screen); `--tearing` is the quick mode.
-const present_default: gpu_mod.PresentMode = if (builtin.os.tag == .macos) .fifo else .auto;
+///
+/// Windows shows each frame at once and draws as samples arrive by default (`tearing`, as
+/// `--tearing` gives elsewhere): the owner's choice by eye on the tower, 2026-11-30.
+/// Windows does not say when a frame reached the screen, and frames aimed at the refresh
+/// times worked out instead (window_win32.zig) hitched, in a window and fullscreen, while
+/// this mode scrolled evenly in both, also with the machine busy. `tearing = false` in the
+/// config goes back to aiming at the refresh.
+const tearing_default = builtin.os.tag == .windows;
+const present_default: gpu_mod.PresentMode = switch (builtin.os.tag) {
+    .macos => .fifo,
+    .windows => .immediate,
+    else => .auto,
+};
 
 pub const Args = struct {
     seconds: f64 = 0,
@@ -29,7 +41,7 @@ pub const Args = struct {
     margin_ms: f64 = -1,
     script: []const u8 = "",
     monitor: []const u8 = "",
-    tearing: bool = false,
+    tearing: bool = tearing_default,
     /// An image the GUI's colours are taken from (`scheme_image` in the config; "" = the
     /// built-in colours). Not resolved: see `scheme.resolvePath`.
     scheme_image: []const u8 = "",
@@ -225,7 +237,8 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.scheme_image = e.value.string;
         } else if (std.mem.eql(u8, e.key, "tearing") and e.value == .boolean) {
             a.tearing = e.value.boolean;
-            if (a.tearing) a.present = .immediate;
+            // Off where it is the default (Windows): the present mode that goes with it too.
+            if (a.tearing) a.present = .immediate else if (tearing_default) a.present = .auto;
         } else log.warn("config line {d}: unknown key '{s}' or wrong type", .{ e.line, e.key });
     }
 }
