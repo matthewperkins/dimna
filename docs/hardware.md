@@ -13,6 +13,15 @@ implemented. `src/ft600.zig` enforces this: every control transfer goes through 
 that refuses any request outside a fixed list (in particular 0x40 0xcf) before it reaches the
 kernel, and its tests fail if the list or that rule is broken.
 
+With `--driver d3xx`, and always on Windows (where the board's FT600 belongs to FTDI's driver
+and `d3xx` is the only transport), the requests are made by FTDI's closed library, not by
+`src/ft600.zig`, so its guard does not stand in the way. That library has a function that
+writes the chip configuration (`FT_Set` + `ChipConfiguration`). What holds there is weaker: a
+promise that nothing dimna builds calls it. liboni's FT600 driver calls only the function that
+reads the configuration, and a test in `src/ft600.zig` fails if any file under `src/` or
+`vendor/liboni/` so much as names the one that writes it. A driver library built by someone
+else (Open Ephys's own `libonidriver_ft600.dll`) is outside that test.
+
 ## Changing settings while acquiring
 
 `Acquisition.applySettings` sorts a change (`acquisition.classify`):

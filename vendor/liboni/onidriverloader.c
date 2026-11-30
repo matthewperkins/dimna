@@ -103,7 +103,12 @@ int oni_create_driver(const char* lib_name, oni_driver_t* driver)
         size_t plen = strlen(oni_driver_search_dir) + 1 + len + 1;
         char* path = malloc(plen);
         if (path) {
+#ifdef _WIN32
+            // dimna patch: LoadLibraryEx wants backslashes in a path.
+            snprintf(path, plen, "%s\\%s", oni_driver_search_dir, full_lib_name);
+#else
             snprintf(path, plen, "%s/%s", oni_driver_search_dir, full_lib_name);
+#endif
             handle = open_library(path);
             free(path);
         }

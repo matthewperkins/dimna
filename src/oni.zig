@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const c = @import("c");
+const os = @import("os.zig");
 const log = std.log.scoped(.oni);
 
 pub const Device = c.oni_device_t;
@@ -215,6 +216,12 @@ pub fn configureDriverSearch(io: std.Io, env: *const std.process.Environ.Map, bu
         const path = std.fmt.bufPrint(&store[3], "{s}/{s}", .{ d, lib }) catch continue;
         std.Io.Dir.accessAbsolute(io, path, .{}) catch continue;
         const dir = std.fmt.bufPrintSentinel(buf, "{s}", .{d}, 0) catch continue;
+        // Windows: its own separator throughout (the loader's call wants it), and the
+        // folder also searched for what the driver itself needs (FTDI's FTD3XX.dll).
+        if (windows) {
+            std.mem.replaceScalar(u8, dir, '/', '\\');
+            os.addLibraryDir(dir);
+        }
         setDriverSearchDir(dir);
         return dir;
     }

@@ -417,3 +417,58 @@ test "no other file under src/ calls a control transfer, and only USB backends d
     try std.testing.expect(seen_gui and files > 40 and backend_defs >= 1);
     try std.testing.expectEqual(0, bad);
 }
+
+test "nothing in src/ or liboni names the call that writes the chip configuration" {
+    // Where the FT600 belongs to FTDI's driver (Windows, and `--driver d3xx` anywhere),
+    // requests do not pass through this file: FTDI's library makes them, and it has a
+    // function that writes the chip configuration. The rule there is that nothing dimna
+    // builds calls it, which this test holds to by its name: no file under src/ or
+    // vendor/liboni (liboni and its FT600 driver, whatever the file's kind) contains it.
+    // The spelling is split so that this file does not.
+    //
+    // Not seen: a call by a name made at run time, FTDI's library itself (closed), and a
+    // driver library built from other source (Open Ephys's own `libonidriver_ft600.dll`).
+    const write_call = "FT_Set" ++ "ChipConfiguration";
+    const read_call = "FT_Get" ++ "ChipConfiguration";
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var up_buf: [3 * 16 + 3]u8 = undefined;
+    var src = for (0..16) |depth| {
+        const p = up_buf[0 .. 3 * depth + 3];
+        for (0..depth) |k| @memcpy(p[3 * k ..][0..3], "../");
+        @memcpy(p[3 * depth ..], "src");
+        var d = std.Io.Dir.cwd().openDir(io, p, .{ .iterate = true }) catch continue;
+        if (d.access(io, "ft600.zig", .{})) |_| break d else |_| d.close(io);
+    } else {
+        std.debug.print("no src/ holding ft600.zig in the current folder or above it\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    defer src.close(io);
+    var liboni = try src.openDir(io, "../vendor/liboni", .{ .iterate = true });
+    defer liboni.close(io);
+    var bad: usize = 0;
+    var files: usize = 0;
+    // The driver that talks to FTDI's library was among the files read: it has the call
+    // that reads the chip configuration.
+    var seen_driver = false;
+    for ([_]std.Io.Dir{ src, liboni }, [_][]const u8{ "src", "vendor/liboni" }) |dir, name| {
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            files += 1;
+            const text = try dir.readFileAlloc(io, entry.path, gpa, .limited(64 << 20));
+            defer gpa.free(text);
+            if (std.mem.endsWith(u8, entry.path, "onidriver_ft600.c") and std.mem.indexOf(u8, text, read_call) != null) seen_driver = true;
+            var line_no: usize = 1;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| : (line_no += 1) {
+                if (std.mem.indexOf(u8, line, write_call) == null) continue;
+                std.debug.print("{s}/{s}:{d}: names the call that writes the FT600's chip configuration\n", .{ name, entry.path, line_no });
+                bad += 1;
+            }
+        }
+    }
+    try std.testing.expect(seen_driver and files > 40);
+    try std.testing.expectEqual(0, bad);
+}

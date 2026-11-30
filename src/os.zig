@@ -183,6 +183,13 @@ pub fn allowSleep(awake: *Awake) void {
 /// a shutdown.
 pub const onInterrupt = if (builtin.os.tag == .windows) impl.onInterrupt else {};
 
+/// Windows only (elsewhere nothing): adds `dir` to the folders Windows searches for the
+/// libraries a library loaded later depends on. liboni's driver is loaded from a folder of
+/// its own, and Windows does not look there for FTDI's `FTD3XX.dll`, which it needs.
+pub fn addLibraryDir(dir: [:0]const u8) void {
+    if (builtin.os.tag == .windows) impl.addLibraryDir(dir);
+}
+
 /// The folder for temporary files, without a trailing separator, for the tests: `/tmp`, on
 /// Windows `%TEMP%`. `buf` must hold it.
 pub fn tempDir(buf: []u8) []const u8 {

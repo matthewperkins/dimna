@@ -394,6 +394,21 @@ pub fn onInterrupt(handler: *const fn () void) void {
     _ = SetConsoleCtrlHandler(&onConsoleCtrl, 1);
 }
 
+extern "kernel32" fn AddDllDirectory(dir: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+
+/// Adds `dir` (a full path) to the folders searched for a loaded library's own libraries
+/// (`AddDllDirectory`: it counts for loads that ask for the default folders, as liboni's
+/// does). Logs if Windows refuses.
+pub fn addLibraryDir(dir: [:0]const u8) void {
+    var buf: [max_path:0]u16 = undefined;
+    const w = wide(&buf, dir) orelse return;
+    // Windows wants its own separator here.
+    for (buf[0..std.mem.len(w)]) |*unit| {
+        if (unit.* == '/') unit.* = '\\';
+    }
+    if (AddDllDirectory(w) == null) log.warn("could not add {s} to the folders searched for libraries (error {d})", .{ dir, GetLastError() });
+}
+
 /// The folder for temporary files, without a trailing separator: `%TEMP%`, else the
 /// current folder.
 pub fn tempDir(buf: []u8) []const u8 {
