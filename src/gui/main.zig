@@ -448,6 +448,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // source's counters anew): what the alarms add to the present ones.
     var carried: session.Alarms.Counts = .{};
     catchStopSignals();
+    // Windows: the loop's wakes must not wait behind other programs' threads.
+    dimna.os.setThreadAboveOthers();
     while (!win.closed) {
         if (builtin.os.tag == .windows) {
             if (stop_asked.load(.acquire)) {

@@ -183,6 +183,15 @@ pub fn allowSleep(awake: *Awake) void {
 /// a shutdown.
 pub const onInterrupt = if (builtin.os.tag == .windows) impl.onInterrupt else {};
 
+/// Windows only (elsewhere nothing): puts the calling thread ahead of ordinary threads, so
+/// that it wakes on time while other programs keep every processor busy. Below the
+/// acquisition thread's priority (`setThreadRealtime`). For the display's loop: on the
+/// tower, with a compiler running, its frames came up to 20 ms late without this
+/// (2026-11-30). Linux's scheduler has not needed it.
+pub fn setThreadAboveOthers() void {
+    if (builtin.os.tag == .windows) impl.setThreadAboveOthers();
+}
+
 /// Windows only (elsewhere nothing): adds `dir` to the folders Windows searches for the
 /// libraries a library loaded later depends on. liboni's driver is loaded from a folder of
 /// its own, and Windows does not look there for FTDI's `FTD3XX.dll`, which it needs.

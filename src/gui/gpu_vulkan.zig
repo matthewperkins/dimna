@@ -35,6 +35,127 @@ const max_rows = gpu.max_rows;
 const max_gain_panels = gpu.max_gain_panels;
 
 const windows = builtin.os.tag == .windows;
+const PresentLog = @import("present_log.zig").PresentLog;
+const Atomic = std.atomic.Value;
+
+/// Windows, for frames shown at once (present mode `immediate`): a thread that waits for
+/// each frame handed over to be shown (`vkWaitForPresentKHR`, where the driver has
+/// `VK_KHR_present_id` and `VK_KHR_present_wait`) and puts the time in the window's
+/// `PresentLog`. Windows itself tells a Vulkan swapchain nothing of when a frame reached
+/// the screen; this is the driver's word for it. The time is when the wait returned, so it
+/// is late by however long the thread took to wake. On the heap: the thread holds its
+/// address.
+///
+/// The swapchain may be used by the drawing thread while this one waits on it (the
+/// extension says so), but not destroyed: `pause` is called before that, and `resumeWith`
+/// after there is a new one.
+const PresentWatch = struct {
+    dev: vk.DeviceProxy,
+    log: *PresentLog,
+    /// The swapchain's handle, 0 while there is none to wait on.
+    swapchain: Atomic(u64) = .init(0),
+    /// Frames handed over, for the thread: one thread puts (the drawing one), one takes.
+    frames: [capacity]Frame = undefined,
+    put_count: Atomic(u64) = .init(0),
+    taken_count: Atomic(u64) = .init(0),
+    /// The number given to the last frame handed over; each is greater than the one before.
+    last_id: u64 = 0,
+    /// The swapchain's age: frames of an older swapchain are not waited for.
+    generation: Atomic(u32) = .init(0),
+    stop: Atomic(bool) = .init(false),
+    paused: Atomic(bool) = .init(true),
+    /// The thread is inside `vkWaitForPresentKHR`.
+    waiting: Atomic(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    const capacity = 64;
+    const Frame = struct { id: u64, tag: u64, generation: u32 };
+    /// One wait's length: how long `pause` may have to wait for the thread.
+    const wait_ns = 20 * std.time.ns_per_ms;
+    /// A frame not shown after this many waits is given up (a window that is covered or
+    /// minimised shows none).
+    const max_waits = 10;
+
+    fn create(gpa: std.mem.Allocator, dev: vk.DeviceProxy, log_out: *PresentLog) ?*PresentWatch {
+        const self = gpa.create(PresentWatch) catch return null;
+        self.* = .{ .dev = dev, .log = log_out };
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch {
+            gpa.destroy(self);
+            return null;
+        };
+        log_out.reporting.store(true, .release);
+        return self;
+    }
+
+    fn destroy(self: *PresentWatch, gpa: std.mem.Allocator) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        gpa.destroy(self);
+    }
+
+    /// Before the swapchain is destroyed: returns when the thread is not using it.
+    fn pause(self: *PresentWatch) void {
+        self.paused.store(true, .seq_cst);
+        while (self.waiting.load(.seq_cst)) os.sleepNs(200 * std.time.ns_per_us);
+        _ = self.generation.fetchAdd(1, .release);
+        self.swapchain.store(0, .release);
+    }
+
+    fn resumeWith(self: *PresentWatch, swapchain: vk.SwapchainKHR) void {
+        self.swapchain.store(@backingInt(swapchain), .release);
+        self.paused.store(false, .seq_cst);
+    }
+
+    /// The number for the frame about to be handed over.
+    fn nextId(self: *PresentWatch) u64 {
+        self.last_id += 1;
+        return self.last_id;
+    }
+
+    /// The frame numbered `id` was handed over, with the window's tag `tag`.
+    fn handedOver(self: *PresentWatch, id: u64, tag: u64) void {
+        const n = self.put_count.load(.monotonic);
+        if (n - self.taken_count.load(.acquire) >= capacity) return;
+        self.frames[n % capacity] = .{ .id = id, .tag = tag, .generation = self.generation.load(.monotonic) };
+        self.put_count.store(n + 1, .release);
+    }
+
+    fn run(self: *PresentWatch) void {
+        var waits: u32 = 0;
+        while (!self.stop.load(.acquire)) {
+            const n = self.taken_count.load(.monotonic);
+            if (n == self.put_count.load(.acquire)) {
+                os.sleepNs(250 * std.time.ns_per_us);
+                continue;
+            }
+            const frame = self.frames[n % capacity];
+            if (frame.generation != self.generation.load(.acquire)) {
+                // Of a swapchain that is gone.
+                self.taken_count.store(n + 1, .release);
+                waits = 0;
+                continue;
+            }
+            self.waiting.store(true, .seq_cst);
+            if (self.paused.load(.seq_cst)) {
+                self.waiting.store(false, .seq_cst);
+                os.sleepNs(250 * std.time.ns_per_us);
+                continue;
+            }
+            const swapchain: vk.SwapchainKHR = @fromBackingInt(@intCast(self.swapchain.load(.acquire)));
+            const result = self.dev.waitForPresentKHR(swapchain, frame.id, wait_ns);
+            const now = os.nowNs();
+            self.waiting.store(false, .seq_cst);
+            const shown = if (result) |r| r == .success or r == .suboptimal_khr else |_| false;
+            const failed = if (result) |_| false else |_| true;
+            if (shown) self.log.put(frame.tag, now);
+            waits += 1;
+            if (shown or failed or waits >= max_waits) {
+                self.taken_count.store(n + 1, .release);
+                waits = 0;
+            }
+        }
+    }
+};
 
 /// Linux: the system's libvulkan, linked.
 extern fn vkGetInstanceProcAddr(instance: ?vk.Instance, name: [*:0]const u8) vk.PfnVoidFunction;
@@ -66,8 +187,9 @@ const vulkan_dll = struct {
 
 /// Where frames go: the window's surface. Linux: a Wayland surface on its connection, which
 /// the compositor shows. Windows: a window of this program.
+/// Windows also: where the window takes the frames the driver reports as shown.
 pub const Target = if (windows)
-    struct { hinstance: *anyopaque, hwnd: *anyopaque }
+    struct { hinstance: *anyopaque, hwnd: *anyopaque, presents: *PresentLog }
 else
     struct { display: *anyopaque, surface: *anyopaque };
 
@@ -95,6 +217,8 @@ pub const Gpu = struct {
     queue: vk.Queue,
     queue_family: u32,
     mem_props: vk.PhysicalDeviceMemoryProperties,
+    /// Windows, where the driver can say when a frame was shown: the thread that asks it.
+    watch: ?*PresentWatch = null,
     /// False when the instance belongs to another Gpu (`init`'s `share`).
     owns_instance: bool = true,
 
@@ -219,7 +343,8 @@ pub const Gpu = struct {
         const props = instance.getPhysicalDeviceProperties(pdev);
         log.info("Vulkan device: {s}", .{std.mem.sliceTo(&props.device_name, 0)});
 
-        const device_handle = try createDevice(instance, pdev, chosen_family);
+        const present_wait = windows and canWaitForPresent(gpa, instance, pdev);
+        const device_handle = try createDevice(instance, pdev, chosen_family, present_wait);
         const vkd = try gpa.create(vk.DeviceWrapper);
         errdefer gpa.destroy(vkd);
         vkd.* = vk.DeviceWrapper.load(device_handle, vki.dispatch.vkGetDeviceProcAddr.?);
@@ -243,6 +368,14 @@ pub const Gpu = struct {
         self.surface_format = try chooseSurfaceFormat(gpa, instance, pdev, surface);
         self.present_mode = try choosePresentMode(gpa, instance, pdev, surface, mode);
         log.info("surface format {t}, present mode {t}", .{ self.surface_format.format, self.present_mode });
+        // Only for frames shown at once. For frames that wait for a refresh the driver's
+        // word came when the frame was handed over, not when it was shown (the tower's
+        // NVIDIA 551.61, 2026-11-30), and the window works their times out instead.
+        if (windows and present_wait and self.present_mode == .immediate_khr) {
+            self.watch = PresentWatch.create(gpa, dev, target.presents);
+            if (self.watch != null) log.info("frames are shown at once; the driver says when each was handed to the screen (VK_KHR_present_wait)", .{});
+        }
+        errdefer if (self.watch) |watch| watch.destroy(gpa);
 
         try self.createRenderPass();
         try self.createCommandBuffer();
@@ -297,16 +430,41 @@ pub const Gpu = struct {
         return .{ pdev, chosen_family };
     }
 
-    fn createDevice(instance: vk.InstanceProxy, pdev: vk.PhysicalDevice, queue_family: u32) !vk.Device {
+    /// Whether the device has the two extensions by which a frame's showing can be waited
+    /// for, and says it supports what they are for.
+    fn canWaitForPresent(gpa: std.mem.Allocator, instance: vk.InstanceProxy, pdev: vk.PhysicalDevice) bool {
+        const exts = instance.enumerateDeviceExtensionPropertiesAlloc(pdev, null, gpa) catch return false;
+        defer gpa.free(exts);
+        var has_id = false;
+        var has_wait = false;
+        for (exts) |e| {
+            const name = std.mem.sliceTo(&e.extension_name, 0);
+            if (std.mem.eql(u8, name, "VK_KHR_present_id")) has_id = true;
+            if (std.mem.eql(u8, name, "VK_KHR_present_wait")) has_wait = true;
+        }
+        if (!has_id or !has_wait) return false;
+        var wait_feature: vk.PhysicalDevicePresentWaitFeaturesKHR = .{};
+        var id_feature: vk.PhysicalDevicePresentIdFeaturesKHR = .{ .p_next = &wait_feature };
+        var features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &id_feature, .features = .{} };
+        instance.getPhysicalDeviceFeatures2(pdev, &features);
+        return id_feature.present_id == .true and wait_feature.present_wait == .true;
+    }
+
+    fn createDevice(instance: vk.InstanceProxy, pdev: vk.PhysicalDevice, queue_family: u32, present_wait: bool) !vk.Device {
         const priority = [_]f32{1.0};
-        const device_exts = [_][*:0]const u8{"VK_KHR_swapchain"};
+        const plain_exts = [_][*:0]const u8{"VK_KHR_swapchain"};
+        const wait_exts = [_][*:0]const u8{ "VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait" };
+        const device_exts: []const [*:0]const u8 = if (present_wait) &wait_exts else &plain_exts;
+        var wait_feature: vk.PhysicalDevicePresentWaitFeaturesKHR = .{ .present_wait = .true };
+        const id_feature: vk.PhysicalDevicePresentIdFeaturesKHR = .{ .present_id = .true, .p_next = &wait_feature };
         return instance.createDevice(pdev, &.{
+            .p_next = if (present_wait) &id_feature else null,
             .queue_create_info_count = 1,
             .p_queue_create_infos = &[_]vk.DeviceQueueCreateInfo{
                 .{ .queue_family_index = queue_family, .queue_count = 1, .p_queue_priorities = &priority },
             },
             .enabled_extension_count = @intCast(device_exts.len),
-            .pp_enabled_extension_names = &device_exts,
+            .pp_enabled_extension_names = device_exts.ptr,
         }, null);
     }
 
@@ -396,6 +554,11 @@ pub const Gpu = struct {
 
     pub fn deinit(self: *Gpu) void {
         const dev = self.dev;
+        if (self.watch) |watch| {
+            watch.pause();
+            watch.destroy(self.gpa);
+            self.watch = null;
+        }
         dev.deviceWaitIdle() catch {};
         self.destroySwapchainViews();
         if (self.swapchain != .null) dev.destroySwapchainKHR(self.swapchain, null);
@@ -1085,6 +1248,8 @@ pub const Gpu = struct {
     pub fn resize(self: *Gpu, width: u32, height: u32) !void {
         const dev = self.dev;
         try dev.deviceWaitIdle();
+        // The swapchain is about to be replaced: nothing may be waiting on it.
+        if (self.watch) |watch| watch.pause();
         self.destroySwapchainViews();
         const caps = try self.instance.getPhysicalDeviceSurfaceCapabilitiesKHR(self.pdev, self.surface);
         // On Wayland the surface has no size of its own: the swapchain defines it. On
@@ -1121,6 +1286,7 @@ pub const Gpu = struct {
             .old_swapchain = old,
         }, null);
         if (old != .null) dev.destroySwapchainKHR(old, null);
+        if (self.watch) |watch| watch.resumeWith(self.swapchain);
         self.images = try dev.getSwapchainImagesAllocKHR(self.swapchain, self.gpa);
         self.views = try self.gpa.alloc(vk.ImageView, self.images.len);
         self.framebuffers = try self.gpa.alloc(vk.Framebuffer, self.images.len);
@@ -1301,7 +1467,11 @@ pub const Gpu = struct {
             self.last_render_ns = @intCast(os.nowNs() - t0);
         }
         before_present(context);
+        // Numbered, where the driver can be asked when it was shown (Windows).
+        const present_id: u64 = if (self.watch) |watch| watch.nextId() else 0;
+        const id_info: vk.PresentIdKHR = .{ .swapchain_count = 1, .p_present_ids = @ptrCast(&present_id) };
         const result = dev.queuePresentKHR(self.queue, &.{
+            .p_next = if (self.watch != null) &id_info else null,
             .wait_semaphore_count = 1,
             .p_wait_semaphores = &[_]vk.Semaphore{self.render_done[acquired.image_index]},
             .swapchain_count = 1,
@@ -1311,6 +1481,8 @@ pub const Gpu = struct {
             error.OutOfDateKHR => return .out_of_date,
             else => return e,
         };
+        // `before_present` left the window's tag for this frame in its mailbox.
+        if (self.watch) |watch| watch.handedOver(present_id, watch.log.next_tag);
         return if (result == .suboptimal_khr) .out_of_date else .presented;
     }
 };

@@ -522,6 +522,30 @@ text included.
   log's figure was about 35 ms (queue 14, device 20), which leaves out what the header of
   `audio_wasapi.zig` says it leaves out.
 
+**Aiming frames at the refresh, tried three ways the same day**, each seen by the owner:
+
+- With the compositor's timing as the refresh (`DwmGetCompositionTimingInfo`): uneven.
+- With the driver's word for each frame (`VK_KHR_present_wait`, which the tower's NVIDIA
+  551.61 has; `VK_EXT_present_timing` it has not): worse. The word comes when the frame is
+  handed over, not when it is shown: 57 to 89 "shown" a second on a 60 Hz screen.
+- With the monitor's own refresh, timed by a thread through DXGI (`WaitForVBlank`): no
+  better, and it showed why: the compositor's timing was within 0.13 ms of the monitor's
+  all along. The refresh times were right; what happens to a frame after it is handed
+  over is what cannot be seen, so the pacer has nothing to correct by.
+
+What did help: **the display loop's thread above ordinary threads** (`os.setThreadAboveOthers`;
+with a compiler running, 14 late frames a second became 3 in 43 s), and **the present mode
+`fifo`**, one frame queued a refresh, which the owner found the smoothest of all.
+
+**Decided with the owner: Windows has two ways of showing frames and no others**
+(`args.zig`, `windowsModes`): by default at once, drawn as samples arrive (`immediate`),
+and with `--no-tearing` (or `tearing = false`, or `--present fifo`) queued one a refresh.
+`mailbox` and `auto` are not offered there. In the default mode the latency figure is the
+driver's time of handing over; in the other it is the first refresh after handing over,
+which leaves out the queue and the compositor: a refresh or two more is likely, and is
+not measured. A smooth mode that is also quick would need DXGI's own swapchain
+(`windows-direct3d.md`).
+
 Not yet run: Ctrl-C, a recording from the display, the board, the driver DLL. (A program
 started over ssh is not on the desktop;
 `run-display.cmd` in the test folder starts the display on the simulator for whoever sits

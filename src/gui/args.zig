@@ -17,12 +17,18 @@ const mac_control_font_px = 24;
 /// macOS waits for the refresh by default (the owner's choice by eye, 2026-11-16: about 20
 /// ms behind, but the scroll is even on a 60 Hz screen); `--tearing` is the quick mode.
 ///
-/// Windows shows each frame at once and draws as samples arrive by default (`tearing`, as
-/// `--tearing` gives elsewhere): the owner's choice by eye on the tower, 2026-11-30.
-/// Windows does not say when a frame reached the screen, and frames aimed at the refresh
-/// times worked out instead (window_win32.zig) hitched, in a window and fullscreen, while
-/// this mode scrolled evenly in both, also with the machine busy. `tearing = false` in the
-/// config goes back to aiming at the refresh.
+/// Windows has two ways and no others (`windowsModes`), the owner's choice by eye on the
+/// tower, 2026-11-30:
+///
+/// - by default each frame is shown at once and drawn as samples arrive (`tearing`, as
+///   `--tearing` gives elsewhere): the quick one, and even there, in a window and
+///   fullscreen, also with the machine busy;
+/// - `--no-tearing` (`tearing = false`, or `--present fifo`) queues one frame a refresh
+///   (present mode `fifo`): the smoothest, later by a refresh or two (not measured).
+///
+/// Frames aimed at the refresh and shown as soon as they can be (`mailbox`, Linux's way)
+/// were uneven there whatever the refresh times were taken from: Windows tells a Vulkan
+/// swapchain nothing of when a frame was shown, so the pacer cannot correct itself.
 const tearing_default = builtin.os.tag == .windows;
 const present_default: gpu_mod.PresentMode = switch (builtin.os.tag) {
     .macos => .fifo,
@@ -121,6 +127,8 @@ pub const usage =
     \\  --swatch OUT.png    where --print-scheme writes its swatch
     \\  --tearing           show each frame at once, mid-scan (lowest latency; implies
     \\                      --present immediate and --free 2; see docs/latency.md)
+    \\  --no-tearing        Windows, where showing frames at once is the default: queue
+    \\                      one frame a refresh instead (smoothest, a refresh or two later)
     \\  --free MS           draw whenever new samples have arrived, at most every MS ms
     \\  --margin-ms MS      draw this long before each refresh (default: 3, adapted)
     \\  --present auto|mailbox|immediate|fifo    the Vulkan present mode
@@ -238,7 +246,7 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
         } else if (std.mem.eql(u8, e.key, "tearing") and e.value == .boolean) {
             a.tearing = e.value.boolean;
             // Off where it is the default (Windows): the present mode that goes with it too.
-            if (a.tearing) a.present = .immediate else if (tearing_default) a.present = .auto;
+            if (a.tearing) a.present = .immediate else if (tearing_default) a.present = .fifo;
         } else log.warn("config line {d}: unknown key '{s}' or wrong type", .{ e.line, e.key });
     }
 }
@@ -281,6 +289,10 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             a.print_scheme = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--swatch")) {
             a.swatch = try next(args, &i, arg);
+        } else if (std.mem.eql(u8, arg, "--no-tearing")) {
+            // Where tearing is the default (Windows): frames aimed at the refresh instead.
+            a.tearing = false;
+            if (a.present == .immediate) a.present = if (builtin.os.tag == .windows) .fifo else .auto;
         } else if (std.mem.eql(u8, arg, "--tearing")) {
             a.tearing = true;
             a.present = .immediate;
@@ -347,9 +359,43 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             return error.BadArgs;
         }
     }
+    if (builtin.os.tag == .windows) {
+        const modes = windowsModes(a.tearing, a.present);
+        if (a.present == .mailbox or a.present == .auto) log.warn("--present {t} is not offered on Windows (frames aimed at the refresh are uneven there): {s}", .{
+            a.present, if (modes.tearing) "frames are shown at once" else "frames are queued one a refresh (fifo)",
+        });
+        a.tearing = modes.tearing;
+        a.present = modes.present;
+    }
     // Tearing shows frames as they are presented, so draw as samples arrive.
     if (a.tearing and a.free_ms < 0) a.free_ms = 2;
     return a;
+}
+
+/// The two ways Windows has (see `tearing_default`), from what was asked for: `fifo` asked
+/// for is the smooth one whatever `tearing` says; otherwise `tearing` decides, and the
+/// present mode follows it.
+fn windowsModes(tearing: bool, present: gpu_mod.PresentMode) struct { tearing: bool, present: gpu_mod.PresentMode } {
+    if (present == .fifo or !tearing) return .{ .tearing = false, .present = .fifo };
+    return .{ .tearing = true, .present = .immediate };
+}
+
+test "Windows' two ways of showing frames: at once, or queued one a refresh" {
+    const T = @TypeOf(windowsModes(true, .auto));
+    const at_once: T = .{ .tearing = true, .present = .immediate };
+    const queued: T = .{ .tearing = false, .present = .fifo };
+    // The default, and --tearing.
+    try std.testing.expectEqual(at_once, windowsModes(true, .immediate));
+    // --no-tearing, tearing = false in the config.
+    try std.testing.expectEqual(queued, windowsModes(false, .fifo));
+    try std.testing.expectEqual(queued, windowsModes(false, .immediate));
+    // --present fifo alone.
+    try std.testing.expectEqual(queued, windowsModes(true, .fifo));
+    // The modes not offered fall to one of the two, by `tearing`.
+    try std.testing.expectEqual(at_once, windowsModes(true, .mailbox));
+    try std.testing.expectEqual(at_once, windowsModes(true, .auto));
+    try std.testing.expectEqual(queued, windowsModes(false, .mailbox));
+    try std.testing.expectEqual(queued, windowsModes(false, .auto));
 }
 
 /// `--audio-period`'s value, or null if it is not one `audio_out.validPeriod` accepts.

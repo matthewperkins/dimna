@@ -16,15 +16,23 @@
 //!   1280 x 800 at 100 % and grows with the system's scale.
 //! - **`frame_ready` and the presentation times are worked out, not reported.** Windows
 //!   has no frame callback and tells a Vulkan swapchain nothing about when a frame reached
-//!   the screen. This backend reads the time of a refresh and the refresh period from the
-//!   compositor (`DwmGetCompositionTimingInfo`, on the performance counter, which is the
-//!   clock `nowNs` reads) and takes each frame as shown at the first refresh after it was
-//!   handed over. That is right for a frame the screen takes directly at a refresh, a
-//!   refresh early for one the compositor puts together first (a window that is not
-//!   fullscreen), and up to a refresh late for one shown at once with tearing. So the
-//!   latency read-out is an estimate here until it is checked against a photodiode, and
-//!   the log says so once. To check: that the compositor's timing is that of the monitor
-//!   the window is on (it is believed to be the primary monitor's).
+//!   the screen. What is known is when the monitor refreshes: a thread of this file waits
+//!   on each refresh of the monitor the first window is on (DXGI's `WaitForVBlank`,
+//!   through `vblank_shim.c`) and keeps its time and period, on the clock `nowNs` reads.
+//!   A frame handed over is taken as shown at the first refresh after that, and
+//!   `frame_ready` is set then. That is right for a frame the screen takes directly at a
+//!   refresh, and a refresh early for one the compositor puts together first (a window
+//!   that is not fullscreen). Where DXGI gives no monitor, the compositor's own timing
+//!   (`DwmGetCompositionTimingInfo`) is used instead; frames aimed at that hitched on the
+//!   tower (2026-11-30). One monitor's refresh serves all windows: with monitors of
+//!   different rates, a window on another is paced to the wrong one.
+//! - **Frames shown at once (the present mode `immediate`, Windows' default) are another
+//!   case**: the graphics driver can say when each was handed to the screen
+//!   (`VK_KHR_present_wait`; gpu_vulkan.zig), and `pump` reports those times from
+//!   `presents` (present_log.zig) instead. On the tower's driver that word comes when the
+//!   frame is handed over, not at a refresh (seen 2026-11-30: 57 to 89 a second on a
+//!   60 Hz screen), which is the truth for a frame shown mid-scan and useless for aiming
+//!   at a refresh: so it is used for that mode only.
 //! - **While the user drags the window's edge or title bar** (or has its menu open),
 //!   Windows runs a loop of its own inside the handling of a message and does not come
 //!   back until the button is let go. So that `pump` returns all the same and the display
@@ -56,6 +64,8 @@ const Cursor = window.Cursor;
 const Input = window.Input;
 const Presented = window.Presented;
 const Target = @import("gpu.zig").Target;
+const PresentLog = @import("present_log.zig").PresentLog;
+const vb = @import("vblank_shim");
 
 // The system's cursors are named by small numbers passed where a string goes; an odd one
 // is not a valid address of 16-bit characters, so the name is declared as a number here.
@@ -86,6 +96,114 @@ const Monitor = struct {
         return self.name_buf[0..self.name_len];
     }
 };
+
+/// The monitor's refreshes as a steady clock, from the times a thread woke at each: a
+/// refresh's time (`phase_ns`) and the period between two, both smoothed, since a wake is
+/// late by a little and by a different little each time.
+const RefreshFilter = struct {
+    phase_ns: f64 = 0,
+    period_ns: f64 = 0,
+    last_ns: f64 = 0,
+    /// A gap that did not fit the period: taken as the new period if the next one agrees
+    /// with it (the monitor's rate changed), forgotten if not (one late wake).
+    odd_gap_ns: f64 = 0,
+
+    /// A refresh was seen at `t_ns`.
+    fn add(self: *RefreshFilter, t_ns: f64) void {
+        defer self.last_ns = t_ns;
+        if (self.last_ns == 0) {
+            self.phase_ns = t_ns;
+            return;
+        }
+        const gap = t_ns - self.last_ns;
+        // Between 1 and 1000 Hz, or the monitor slept or the thread was held up.
+        if (gap < 1e6 or gap > 1e9) {
+            self.phase_ns = t_ns;
+            self.odd_gap_ns = 0;
+            return;
+        }
+        if (self.period_ns != 0) {
+            // The gap may span several refreshes (the thread missed some).
+            const spanned = @max(1, @round(gap / self.period_ns));
+            const one = gap / spanned;
+            if (@abs(one - self.period_ns) < 0.1 * self.period_ns) {
+                self.odd_gap_ns = 0;
+                self.period_ns += 0.02 * (one - self.period_ns);
+                const predicted = self.phase_ns + spanned * self.period_ns;
+                const off = t_ns - predicted;
+                // A quarter period off: not jitter, the refreshes have moved.
+                self.phase_ns = if (@abs(off) > 0.25 * self.period_ns) t_ns else predicted + 0.1 * off;
+                return;
+            }
+        }
+        // No period yet, or a gap that does not fit it: two alike in a row make one.
+        self.phase_ns = t_ns;
+        if (self.odd_gap_ns != 0 and @abs(gap - self.odd_gap_ns) < 0.1 * self.odd_gap_ns) {
+            self.period_ns = gap;
+            self.odd_gap_ns = 0;
+        } else self.odd_gap_ns = gap;
+    }
+};
+
+/// The thread that times the monitor's refreshes, one for the process, started by the
+/// first window, for the monitor that window is on. What it knows is read by every window.
+const refresh_clock = struct {
+    var started: std.atomic.Value(bool) = .init(false);
+    /// A recent refresh on the clock `nowNs` reads, in ns (0: none yet), and the period.
+    var phase_ns: std.atomic.Value(i64) = .init(0);
+    var period_ns: std.atomic.Value(u32) = .init(0);
+
+    fn start(hwnd: w.HWND) void {
+        if (started.swap(true, .acq_rel)) return;
+        const monitor = vb.dimna_vblank_open(hwnd) orelse {
+            log.warn("DXGI has no monitor for the window: refresh times are the compositor's", .{});
+            return;
+        };
+        const thread = std.Thread.spawn(.{}, timeRefreshes, .{monitor}) catch {
+            vb.dimna_vblank_close(monitor);
+            return;
+        };
+        thread.detach();
+    }
+
+    /// Never ends: the process's end ends it.
+    fn timeRefreshes(monitor: *vb.DimnaVblank) void {
+        _ = os.setThreadRealtime(0);
+        var filter: RefreshFilter = .{};
+        var seen: u64 = 0;
+        while (true) {
+            if (vb.dimna_vblank_wait(monitor) == 0) {
+                // The monitor is asleep or gone: nothing to time.
+                os.sleepNs(100 * std.time.ns_per_ms);
+                continue;
+            }
+            filter.add(@floatFromInt(os.nowNs()));
+            if (filter.period_ns == 0) continue;
+            period_ns.store(@intFromFloat(filter.period_ns), .release);
+            phase_ns.store(@intFromFloat(filter.phase_ns), .release);
+            seen += 1;
+            if (seen == 240) sayCompositorOffset(filter);
+        }
+    }
+
+    /// Once, after four seconds: how far the compositor's timing is from the monitor's.
+    fn sayCompositorOffset(filter: RefreshFilter) void {
+        var info: w.DWM_TIMING_INFO = std.mem.zeroes(w.DWM_TIMING_INFO);
+        info.cbSize = @sizeOf(w.DWM_TIMING_INFO);
+        var per_s: w.LARGE_INTEGER = undefined;
+        if (w.DwmGetCompositionTimingInfo(null, &info) != 0 or w.QueryPerformanceFrequency(&per_s) == 0 or per_s.QuadPart <= 0) return;
+        const dwm_ns: f64 = @as(f64, @floatFromInt(info.qpcVBlank)) * 1e9 / @as(f64, @floatFromInt(per_s.QuadPart));
+        const off = phaseOffset(dwm_ns, filter.phase_ns, filter.period_ns);
+        log.info("the monitor refreshes every {d:.3} ms; the compositor's timing is {d:.2} ms off the monitor's", .{ filter.period_ns / 1e6, off / 1e6 });
+    }
+};
+
+/// How far `a` is from the nearest of the times `b + k * period`, between minus and plus
+/// half a period.
+fn phaseOffset(a: f64, b: f64, period: f64) f64 {
+    const m = @mod(a - b, period);
+    return if (m > period / 2) m - period else m;
+}
 
 /// A frame handed over, and the refresh it is taken as shown at.
 const Pending = struct { tag: u64, shown_ns: i128 };
@@ -136,6 +254,12 @@ pub const Window = struct {
     num_pending: usize = 0,
     presented: [64]Presented = undefined,
     num_presented: usize = 0,
+    /// Frames the renderer saw shown (see the file's header), and the event its thread
+    /// sets for each, which `pump` waits on with the window's messages.
+    presents: PresentLog = .{},
+    shown_event: w.HANDLE = null,
+    /// The tag of the frame last handed over, while the driver's word for it is awaited.
+    awaited_tag: u64 = 0,
 
     /// The thread's own stack as a fiber, and the fiber that handles messages (see the
     /// file's header); null where Windows gave none, and then messages are handled on the
@@ -214,16 +338,22 @@ pub const Window = struct {
             self.height = @intCast(client.bottom);
         }
         self.resized = true;
+        self.shown_event = w.CreateEventW(null, 0, 0, null);
+        if (self.shown_event != null) {
+            self.presents.wake = onShown;
+            self.presents.wake_context = self.shown_event;
+        }
         self.timer = w.CreateWaitableTimerExW(null, null, w.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, w.TIMER_ALL_ACCESS);
         if (self.timer == null) log.info("no high-resolution timer: the window's waits are a millisecond or more longer than asked", .{});
         _ = w.ShowWindow(self.hwnd, w.SW_SHOWNORMAL);
+        refresh_clock.start(self.hwnd);
 
         self.readTiming(os.nowNs());
         if (!estimate_said.swap(true, .acq_rel)) {
             if (self.refresh_ns == 0)
                 log.warn("the compositor gives no refresh timing: display latency cannot be estimated", .{})
             else
-                log.info("refresh {d:.2} ms; a frame is taken as shown at the first refresh after it is handed over (Windows does not report it): the latency figures are estimates", .{@as(f64, @floatFromInt(self.refresh_ns)) / 1e6});
+                log.info("refresh {d:.2} ms; a frame aimed at a refresh is taken as shown at the first one after it is handed over (Windows does not report it): its latency figures are estimates", .{@as(f64, @floatFromInt(self.refresh_ns)) / 1e6});
         }
     }
 
@@ -232,7 +362,15 @@ pub const Window = struct {
         self.hwnd = null;
         if (self.timer != null) _ = w.CloseHandle(self.timer);
         self.timer = null;
+        // The renderer, whose thread sets it, is gone before its window.
+        if (self.shown_event != null) _ = w.CloseHandle(self.shown_event);
+        self.shown_event = null;
         self.freeFibers();
+    }
+
+    /// From the renderer's waiting thread: a frame was shown.
+    fn onShown(context: ?*anyopaque) void {
+        _ = w.SetEvent(context);
     }
 
     fn freeFibers(self: *Window) void {
@@ -295,8 +433,8 @@ pub const Window = struct {
     }
 
     /// What the GPU draws into: this window, of this program.
-    pub fn gpuTarget(self: *const Window) Target {
-        return .{ .hinstance = @ptrCast(w.GetModuleHandleW(null)), .hwnd = @ptrCast(self.hwnd) };
+    pub fn gpuTarget(self: *Window) Target {
+        return .{ .hinstance = @ptrCast(w.GetModuleHandleW(null)), .hwnd = @ptrCast(self.hwnd), .presents = &self.presents };
     }
 
     /// The name (`DISPLAY1`, ...) of monitor `i`, or null past the last one.
@@ -326,6 +464,14 @@ pub const Window = struct {
 
         const now = os.nowNs();
         if (now - self.timing_read_ns > 100 * std.time.ns_per_ms) self.readTiming(now);
+        // What the driver reported as shown.
+        while (self.presents.take()) |shown| {
+            if (self.num_presented < self.presented.len) {
+                self.presented[self.num_presented] = .{ .tag = shown.tag, .time_ns = shown.time_ns, .refresh_ns = self.refresh_ns };
+                self.num_presented += 1;
+            }
+            if (shown.tag >= self.awaited_tag) self.frame_ready = true;
+        }
         if (!self.frame_ready and now >= self.frame_at_ns) self.frame_ready = true;
         var kept: usize = 0;
         for (self.pending[0..self.num_pending]) |p| {
@@ -344,21 +490,30 @@ pub const Window = struct {
     fn wait(self: *Window, ns: i128, forever: bool) void {
         const flags: w.DWORD = w.MWMO_INPUTAVAILABLE;
         if (forever) {
-            _ = w.MsgWaitForMultipleObjectsEx(0, null, w.INFINITE, w.QS_ALLINPUT, flags);
+            const count: w.DWORD = if (self.shown_event != null) 1 else 0;
+            _ = w.MsgWaitForMultipleObjectsEx(count, &self.shown_event, w.INFINITE, w.QS_ALLINPUT, flags);
             return;
         }
         const ms: w.DWORD = @intCast(@min(@divFloor(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms), 60_000));
+        // Besides messages: the timer, and a frame reported as shown.
+        var handles: [2]w.HANDLE = undefined;
+        var n: w.DWORD = 0;
+        if (self.shown_event != null) {
+            handles[n] = self.shown_event;
+            n += 1;
+        }
         if (self.timer != null) {
             // Negative: from now, in units of 100 ns.
             var due: w.LARGE_INTEGER = undefined;
             due.QuadPart = -@as(i64, @intCast(@max(@divFloor(@min(ns, 60 * std.time.ns_per_s), 100), 1)));
             if (w.SetWaitableTimer(self.timer, &due, 0, null, null, 0) != 0) {
+                handles[n] = self.timer;
                 // The limit in milliseconds is a second net under the timer.
-                _ = w.MsgWaitForMultipleObjectsEx(1, &self.timer, ms + 20, w.QS_ALLINPUT, flags);
+                _ = w.MsgWaitForMultipleObjectsEx(n + 1, &handles, ms + 20, w.QS_ALLINPUT, flags);
                 return;
             }
         }
-        _ = w.MsgWaitForMultipleObjectsEx(0, null, ms, w.QS_ALLINPUT, flags);
+        _ = w.MsgWaitForMultipleObjectsEx(n, &handles, ms, w.QS_ALLINPUT, flags);
     }
 
     /// Returns what the user did since the last call and starts collecting anew.
@@ -388,6 +543,15 @@ pub const Window = struct {
     pub fn beforePresent(self: *Window, tag: u64) void {
         const now = os.nowNs();
         self.frame_ready = false;
+        self.presents.next_tag = tag;
+        if (self.presents.reporting.load(.acquire)) {
+            // The driver will say; if it has not after two refreshes (a covered window),
+            // the next frame is wanted anyway.
+            self.awaited_tag = tag;
+            const refresh: i128 = if (self.refresh_ns != 0) self.refresh_ns else 17 * std.time.ns_per_ms;
+            self.frame_at_ns = now + 2 * refresh;
+            return;
+        }
         if (refreshAfter(self.vblank_ns, self.refresh_ns, now)) |shown| {
             self.frame_at_ns = shown;
             if (self.num_pending < self.pending.len) {
@@ -417,6 +581,13 @@ pub const Window = struct {
     /// The compositor's last refresh and its period.
     fn readTiming(self: *Window, now: i128) void {
         self.timing_read_ns = now;
+        // The monitor's own, where the thread that times it has it.
+        const period_ns = refresh_clock.period_ns.load(.acquire);
+        if (period_ns != 0) {
+            self.vblank_ns = refresh_clock.phase_ns.load(.acquire);
+            self.refresh_ns = period_ns;
+            return;
+        }
         var info: w.DWM_TIMING_INFO = std.mem.zeroes(w.DWM_TIMING_INFO);
         info.cbSize = @sizeOf(w.DWM_TIMING_INFO);
         if (w.DwmGetCompositionTimingInfo(null, &info) != 0) return;
@@ -821,4 +992,46 @@ test "monitor names and titles" {
     var title: [256:0]u16 = undefined;
     const t = wide(&title, "dimna \u{2014} \u{1F600}");
     try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("dimna \u{2014} \u{1F600}"), std.mem.span(t));
+}
+
+test "the refresh clock: a steady period from jittery wakes, and a phase that follows it" {
+    var f: RefreshFilter = .{};
+    const period = 16_683_000.0;
+    // Wakes late by 0 to 300 us, in a fixed pattern.
+    const late = [_]f64{ 50_000, 300_000, 0, 120_000, 250_000, 30_000, 180_000 };
+    var t: f64 = 5e9;
+    for (0..600) |k| {
+        f.add(t + late[k % late.len]);
+        t += period;
+    }
+    try testing.expectApproxEqAbs(period, f.period_ns, 20_000);
+    // The phase is a refresh's time, within the jitter, not somewhere between two.
+    const off = phaseOffset(f.phase_ns, 5e9, period);
+    try testing.expect(off >= 0 and off < 300_000);
+    // Three refreshes missed: the period is not taken as four times as long.
+    t += 3 * period;
+    f.add(t);
+    try testing.expectApproxEqAbs(period, f.period_ns, 20_000);
+    try testing.expect(@abs(phaseOffset(f.phase_ns, 5e9, period)) < 300_000);
+    // The monitor changes to 120 Hz and its refreshes fall elsewhere: followed.
+    const fast = 8_333_000.0;
+    t += 4_000_000;
+    for (0..600) |_| {
+        f.add(t);
+        t += fast;
+    }
+    try testing.expectApproxEqAbs(fast, f.period_ns, 20_000);
+    try testing.expect(@abs(phaseOffset(f.phase_ns, t, fast)) < 100_000);
+    // A pause of two seconds: no period is made of it.
+    f.add(t + 2e9);
+    try testing.expectApproxEqAbs(fast, f.period_ns, 20_000);
+}
+
+test "how far one time is from another's refreshes" {
+    try testing.expectEqual(0, phaseOffset(100, 100, 16));
+    try testing.expectEqual(3, phaseOffset(103, 100, 16));
+    try testing.expectEqual(-3, phaseOffset(97, 100, 16));
+    try testing.expectEqual(-3, phaseOffset(100 + 5 * 16 - 3, 100, 16));
+    try testing.expectEqual(8, phaseOffset(108, 100, 16));
+    try testing.expectEqual(-7, phaseOffset(109, 100, 16));
 }

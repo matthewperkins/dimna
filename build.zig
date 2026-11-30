@@ -514,6 +514,9 @@ fn addWinGui(
     // Text: DirectWrite, likewise.
     const dwrite_c = b.addTranslateC(.{ .root_source_file = b.path("src/gui/dwrite_shim.h"), .target = target, .optimize = optimize });
     const dwrite_mod = dwrite_c.createModule();
+    // The monitor's refresh: DXGI, likewise.
+    const vblank_c = b.addTranslateC(.{ .root_source_file = b.path("src/gui/vblank_shim.h"), .target = target, .optimize = optimize });
+    const vblank_mod = vblank_c.createModule();
     const gui_mod = b.createModule(.{
         .root_source_file = b.path("src/gui/main.zig"),
         .target = target,
@@ -537,6 +540,9 @@ fn addWinGui(
         m.addImport("dwrite_shim", dwrite_mod);
         m.addCSourceFile(.{ .file = b.path("src/gui/dwrite_shim.c"), .flags = &.{"-Wall"} });
         m.linkSystemLibrary("dwrite", .{});
+        m.addImport("vblank_shim", vblank_mod);
+        m.addCSourceFile(.{ .file = b.path("src/gui/vblank_shim.c"), .flags = &.{"-Wall"} });
+        m.linkSystemLibrary("dxgi", .{});
         m.addImport("stb", stb_mod);
         m.addCSourceFile(.{
             .file = b.path("vendor/stb/stb_impl.c"),

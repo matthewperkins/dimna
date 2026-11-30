@@ -134,6 +134,12 @@ pub fn setThreadRealtime(priority: i32) E {
     return if (SetThreadPriority(GetCurrentThread(), time_critical) != 0) .SUCCESS else .PERM;
 }
 
+/// `THREAD_PRIORITY_HIGHEST`: the most an ordinary thread has, under time-critical.
+pub fn setThreadAboveOthers() void {
+    const highest = 2;
+    if (SetThreadPriority(GetCurrentThread(), highest) == 0) log.info("the thread's priority could not be raised (error {d})", .{GetLastError()});
+}
+
 /// Null: there is no limit to read, and `setThreadRealtime` ignores the number.
 pub fn realtimeLimit() ?i32 {
     return null;
