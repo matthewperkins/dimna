@@ -63,6 +63,7 @@ const renderViews = files.renderViews;
 const writeAtomic = files.writeAtomic;
 const session = @import("session.zig");
 const Pacer = @import("pacing.zig").Pacer;
+const Steady = @import("steady.zig").Steady;
 const env_mod = @import("env.zig");
 const Env = env_mod.Env;
 const Pipeline = @import("pipeline.zig").Pipeline;
@@ -279,6 +280,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     const source: dimna.source.Source = if (board) |*b| .{ .board = b } else blk: {
         sim = try dimna.sim.Sim.init(gpa, io, sim_spec);
         try sim.?.applySettings(args.settings);
+        if (args.sim_hum) |hum| {
+            sim.?.hum_hz = hum.hz;
+            sim.?.hum_uv = hum.uv;
+        }
         sim.?.stall_at_s = env.sim_stall_at;
         sim.?.stall_s = env.sim_stall_s;
         sim.?.fail_at_s = env.sim_fail_at;
@@ -429,6 +434,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
 
     var newest: i64 = 0;
     var newest_acquired_ns: i128 = 0;
+    // `steady_scroll`: which sample a frame's right edge shows (steady.zig).
+    var steady: Steady = .{ .fs = pl.fs };
+    if (args.steady_scroll) log.info("steady scroll: the right edge follows the clock, a little behind the newest sample", .{});
     // When to draw, and how the frames landed (see pacing.zig).
     var pacer: Pacer = .init(args.margin_ms, args.free_ms, fullscreen, env.frame_debug);
     // Diagnostics only: time the GPU per frame (it delays presenting, see gpu.zig).
@@ -897,14 +905,21 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 win.resized = false;
                 pacer.n_resize += 1;
             }
-            const fr = display.frame(.of(&gpu), layout, newest, review.view(newest, pl.fs), status, &notes, &batch, &draws, &fills);
+            // What the frame shows up to, and when that sample was acquired (for the
+            // latency figure): the newest, or with `steady_scroll` a little before it.
+            // The clock it follows is the refresh the frame is aimed at, where there is one:
+            // those are evenly spaced, and the moment of drawing is not quite.
+            const edge_ns = if (pacer.target_refresh_ns != 0) pacer.target_refresh_ns else now;
+            const shown = if (args.steady_scroll) steady.at(edge_ns, newest) else newest;
+            const shown_acquired_ns = newest_acquired_ns - @as(i128, @intFromFloat(@as(f64, @floatFromInt(newest - shown)) / pl.fs * 1e9));
+            const fr = display.frame(.of(&gpu), layout, shown, review.view(shown, pl.fs), status, &notes, &batch, &draws, &fills);
             const Ctx = struct { win: *Window, tag: u64 };
-            const result = try gpu.draw(fr.draws, fr.fills, fr.text, Ctx{ .win = &win, .tag = pacer.begin(newest_acquired_ns) }, struct {
+            const result = try gpu.draw(fr.draws, fr.fills, fr.text, Ctx{ .win = &win, .tag = pacer.begin(shown_acquired_ns) }, struct {
                 fn f(c: Ctx) void {
                     c.win.beforePresent(c.tag);
                 }
             }.f);
-            pacer.end(now, nowNs(), result, newest, if (gpu.wait_render) @as(f64, @floatFromInt(gpu.last_render_ns)) / 1e6 else null);
+            pacer.end(now, nowNs(), result, newest, shown, if (gpu.wait_render) @as(f64, @floatFromInt(gpu.last_render_ns)) / 1e6 else null);
             switch (result) {
                 .presented => {},
                 .out_of_date => {

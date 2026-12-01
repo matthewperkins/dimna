@@ -36,12 +36,25 @@ const present_default: gpu_mod.PresentMode = switch (builtin.os.tag) {
     else => .auto,
 };
 
+pub const Hum = struct { hz: f64, uv: f64 };
+
+/// "HZ,UV": a frequency above 0 and below 15 kHz and a size of 0 or more. Null: not that.
+fn parseHum(text: []const u8) ?Hum {
+    var it = std.mem.tokenizeScalar(u8, text, ',');
+    const hz = std.fmt.parseFloat(f64, it.next() orelse return null) catch return null;
+    const uv = std.fmt.parseFloat(f64, it.next() orelse return null) catch return null;
+    if (!(hz > 0 and hz < 15000) or !(uv >= 0) or it.next() != null) return null;
+    return .{ .hz = hz, .uv = uv };
+}
+
 pub const Args = struct {
     seconds: f64 = 0,
     settings: dimna.types.Settings = .{},
     driver: dimna.board.Driver = .default,
     sim: [8]usize = @splat(0),
     num_sim: usize = 0,
+    /// `--sim-hum HZ,UV`: the simulator's mains hum (null: its own, 50 Hz at 4 uV).
+    sim_hum: ?Hum = null,
     present: gpu_mod.PresentMode = present_default,
     /// Fixed margin before the refresh at which to draw; negative = adapt.
     margin_ms: f64 = -1,
@@ -74,6 +87,9 @@ pub const Args = struct {
     sweep: bool = false,
     /// Free-running: least interval between frames in ms; negative = paced to the refresh.
     free_ms: f64 = -1,
+    /// The scrolling right edge follows the clock, a little behind the newest sample,
+    /// and not each block's arrival (steady.zig): an even scroll, some 2 ms later.
+    steady_scroll: bool = false,
     /// The language of the GUI's texts (`language` in the config: "en", "de", ...; "" = from
     /// `LANG`). Not checked here: see `i18n.pick`.
     language: []const u8 = "",
@@ -118,6 +134,8 @@ pub const usage =
     \\dimna: the dimna display. Without --sim it opens the acquisition board.
     \\
     \\  --sim 32,16         simulate headstages of these channel counts instead of the board
+    \\  --sim-hum HZ,UV     with --sim: mains hum of this frequency and size on every
+    \\                      channel, e.g. 60,200 (the simulator's own is 50 Hz at 4 uV)
     \\  --16ch A1,B1        these RHD2132 headstages carry 16 electrodes (half-channel mode)
     \\  --aux, --adc        also acquire the auxiliary inputs, the board's ADC inputs
     \\  --driver usb|d3xx   how to reach the FT600: our own USB code (default) or FTDI's D3XX
@@ -130,6 +148,8 @@ pub const usage =
     \\  --no-tearing        Windows, where showing frames at once is the default: queue
     \\                      one frame a refresh instead (smoothest, a refresh or two later)
     \\  --free MS           draw whenever new samples have arrived, at most every MS ms
+    \\  --steady-scroll     scroll evenly: the right edge follows the clock, about 2 ms
+    \\                      behind the newest sample, not each block's arrival
     \\  --margin-ms MS      draw this long before each refresh (default: 3, adapted)
     \\  --present auto|mailbox|immediate|fifo    the Vulkan present mode
     \\  --sweep             all panels as a sweep (traces stand still, a cursor moves across)
@@ -211,6 +231,8 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.margin_ms = e.value.number;
         } else if (std.mem.eql(u8, e.key, "free_ms") and e.value == .number) {
             a.free_ms = e.value.number;
+        } else if (std.mem.eql(u8, e.key, "steady_scroll") and e.value == .boolean) {
+            a.steady_scroll = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "language") and e.value == .string) {
             a.language = e.value.string;
         } else if (std.mem.eql(u8, e.key, "font") and e.value == .string) {
@@ -312,6 +334,8 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             a.sweep = true;
         } else if (std.mem.eql(u8, arg, "--free")) {
             a.free_ms = try std.fmt.parseFloat(f64, try next(args, &i, arg));
+        } else if (std.mem.eql(u8, arg, "--steady-scroll")) {
+            a.steady_scroll = true;
         } else if (std.mem.eql(u8, arg, "--script")) {
             a.script = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--margin-ms")) {
@@ -343,6 +367,11 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
                 a.sim[a.num_sim] = ch;
                 a.num_sim += 1;
             }
+        } else if (std.mem.eql(u8, arg, "--sim-hum")) {
+            a.sim_hum = parseHum(try next(args, &i, arg)) orelse {
+                log.err("--sim-hum: give the hum's frequency in Hz and its size in uV, e.g. 60,200", .{});
+                return error.BadArgs;
+            };
         } else if (std.mem.eql(u8, arg, "--16ch")) {
             var it = std.mem.tokenizeScalar(u8, try next(args, &i, arg), ',');
             while (it.next()) |name| {
@@ -458,6 +487,26 @@ test "text sizes: a window's own key, then font_px, then the default" {
     try std.testing.expectEqual(@as(u32, 30), one.controlFontPx());
     try std.testing.expectEqual(@as(u32, if (mac) mac_display_font_px else 14), one.displayFontPx());
     try std.testing.expectEqual(@as(u32, 14), one.tilesFontPx());
+}
+
+test "--sim-hum takes a frequency and a size, and nothing else" {
+    const none: dimna.toml.Document = .{ .entries = &.{} };
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--sim", "16" }, none)).sim_hum == null);
+    const a = try parseArgs(&.{ "dimna", "--sim", "16", "--sim-hum", "60,200" }, none);
+    try std.testing.expectEqual(60, a.sim_hum.?.hz);
+    try std.testing.expectEqual(200, a.sim_hum.?.uv);
+    for ([_][]const u8{ "60", "0,200", "60,-1", "60,200,3", "sixty,200", "" }) |bad|
+        try std.testing.expectEqual(null, parseHum(bad));
+}
+
+test "steady_scroll is off unless the config or the command line asks for it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: dimna.toml.Diagnostics = .{};
+    try std.testing.expect(!(try parseArgs(&.{"dimna"}, .{ .entries = &.{} })).steady_scroll);
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--steady-scroll" }, .{ .entries = &.{} })).steady_scroll);
+    const doc = try dimna.toml.parse(arena.allocator(), "steady_scroll = true\n", &diag);
+    try std.testing.expect((try parseArgs(&.{"dimna"}, doc)).steady_scroll);
 }
 
 test "scheme_image is read from the config, and the scheme options from the command line" {

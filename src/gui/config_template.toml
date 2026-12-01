@@ -33,6 +33,10 @@
 # Draw whenever new samples have arrived, at most every this many ms, not once a refresh.
 #free_ms = 2.0
 
+# An even scroll: the right edge follows the clock, about 2 ms behind the newest sample,
+# and not each block's arrival. A steady signal (mains hum) then drifts and does not jump.
+#steady_scroll = false
+
 # All panels as "scroll" (the default), "sweep" or "triggered"; a panel's own mode wins.
 #mode = "scroll"
 

@@ -73,6 +73,9 @@ pub const Sim = struct {
     lfp_state: []f64 = &.{},
     /// The common-mode test artefact.
     artefact: bool = true,
+    /// Mains hum on every electrode channel: its frequency and its amplitude in uV.
+    hum_hz: f64 = 50,
+    hum_uv: f64 = 4,
     /// For testing the alarms: at this second of signal, deliver nothing for `stall_s`
     /// (the samples come late, all at once, as from a board's buffer) or fail with a read
     /// error. Null: never.
@@ -271,7 +274,7 @@ pub const Sim = struct {
             }
         }
         const theta = @sin(2.0 * pi * 7.0 * t);
-        const hum = @sin(2.0 * pi * 50.0 * t);
+        const hum = @sin(2.0 * pi * self.hum_hz * t);
         const artefact = if (self.artefact and @mod(t, 1.7) < 0.03) 40.0 * self.rng.gauss() else 0.0;
         const row = blk.data[blk.len * blk.num_channels ..][0..blk.num_channels];
         const uv = types.electrode_uv_per_bit;
@@ -279,7 +282,7 @@ pub const Sim = struct {
             // 1/f-ish LFP: leaky integrated noise, plus the shared theta.
             const s = &self.lfp_state[ch];
             s.* = s.* * 0.9995 + self.rng.gauss() * 1.5;
-            const v = 8.0 * self.rng.gauss() + s.* + 60.0 * theta + 4.0 * hum + artefact;
+            const v = 8.0 * self.rng.gauss() + s.* + 60.0 * theta + self.hum_uv * hum + artefact;
             row[ch] = toI16(v / uv);
         }
         var i: usize = 0;
@@ -425,4 +428,39 @@ test "simulator fills blocks with contiguous, plausible data" {
     try testing.expectEqual(1280, h.samples.load(.monotonic));
     // TTL line 1 is high only for the first 10 ms of each second; this block is at 41 ms.
     try testing.expectEqual(0, b.ttl[0] & 1);
+}
+
+test "the hum's frequency and size are as set" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var sim = try Sim.init(testing.allocator, threaded.io(), &.{16});
+    defer sim.deinit();
+    try sim.applySettings(.{});
+    sim.artefact = false;
+    sim.hum_hz = 60;
+    sim.hum_uv = 500;
+    var h: Health = .{};
+    var b = try Block.init(testing.allocator, sim.numChannels(), 32);
+    defer b.deinit(testing.allocator);
+    sim.start(&h);
+    // 0.1 s (six cycles of 60 Hz, five of 50) of channel 0, against a sine and a cosine
+    // of each frequency: the amplitude of that frequency in it.
+    var at: [2][2]f64 = @splat(@splat(0));
+    const n = 3008;
+    for (0..n / 32) |_| {
+        try sim.readBlock(&b);
+        for (0..b.len) |i| {
+            const t = @as(f64, @floatFromInt(b.first_sample + @as(i64, @intCast(i)))) / 30000.0;
+            const v = @as(f64, @floatFromInt(b.data[i * b.num_channels])) * types.electrode_uv_per_bit;
+            for ([_]f64{ 60, 50 }, 0..) |f, k| {
+                at[k][0] += v * @sin(2.0 * std.math.pi * f * t);
+                at[k][1] += v * @cos(2.0 * std.math.pi * f * t);
+            }
+        }
+    }
+    sim.stop();
+    const amp60 = 2.0 * @sqrt(at[0][0] * at[0][0] + at[0][1] * at[0][1]) / n;
+    const amp50 = 2.0 * @sqrt(at[1][0] * at[1][0] + at[1][1] * at[1][1]) / n;
+    try testing.expect(amp60 > 400 and amp60 < 600);
+    try testing.expect(amp50 < 150);
 }

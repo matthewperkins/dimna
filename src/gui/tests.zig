@@ -17,9 +17,11 @@ test {
     _ = @import("format.zig");
     _ = @import("i18n.zig");
     _ = @import("notes.zig");
+    _ = @import("pacing.zig");
     _ = @import("present_log.zig");
     _ = @import("scheme.zig");
     _ = @import("shape.zig");
+    _ = @import("steady.zig");
     _ = @import("text_backend.zig");
     _ = @import("theme.zig");
     _ = @import("tiles.zig");

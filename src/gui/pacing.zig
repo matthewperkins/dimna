@@ -18,6 +18,48 @@ const log = std.log.scoped(.dimna);
 
 const skip_backoff_min: i128 = 250 * std.time.ns_per_ms;
 
+/// The mean, spread and range of some values, kept as sums.
+pub const Spread = struct {
+    n: u64 = 0,
+    sum: f64 = 0,
+    sum_sq: f64 = 0,
+    least: f64 = std.math.inf(f64),
+    most: f64 = -std.math.inf(f64),
+
+    pub fn add(self: *Spread, v: f64) void {
+        self.n += 1;
+        self.sum += v;
+        self.sum_sq += v * v;
+        self.least = @min(self.least, v);
+        self.most = @max(self.most, v);
+    }
+
+    pub fn mean(self: *const Spread) f64 {
+        return if (self.n == 0) 0 else self.sum / @as(f64, @floatFromInt(self.n));
+    }
+
+    /// The standard deviation about the mean (of the values themselves, not an estimate
+    /// for a larger population).
+    pub fn sd(self: *const Spread) f64 {
+        if (self.n == 0) return 0;
+        const m = self.mean();
+        return @sqrt(@max(0, self.sum_sq / @as(f64, @floatFromInt(self.n)) - m * m));
+    }
+};
+
+test "Spread: the mean, standard deviation and range of what was added" {
+    var s: Spread = .{};
+    try std.testing.expectEqual(0, s.mean());
+    try std.testing.expectEqual(0, s.sd());
+    for ([_]f64{ 480, 512, 480, 544, 484 }) |v| s.add(v);
+    try std.testing.expectEqual(5, s.n);
+    try std.testing.expectApproxEqAbs(500, s.mean(), 1e-9);
+    // Deviations -20, 12, -20, 44, -16: squares sum to 3136, a fifth of it is 627.2.
+    try std.testing.expectApproxEqAbs(@sqrt(627.2), s.sd(), 1e-9);
+    try std.testing.expectEqual(480, s.least);
+    try std.testing.expectEqual(544, s.most);
+}
+
 pub const Pacer = struct {
     /// Only a fullscreen window can be scanned out directly.
     fullscreen: bool,
@@ -81,6 +123,10 @@ pub const Pacer = struct {
     n_out_of_date: u64 = 0,
     n_busy: u64 = 0,
     n_resize: u64 = 0,
+    /// How many samples each frame showed beyond the frame before it. An even scroll
+    /// needs these alike; they differ by whole blocks when frames show whatever has come.
+    advance: Spread = .{},
+    drawn_shown: i64 = 0,
 
     /// Per-frame timing, to explain frames that land late.
     const Timing = struct {
@@ -234,9 +280,11 @@ pub const Pacer = struct {
         return self.tag;
     }
 
-    /// The frame begun at `now` was handed over at `done`. `render_ms`: the GPU's time for
-    /// it, when that is being measured.
-    pub fn end(self: *Pacer, now: i128, done: i128, result: DrawResult, newest: i64, render_ms: ?f64) void {
+    /// The frame begun at `now` was handed over at `done`. `newest`: the sample after the
+    /// last received; `shown`: the one after the last the frame shows (the same, unless
+    /// the scroll is steady). `render_ms`: the GPU's time for it, when that is being
+    /// measured.
+    pub fn end(self: *Pacer, now: i128, done: i128, result: DrawResult, newest: i64, shown: i64, render_ms: ?f64) void {
         if (render_ms) |r| {
             self.render_sum += r;
             self.render_max = @max(self.render_max, r);
@@ -252,6 +300,9 @@ pub const Pacer = struct {
         switch (result) {
             .presented => {
                 self.frames += 1;
+                if (self.debug and self.drawn_shown > 0 and shown > self.drawn_shown)
+                    self.advance.add(@floatFromInt(shown - self.drawn_shown));
+                self.drawn_shown = shown;
                 self.drawn_newest = newest;
                 self.last_draw_ns = now;
             },
@@ -292,6 +343,11 @@ pub const Pacer = struct {
             self.render_sum = 0;
             self.render_max = 0;
             self.render_n = 0;
+            if (self.advance.n > 0) log.info(
+                "  samples each frame moved on by: avg {d:.1}, SD {d:.1}, least {d:.0}, most {d:.0}, over {d} frames",
+                .{ self.advance.mean(), self.advance.sd(), self.advance.least, self.advance.most, self.advance.n },
+            );
+            self.advance = .{};
         }
         // A change of regime moves every frame by a refresh: that is not lateness.
         if (self.lat_n > 0 and refresh_ms > 0 and @abs(self.lat_min - self.best_ms) > 0.6 * refresh_ms) {
