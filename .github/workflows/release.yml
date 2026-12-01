@@ -1,8 +1,9 @@
 # Builds dimna's release tarballs, .deb and .rpm, installs and runs them on each supported
-# distribution, and for a version tag drafts a GitHub release (never published here: the
-# owner reads the draft and publishes it). See docs/plans/portability.md, "Release workflow".
-# The steps are scripts in packaging/ (ci-build.sh, make-packages.sh, ci-test-install.sh),
-# so they can be read and run without this file. No board is ever touched: there is none.
+# distribution, builds the Mac's app and a Windows zip, and for a version tag drafts a
+# GitHub release (never published here: the owner reads the draft and publishes it). See
+# docs/plans/portability.md, "Release workflow". The steps are scripts in packaging/
+# (ci-build.sh, make-packages.sh, ci-test-install.sh, ci-macos.sh, ci-windows.sh), so
+# they can be read and run without this file. No board is ever touched: there is none.
 name: release
 
 on:
@@ -20,6 +21,8 @@ env:
   # https://github.com/goreleaser/nfpm/releases/download/v2.48.0/checksums.txt
   # the same index, "0.17.1" / "aarch64-macos"
   ZIG_MACOS_SHA256: "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+  # the same index, "0.17.1" / "x86_64-windows"
+  ZIG_WINDOWS_SHA256: "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e"
   NFPM_VERSION: "2.48.0"
   NFPM_SHA256: "6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750"
 
@@ -114,9 +117,39 @@ jobs:
           path: dist-macos/
           if-no-files-found: error
 
+  # Windows (x86_64): builds from source under Git's bash (packaging/ci-windows.sh), runs
+  # the simulator, and makes dimna-windows-x86_64.zip for the release. The zip has no
+  # driver for the board: that is built against FTDI's D3XX library, which is not in this
+  # repository (see the script). A release waits for the build and the simulator run.
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Text files as they are in the repository: tests compare files byte for byte.
+      - name: No line-ending conversion
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tests have passed on one Windows machine (the rig's tower) and never on a
+      # runner; until they have passed here once, a failure is reported but does not hold
+      # the release back.
+      - name: Tests (not yet required)
+        continue-on-error: true
+        run: sh packaging/ci-windows.sh test
+      - name: Build, run the simulator, make the zip
+        run: sh packaging/ci-windows.sh build dist-windows
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: dist-windows/
+          if-no-files-found: error
+
   release:
     if: github.ref_type == 'tag'
-    needs: [build, test-package, test-musl, macos]
+    needs: [build, test-package, test-musl, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -130,6 +163,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist-macos
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows
           path: dist
       - name: Checksums
         working-directory: dist

@@ -336,8 +336,14 @@ without the YAML:
    no file is left and the groups are kept. The musl tarball's `dimna-headless` is tested in
    `ghcr.io/void-linux/void-musl`; its `dimna --help` too, but not yet as a requirement (it has
    never been run). No GPU and no Wayland: the windows are not tested.
-3. **Release**, for a tag, only when everything passed: a **draft** GitHub release with the
-   tarballs, packages and `SHA256SUMS`. The owner reads and publishes it; the workflow never
+3. **Windows** on an x86_64 runner (`packaging/ci-windows.sh`, under Git's bash): the tests
+   (reported, not yet required: they have never passed on a runner), a ReleaseSafe build
+   for the baseline CPU, `dimna --help`, the simulator recording for 5 s, and
+   `dimna-windows-x86_64.zip` with both programs and the reader. The zip has no driver for
+   the board: that is built against FTDI's D3XX library, which is not dimna's to give out
+   (`-Dftd3xx`, `docs/hardware.md`).
+4. **Release**, for a tag, only when everything passed: a **draft** GitHub release with the
+   tarballs, packages, the Mac's and the Windows zip and `SHA256SUMS`. The owner reads and publishes it; the workflow never
    publishes.
 
 **What the build machine needs:** what a normal build needs, plus `tar`, `gzip`, `readelf`
