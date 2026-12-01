@@ -5,8 +5,9 @@
 # dimna — Open Neural Acquisition in Zig, for the Gamers.
 
 Acquisition, display and recording for the Open Ephys acquisition board (the ECP5 / FT600
-USB 3 / ONI board), written in Zig. It runs on Linux (Wayland) and on macOS (Apple
-silicon), with each system's own windows, graphics, sound and USB behind one shared core.
+USB 3 / ONI board), written in Zig. It runs on Linux (Wayland), on macOS (Apple silicon)
+and on Windows (10 or 11, x86_64), with each system's own windows, graphics, text and
+sound behind one shared core.
 
 It is built for one job: recording single units and EMG from an animal without losing a
 sample, while showing the signals with as little delay as the screen allows.
@@ -14,14 +15,14 @@ sample, while showing the signals with as little delay as the screen allows.
 - **Records** to a simple, append-only format with a checksum per chunk; a failing disk or
   a crash costs at most the last second, and never stops acquisition.
 - **Shows** the traces on the GPU, 1.6 to 2.6 ms from a sample's arrival to the screen
-  on Linux (fullscreen with tearing under Hyprland; the Mac's figures are under "Linux and
-  macOS"), with display-only filters, common average reference, triggered sweeps, TTL
+  on Linux (fullscreen with tearing under Hyprland; the other systems' figures are under
+  "Linux, macOS and Windows"), with display-only filters, common average reference, triggered sweeps, TTL
   lanes, scroll-back review and typed notes.
 - **Spike tiles and spike audio** for judging and hearing units, with one detection
   threshold per channel that can follow the noise or be dragged to a value.
-- **Talks to the board** through its own USB code (no FTDI library or driver needed, on
-  either system), and writes
-  only volatile registers.
+- **Talks to the board** through its own USB code on Linux and macOS (no FTDI library or
+  driver needed), and through FTDI's driver on Windows, beside the Open Ephys GUI's own
+  setup; it writes only volatile registers.
 
 Its sibling is kalila (formerly oers), the same instrument in Rust; dimna began
 as a port of its driver. The two are named after the jackals of the Tales of Bidpai.
@@ -56,14 +57,24 @@ kind of response opto-tagging looks for.
 
 ![Port A triggered on the laser](docs/images/laser.png)
 
-## Linux and macOS
+## Linux, macOS and Windows
 
-The programs, the config file, the keys and the recording format are the same on both.
-Linux (x86_64) is where dimna is used for recordings from animals: Wayland and Vulkan, with
-packages to install. macOS (Apple silicon) is newer: AppKit, Metal and Core Text, an app
-to download, the board reached with no driver and nothing else to install; it has recorded
-from the board without losing a sample, but has not yet had a soak of hours.
-[docs/platforms.md](docs/platforms.md) sets the two side by side.
+The programs, the config file, the keys and the recording format are the same on all
+three. Linux (x86_64) is where dimna is used for recordings from animals: Wayland and
+Vulkan, with packages to install. macOS (Apple silicon) is newer: AppKit, Metal and Core
+Text, an app to download, the board reached with no driver and nothing else to install;
+it has recorded from the board without losing a sample, but has not yet had a soak of
+hours. [docs/platforms.md](docs/platforms.md) sets those two side by side.
+
+Windows (10 or 11, x86_64) is the newest: Win32 windows, Vulkan, DirectWrite and WASAPI, a
+zip to download. The board is reached through FTDI's D3XX driver, the one the Open Ephys
+GUI's installer sets up, so the two programs can be used on one machine (one at a time).
+On one machine it has recorded minutes from the board without losing a sample, from the
+headless program and from the control window; it has not had a soak of hours, and its
+latency figures are the program's own estimates, not measurements. By default frames are
+shown at once (the quickest; it may tear); `--no-tearing` queues one frame a refresh and
+scrolls evenly. The record of the port is
+[docs/plans/windows-port.md](docs/plans/windows-port.md).
 
 ## Quick start
 
@@ -86,8 +97,27 @@ Then open dimna like any app: it opens the board, or, if none answers, offers it
 simulator; `open -a dimna --args --sim 32,16` starts it on simulated headstages at once. [docs/install.md](docs/install.md), "macOS", has the rest (a copy downloaded
 with a browser, the log, the programs from a terminal).
 
-**From source**, on Linux or macOS (Zig 0.17.1; what each system needs is in
-[docs/install.md](docs/install.md)):
+**Windows** (10 or 11, x86_64): a zip with the two programs, the board's driver and FTDI's
+library that it needs. In PowerShell (fetched this way, Windows does not mark the
+programs as a download from a browser and ask before each start):
+
+    cd ~\Downloads
+    curl.exe -L -O https://github.com/matthewperkins/dimna/releases/latest/download/dimna-windows-x86_64.zip
+    Expand-Archive dimna-windows-x86_64.zip -DestinationPath .
+    cd dimna-windows-x86_64
+    .\dimna.exe --sim 32,16      # simulated headstages: no board needed
+    .\dimna.exe                  # the board
+
+It needs a graphics driver with Vulkan (NVIDIA's, AMD's and Intel's have it). For the
+board, Windows must have FTDI's D3XX kernel driver, version 1.3.0.10 or newer: the Open
+Ephys GUI's installer brings it, and Device Manager then lists the board as an FTDI FT60x
+device. Keep the files of the folder together; `WINDOWS.txt` in it says what each is. The
+config file is `%APPDATA%\dimna\config.toml` (dimna writes one with every setting
+commented out the first time), and recordings go to `dimna-recordings` in your user folder
+unless it says otherwise.
+
+**From source**, on Linux, macOS or Windows (Zig 0.17.1; what Linux and macOS need is in
+[docs/install.md](docs/install.md); Windows needs nothing but Zig):
 
     zig build --release=safe
     zig-out/bin/dimna --sim 32,16            # simulated headstages, in a window: no board needed
@@ -103,8 +133,8 @@ windows are in [docs/getting-started.md](docs/getting-started.md).
 The windows can be shown in English, German, French, Brazilian Portuguese, Polish,
 Simplified Chinese or Persian (mirrored, read from the right), so that someone new to a
 rig can work in the language they read most easily. Put `language = "de"` (or `fr`, `pt`,
-`pl`, `zh`, `fa`) in `~/.config/dimna/config.toml`, or leave it out to follow the system's
-`LANG`. The translations are drafts that native speakers have not yet reviewed, and
+`pl`, `zh`, `fa`) in `~/.config/dimna/config.toml` (`%APPDATA%\dimna\config.toml` on
+Windows), or leave it out to follow the system's `LANG`. The translations are drafts that native speakers have not yet reviewed, and
 corrections are welcome: [docs/getting-started.md](docs/getting-started.md), "Languages".
 
 ## Status
@@ -129,7 +159,7 @@ Ephys product.
 | [docs/hardware.md](docs/hardware.md) | what is written to the board, changing settings while acquiring |
 | [docs/latency.md](docs/latency.md) | what display latency was measured, and how frames are paced |
 | [docs/OPEN.md](docs/OPEN.md) | known faults, unexplained observations, what was never tested |
-| [docs/plans/](docs/plans/) | the plans the work was delegated from, and their rules of evidence; `macos-port.md` is the Mac port's record |
+| [docs/plans/](docs/plans/) | the plans the work was delegated from, and their rules of evidence; `macos-port.md` and `windows-port.md` are the records of those ports |
 | [docs/readability-review.md](docs/readability-review.md), [docs/review-as-claude.md](docs/review-as-claude.md) | two code reviews, and what was done about them |
 
 ## Built on Open Ephys's work
@@ -143,7 +173,7 @@ contributors, and called directly from Zig. Its driver interface is what let dim
 FTDI's closed USB library with its own driver without touching the protocol code. Its
 FT600 driver, largely Aarón Cuevas López's work, was both the template for that driver
 and the reference it was tested against; it still runs in dimna on Linux as
-`--driver d3xx`.
+`--driver d3xx`, and on Windows it is the driver.
 
 The board code (`src/board.zig`, `src/registers.zig`) is a port of the Open Ephys
 [acquisition-board plugin](https://github.com/open-ephys-plugins/rhythm-oni-plugin): every
@@ -164,6 +194,10 @@ colour-scheme image and to write its swatch (see `vendor/stb/README.md`). The Wa
 protocol XMLs (`vendor/wayland-protocols`) and the Vulkan registry (`vendor/vulkan/vk.xml`)
 the bindings are generated from are vendored too, with their versions and checksums in the
 README of each folder.
+
+Not under dimna's licence: `vendor/ftd3xx` holds FTDI's D3XX library for Windows (a
+header, an import library and `FTD3XX.dll`), unchanged and under FTDI's own terms, which
+its README quotes. Only the Windows build uses it, and a Windows release carries the DLL.
 
 ## Icon
 
