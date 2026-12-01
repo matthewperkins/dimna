@@ -279,8 +279,10 @@ fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.s
         return .{ .sim = &sim.*.? };
     }
     var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
+    var driver_dir: ?[]const u8 = null;
     if (args.driver == .d3xx) {
-        if (dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf)) |d| {
+        driver_dir = dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf);
+        if (driver_dir) |d| {
             log.info("using {s} from {s}", .{ dimna.oni.driver_file, d });
         } else log.info("{s} not found in known locations; trying the default library path", .{dimna.oni.driver_file});
     }
@@ -288,6 +290,8 @@ fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.s
     if (!dimna.acquisition.lockMemory() and @import("builtin").os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
     board.* = Board.open(io, args.driver) catch |e| {
         log.err("could not open the board: {t} (liboni: {s})", .{ e, dimna.oni.errorStr(dimna.oni.lastError()) });
+        var hint: [1024]u8 = undefined;
+        if (e == error.DriverNotFound and args.driver == .d3xx) log.err("{s}", .{dimna.oni.driverNotFoundText(&hint, driver_dir, @import("builtin").os.tag)});
         return error.BoardOpenFailed;
     };
     try board.*.?.applySettings(args.settings);

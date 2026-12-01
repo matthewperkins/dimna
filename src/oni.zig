@@ -182,6 +182,44 @@ pub const Frame = struct {
 /// The driver library's file name on this system.
 pub const driver_file = if (@import("builtin").os.tag == .windows) "libonidriver_ft600.dll" else "libonidriver_ft600.so";
 
+/// What to tell someone whose board could not be opened for want of the driver
+/// (`error.DriverNotFound`). `found`: the folder `configureDriverSearch` found the driver
+/// file in, or null. liboni says only "not found" for both a missing file and one that
+/// would not load.
+pub fn driverNotFoundText(buf: []u8, found: ?[]const u8, os_tag: std.Target.Os.Tag) []const u8 {
+    const windows = os_tag == .windows;
+    const file = if (windows) "libonidriver_ft600.dll" else "libonidriver_ft600.so";
+    const text = if (found) |dir|
+        std.fmt.bufPrint(buf, "the board's driver, {s}, is in {s} but could not be loaded{s}", .{
+            file,                                                                                                                         dir,
+            if (windows) ": it needs FTDI's FTD3XX.dll beside it" else ": it needs FTDI's libftd3xx.so where the system finds libraries",
+        })
+    else
+        std.fmt.bufPrint(buf, "the board's driver, {s}, was not found beside the program or in ONI_DRIVER_PATH{s}", .{
+            file,
+            if (windows) ". A downloaded dimna has none: it is built with -Dftd3xx against FTDI's D3XX library (docs/hardware.md); --sim 32,16 runs without a board" else " (docs/install.md)",
+        });
+    return text catch "the board's driver was not found";
+}
+
+test "what is said when the driver is missing names the file, and FTDI's when it would not load" {
+    var buf: [512]u8 = undefined;
+    const missing = driverNotFoundText(&buf, null, .windows);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "libonidriver_ft600.dll, was not found") != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "-Dftd3xx") != null);
+    var buf2: [512]u8 = undefined;
+    const unloadable = driverNotFoundText(&buf2, "C:\\dimna", .windows);
+    try std.testing.expect(std.mem.indexOf(u8, unloadable, "is in C:\\dimna but could not be loaded") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unloadable, "FTD3XX.dll") != null);
+    var buf3: [512]u8 = undefined;
+    const linux = driverNotFoundText(&buf3, null, .linux);
+    try std.testing.expect(std.mem.indexOf(u8, linux, "libonidriver_ft600.so, was not found") != null);
+    try std.testing.expect(std.mem.indexOf(u8, linux, "ftd3xx") == null);
+    // Too small a buffer: still a sentence.
+    var small: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("the board's driver was not found", driverNotFoundText(&small, null, .windows));
+}
+
 pub fn configureDriverSearch(io: std.Io, env: *const std.process.Environ.Map, buf: *[std.fs.max_path_bytes:0]u8) ?[:0]const u8 {
     const windows = @import("builtin").os.tag == .windows;
     const lib = driver_file;

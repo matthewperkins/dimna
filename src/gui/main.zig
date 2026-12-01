@@ -265,7 +265,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     var sim_spec: []const usize = args.sim[0..args.num_sim];
     if (sim_spec.len == 0) {
         var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
-        if (args.driver == .d3xx) _ = dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf);
+        const driver_dir: ?[]const u8 = if (args.driver == .d3xx) dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf) else null;
         // Windows has no such call: the ring is locked by itself there, and says so if it cannot.
         if (!dimna.acquisition.lockMemory() and builtin.os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
         if (dimna.board.Board.open(io, args.driver)) |b| {
@@ -273,6 +273,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             try board.?.applySettings(args.settings);
         } else |e| {
             log.err("could not open the board: {t} (liboni: {s})", .{ e, dimna.oni.errorStr(dimna.oni.lastError()) });
+            var hint: [1024]u8 = undefined;
+            if (e == error.DriverNotFound and args.driver == .d3xx) log.err("{s}", .{dimna.oni.driverNotFoundText(&hint, driver_dir, builtin.os.tag)});
             if (!simulateInstead(e)) return 1;
             sim_spec = &.{ 32, 16 };
         }
