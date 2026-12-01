@@ -16,7 +16,7 @@ What differs is what draws, sounds and talks to the board:
 
 On a Mac the display is quickest fullscreen (`--monitor "Built-in Retina Display"`, or
 another screen's name as macOS shows it); Cmd-Tab, Cmd-H and Cmd-M work from there. With
-no `scheme_image` in the config, the Mac takes its colours from dimna's icon.
+no `scheme_image` in the config, the Mac and Windows take their colours from dimna's icon.
 
 ## How far each has been tried
 

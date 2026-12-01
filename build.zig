@@ -552,6 +552,8 @@ fn addWinGui(
         // The window; the compositor's refresh timing.
         m.linkSystemLibrary("user32", .{});
         m.linkSystemLibrary("dwmapi", .{});
+        // The picture the default colours are taken from (main.zig).
+        m.addAnonymousImport("dimna-icon.png", .{ .root_source_file = b.path("packaging/icon/dimna-256.png") });
         inline for (shader_names, shaders) |name, spv| {
             m.addAnonymousImport(name ++ ".spv", .{ .root_source_file = spv });
         }

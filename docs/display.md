@@ -101,7 +101,8 @@ zig caches test runs, so run the test binary itself to change these:
 
 `scheme_image = "<path>"` in the config (`~/` is the home folder; a relative path is
 relative to the config file's folder) makes dimna derive its colours from a JPEG or PNG at
-startup. Without the key the colours are the built-in ones, exactly. A file that is
+startup. Without the key the colours are the built-in ones, exactly, on Linux; on macOS and
+Windows they are taken from dimna's icon. A file that is
 missing, over 64 MB, not a JPEG or PNG, or that will not decode logs one warning naming the
 file and the reason, and the built-in colours stay; it never stops the program. There is no
 UI for it, and the colours are set once at startup.

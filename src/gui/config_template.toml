@@ -45,6 +45,7 @@
 #tiles_font_px = 14
 
 # Colours taken from a picture (JPEG or PNG); a path, "~/..." or beside this file.
+# Without it: the built-in colours on Linux, those of dimna's icon on macOS and Windows.
 #scheme_image = "~/Pictures/lab.jpg"
 
 # The language of the texts: en, es, fr, de, pl, zh, fa. Not set: the system's.
