@@ -546,10 +546,47 @@ which leaves out the queue and the compositor: a refresh or two more is likely, 
 not measured. A smooth mode that is also quick would need DXGI's own swapchain
 (`windows-direct3d.md`).
 
-Not yet run: Ctrl-C, a recording from the display, the board, the driver DLL. (A program
-started over ssh is not on the desktop;
-`run-display.cmd` in the test folder starts the display on the simulator for whoever sits
-at the tower.)
+(A program started over ssh is not on the desktop; `run-display.cmd` in the test folder
+starts the display on the simulator for whoever sits at the tower.)
+
+## The board on Windows (2026-12-01, the owner at the tower, board free, no animal)
+
+Run by the owner from scripts in the test folder, with `dimna-headless.exe`; the logs
+were read over ssh. The driver is `libonidriver_ft600.dll` as `-Dftd3xx` builds it,
+against FTDI's library 1.3.0.10, with FTDI's kernel driver 1.3.0.10.
+
+- **Opened and acquired.** Gateware 2.0.0, board ID 0x100, headstages A1 RHD2132 and B1
+  RHD2216: 48 channels at 30 kHz. Ten seconds: 300,064 samples, nothing dropped, `CLEAN`.
+  The ring's lock in memory was granted; the acquisition thread got its priority.
+- **FTDI's version number** reads as `0x01030010` for 1.3.0.10 (each part two hex
+  digits, shown as written), not `0x0103000A`. `board.zig`'s least version and its
+  printing were wrong and are corrected, with the test.
+- **One minute recorded, on each disk**, then read back with `dimna_read.py` (through
+  uv): both `CLEAN` and `OK`, 1,800,000 samples, 599 chunks, no gaps, the board clock at
+  its nominal ticks per sample.
+
+  | | C: (SATA SSD) | D: (hard disk, WD10EZEX) |
+  |---|---|---|
+  | block delivery beyond the quickest, average / worst | 0.70 / 1.96 ms | 0.70 / 1.62 ms |
+  | longest sync | 48.5 ms | 147 ms |
+  | longest write | 370 us | 463 us |
+  | recorder's backlog, worst | 27 blocks | 53 blocks |
+  | ring, usual / peaks | 3 to 4 / up to 14 blocks | 3 to 4 / 15 blocks |
+
+  The slower disk shows in the recorder's backlog and nowhere else. Three or four times
+  a minute, on either disk, the ring holds 5 to 15 blocks for a moment and that second's
+  worst latency is 5 to 16 ms; the cause is not known, and the disk is not it. One run
+  of a minute each: not a soak.
+
+Also since the first runs: dimna writes a `config.toml` with every setting commented out
+when there is none (`config_template.zig`, all platforms), and on Windows, as on the
+Mac, the colours come from dimna's icon when no `scheme_image` is named. The owner saw
+the icon's colours on the tower from a config that named the icon; the built-in default
+has not been looked at there.
+
+Not yet run on Windows: Ctrl-C and closing while recording, a recording started from
+the control window, the display on the board, sound by ear, the config file being
+written on a real run, hours rather than a minute.
 
 ## The day on Windows
 
