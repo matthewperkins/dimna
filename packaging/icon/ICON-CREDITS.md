@@ -28,6 +28,10 @@ each at 32, 48, 64, 128 and 256 px on a dark and a light background.
 To re-render the PNGs: `rsvg-convert -w N -h N dimna-icon.svg -o dimna-N.png` for N in
 32, 48, 64, 128, 256.
 
+`dimna.ico` is the Windows program's icon (`packaging/windows/dimna.rc`): the same
+drawing at 16, 20, 24, 32, 40, 48, 64, 128 and 256 px, rendered the same way, each kept
+as a PNG inside the .ico (a 6-byte header, a 16-byte entry per size, then the PNGs).
+
 The colours were strengthened on 2026-12-01 at the owner's request (brighter paper, malachite
 green, a clear pink, Yale blue `#0e4d92`, red ochre `#b0461f`), on the thought that the
 manuscripts' paint was more vivid when new than reproductions show. The files in `candidates/`

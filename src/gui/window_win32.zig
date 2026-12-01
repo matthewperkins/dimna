@@ -70,6 +70,9 @@ const vb = @import("vblank_shim");
 // The system's cursors are named by small numbers passed where a string goes; an odd one
 // is not a valid address of 16-bit characters, so the name is declared as a number here.
 extern "user32" fn LoadCursorW(instance: ?*anyopaque, name: usize) callconv(.winapi) w.HCURSOR;
+extern "user32" fn LoadIconW(instance: ?*anyopaque, name: usize) callconv(.winapi) w.HICON;
+/// dimna's icon among the program's resources (packaging/windows/dimna.rc).
+const icon_resource: usize = 1;
 const idc_arrow = 32512;
 const idc_hand = 32649;
 const idc_size_all = 32646;
@@ -291,6 +294,10 @@ pub const Window = struct {
         class.lpfnWndProc = wndProc;
         class.hInstance = instance;
         class.lpszClassName = class_name;
+        // dimna's icon, for the title bar, the taskbar and Alt-Tab. Windows takes the small
+        // one from the same resource. Null where the program has none (the tests'): the
+        // system's icon then.
+        class.hIcon = LoadIconW(instance, icon_resource);
         // The class is the process's: the second window's thread finds it there.
         if (w.RegisterClassExW(&class) == 0 and w.GetLastError() != w.ERROR_CLASS_ALREADY_EXISTS) return error.Win32WindowClass;
 

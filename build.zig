@@ -567,6 +567,9 @@ fn addWinGui(
             m.addAnonymousImport(name ++ ".spv", .{ .root_source_file = spv });
         }
     }
+    // The program's icon (packaging/icon/dimna.ico, made from the SVG as ICON-CREDITS.md
+    // says). The test program has none; its windows then have the system's.
+    gui_mod.addWin32ResourceFile(.{ .file = b.path("packaging/windows/dimna.rc") });
     const gui = b.addExecutable(.{ .name = "dimna", .root_module = gui_mod });
     return .{ .gui = gui, .gui_test_mod = gui_test_mod };
 }
