@@ -69,6 +69,37 @@ pub fn saveBoard(io: Io, gpa: std.mem.Allocator, config_path: []const u8, settin
     try Io.Dir.rename(dir, tmp, dir, name, io);
 }
 
+/// Writes `text` to a new file at `path`, making its folder if need be. True if it was
+/// written; false, and nothing touched, if a file is there already.
+pub fn writeIfMissing(io: Io, path: []const u8, text: []const u8) !bool {
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    try Io.Dir.cwd().createDirPath(io, dir_path);
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var f = dir.createFile(io, std.fs.path.basename(path), .{ .exclusive = true }) catch |e| switch (e) {
+        error.PathAlreadyExists => return false,
+        else => return e,
+    };
+    defer f.close(io);
+    try f.writeStreamingAll(io, text);
+    try f.sync(io);
+    return true;
+}
+
+test "writeIfMissing makes the file and its folder once, and leaves a file that is there alone" {
+    const io = std.testing.io;
+    var tmp_buf: [200]u8 = undefined;
+    var dir_buf: [300]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, "{s}/dimna-files-test-{d}", .{ dimna.os.tempDir(&tmp_buf), dimna.os.getpid() });
+    defer Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var path_buf: [340]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/a/b/config.toml", .{dir});
+    try std.testing.expect(try writeIfMissing(io, path, "first\n"));
+    try std.testing.expect(!try writeIfMissing(io, path, "second\n"));
+    var read_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("first\n", try Io.Dir.cwd().readFile(io, path, &read_buf));
+}
+
 /// `path` with `home` at its start written as `~` (for messages), else as it is.
 pub fn tildePath(buf: []u8, path: []const u8, home: []const u8) []const u8 {
     if (home.len > 0 and std.mem.startsWith(u8, path, home) and path.len > home.len and path[home.len] == '/')

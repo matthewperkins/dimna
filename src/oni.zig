@@ -179,9 +179,12 @@ pub const Frame = struct {
 /// Points liboni at it and returns it (in `buf`), or null to use the default search path.
 /// On Windows the file is libonidriver_ft600.dll and the folders are `%ONI_DRIVER_PATH%`
 /// (semicolon separated) and the executable's.
+/// The driver library's file name on this system.
+pub const driver_file = if (@import("builtin").os.tag == .windows) "libonidriver_ft600.dll" else "libonidriver_ft600.so";
+
 pub fn configureDriverSearch(io: std.Io, env: *const std.process.Environ.Map, buf: *[std.fs.max_path_bytes:0]u8) ?[:0]const u8 {
     const windows = @import("builtin").os.tag == .windows;
-    const lib = if (windows) "libonidriver_ft600.dll" else "libonidriver_ft600.so";
+    const lib = driver_file;
     var cands: [16][]const u8 = undefined;
     var n: usize = 0;
     var store: [4][std.fs.max_path_bytes]u8 = undefined;

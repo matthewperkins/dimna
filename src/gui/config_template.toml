@@ -1,0 +1,149 @@
+# dimna's settings.
+#
+# dimna made this file the first time it ran without one. It is yours to change: dimna
+# never overwrites it, except that saving the board's settings from the control window
+# rewrites the [board] table and nothing else.
+#
+# Nothing in it is switched on. Every setting is commented out and shows its default, or
+# an example where there is no default. To use one, take the "#" off the front of its
+# line. Lines that begin with "# " (a "#" and a space) are explanations, not settings.
+# A setting on the command line wins over the same one here (dimna --help lists those).
+#
+# More on each: docs/display.md, docs/control.md, docs/recording.md, docs/tiles-and-audio.md.
+
+# ---- Recording ----
+
+# Where recordings go: one folder per session beneath it. "~/" is your own folder.
+#record_dir = "~/dimna-recordings"
+
+# ---- The display ----
+
+# Fullscreen on this monitor. Names are the system's: DP-2 on Linux, DISPLAY1 on Windows;
+# start dimna with a name that does not exist (--monitor x) and it lists them.
+#monitor = "DP-2"
+
+# How frames reach the screen. true: each frame at once, drawn as samples arrive (the
+# quickest; it may tear). false: frames wait for the screen's refresh (smoother, later).
+# The default is false on Linux and macOS and true on Windows.
+#tearing = false
+
+# How long before each refresh a frame is drawn, in ms. Not set: dimna finds it.
+#margin_ms = 3.0
+
+# Draw whenever new samples have arrived, at most every this many ms, not once a refresh.
+#free_ms = 2.0
+
+# All panels as "scroll" (the default), "sweep" or "triggered"; a panel's own mode wins.
+#mode = "scroll"
+
+# The font (a family's name, or "sans-serif") and the text's size in pixels, 6 to 64.
+# font_px is for all three windows; a window's own size wins over it.
+#font = "sans-serif"
+#font_px = 14
+#display_font_px = 20
+#control_font_px = 24
+#tiles_font_px = 14
+
+# Colours taken from a picture (JPEG or PNG); a path, "~/..." or beside this file.
+#scheme_image = "~/Pictures/lab.jpg"
+
+# The language of the texts: en, es, fr, de, pl, zh, fa. Not set: the system's.
+#language = "en"
+
+# ---- The other windows, and sound ----
+
+# The control window, and the spike tiles.
+#control = true
+#tiles = true
+
+# The spike sound monitor, its volume in dB (-60 to 12), and the sound device's period in
+# frames (a power of two from 16 to 1024; smaller is quicker, if the device allows it).
+#audio = true
+#volume_db = -6
+#audio_period = 128
+
+# ---- The board ----
+# What the control window shows and saves. Sample rates: 1000 to 30000 Hz in the board's
+# steps. The band is the amplifiers', set on the headstage chips.
+
+#[board]
+#sample_rate = 30000
+#lower_hz = 1.0
+#upper_hz = 7500
+# The chips' digital high-pass (it removes the offset), and its corner.
+#dsp = true
+#dsp_cutoff_hz = 0.5
+# RHD2132 headstages wired for 16 channels, by port (comma separated).
+#half_channels = "A1"
+# Also acquire the headstages' auxiliary inputs, the board's ADC inputs; the board's LEDs.
+#aux = false
+#adc = false
+#leds = false
+
+# ---- Names for the TTL input lines ----
+
+#[ttl]
+#line1 = "camera"
+#line2 = "laser"
+
+# ---- Notes stamped with the keys 1 to 9 ----
+
+#[notes]
+#preset1 = "lick"
+#preset2 = "laser on"
+
+# ---- What is plugged into each headstage (written into a recording's meta.toml) ----
+# group: "each" (every channel its own), "all", or a number of channels per group (4:
+# tetrodes).
+
+#[[probe]]
+#headstage = "A1"
+#name = "microwire bundle, 16 wires"
+#group = "each"
+
+# ---- Panels ----
+# Without any, dimna lays out one panel per headstage. With one or more, only those are
+# shown. Each needs a source (a headstage such as "A1", or "electrodes", "aux", "adc",
+# "ttl") and a rect: x, y, width, height as fractions of the display.
+
+#[[panel]]
+#name = "Port A"
+#source = "A1"
+#rect = [0.0, 0.0, 1.0, 0.75]
+# Seconds across the panel, and µV per row (V per row for aux and adc).
+#span_s = 2.0
+#scale = 400
+# "scroll", "sweep" or "triggered". Triggered is on a TTL input line (trigger, 1 to 8) or
+# on the spikes of one row of the panel (trigger_channel); trigger_source says which of
+# the two when both are given ("ttl" or "spikes"). It may set the ms shown before and
+# after the trigger, how many sweeps are overlaid, and the least ms between two triggers.
+#mode = "scroll"
+#trigger = 2
+#trigger_channel = 1
+#trigger_source = "ttl"
+#pre_ms = 10
+#post_ms = 40
+#sweeps = 10
+#holdoff_ms = 0
+# Shade the panel while this TTL input line (1 to 8) is high.
+#tint = 2
+# Show band-passed, in Hz (0 leaves a side out), and whether that filter is on; rows shown
+# as acquired all the same, their own scale, and rows not shown. row_scale gives every row
+# its own scale, in order.
+#band = [300, 6000]
+#filtered = true
+#row_scale = [400, 400, 200, 200]
+#raw_rows = [9, 10, 11, 12]
+#raw_scale = 1000
+#hide = [13, 14, 15, 16]
+# Common average reference: on for all rows (car = true), or the rows averaged and the
+# rows it is subtracted from.
+#car = true
+#car_ref = [1, 2, 3, 5, 6, 7, 8]
+#car_subtract = [1, 2, 3, 4, 5, 6, 7, 8]
+
+#[[panel]]
+#name = "TTL"
+#source = "ttl"
+#lines = [1, 2]
+#rect = [0.0, 0.75, 1.0, 0.25]

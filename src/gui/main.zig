@@ -58,6 +58,7 @@ const channelName = display_mod.channelName;
 const max_draws = display_mod.max_draws;
 const max_fills = display_mod.max_fills;
 const files = @import("files.zig");
+const config_template = @import("config_template.zig");
 const renderViews = files.renderViews;
 const writeAtomic = files.writeAtomic;
 const session = @import("session.zig");
@@ -157,6 +158,13 @@ pub fn main(init: std.process.Init) !u8 {
     i18n.current = i18n.pick(args.language, init.environ_map.get("LANG") orelse "");
     // `--print-scheme`: derive and print the colours of an image, without a window or the board.
     if (args.print_scheme.len > 0) return scheme.printCommand(io, gpa, args.print_scheme, args.swatch);
+    // No config file: one is written with every setting commented out, so that what can
+    // be set is found in the file itself. Never over a file that is there.
+    if (config_path.len > 0) {
+        if (files.writeIfMissing(io, config_path, config_template.text)) |written| {
+            if (written) log.info("no config file: wrote {s}, with every setting commented out", .{config_path});
+        } else |e| log.warn("could not write a starting config file at {s}: {t}", .{ config_path, e });
+    }
     // The view file sits beside the config.
     var views_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Not a label: too long a path is "", and the view file is not read, without saying why.
@@ -257,7 +265,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     if (sim_spec.len == 0) {
         var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
         if (args.driver == .d3xx) _ = dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf);
-        if (!dimna.acquisition.lockMemory()) log.warn("mlockall failed; pages may be swapped out", .{});
+        // Windows has no such call: the ring is locked by itself there, and says so if it cannot.
+        if (!dimna.acquisition.lockMemory() and builtin.os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
         if (dimna.board.Board.open(io, args.driver)) |b| {
             board = b;
             try board.?.applySettings(args.settings);

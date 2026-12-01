@@ -86,10 +86,16 @@ pub const Error = oni.Error || Io.Cancelable || error{
 
 /// The oldest FTDI driver (`FTDIBUS3.sys`) dimna records through on Windows: 1.3.0.10.
 /// The one before it, 1.3.0.8, delivered data out of order (FTDI's release notes for
-/// 1.3.0.10), which a recording cannot be allowed to hold. As the driver reports itself:
-/// one byte each for the first two numbers, then sixteen bits for the rest (to check on
-/// Windows that 1.3.0.10 reads as this; the log line shows what was read).
-pub const min_ftdi_driver: u32 = 0x0103_000A;
+/// 1.3.0.10), which a recording cannot be allowed to hold. As the Windows driver reports
+/// itself: a byte for each of the four numbers, whose two hexadecimal digits are the
+/// number's decimal digits, so 1.3.0.10 reads 0x01030010 (seen on the tower, 2026-11-30).
+pub const min_ftdi_driver: u32 = 0x0103_0010;
+
+/// A version as FTDI's Windows driver and library report it (see `min_ftdi_driver`), as
+/// text: "1.3.0.10".
+fn ftdiWindowsVersion(buf: *[16]u8, v: u32) []const u8 {
+    return std.fmt.bufPrint(buf, "{x}.{x}.{x}.{x}", .{ v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff }) catch unreachable;
+}
 
 /// Whether FTDI driver version `v` is refused on system `os_tag`. Only on Windows: the
 /// Linux and macOS libraries are other code with numbers of their own.
@@ -277,8 +283,12 @@ pub const Board = struct {
             });
         }
         if (self.driver == .d3xx) {
+            var version_buf: [16]u8 = undefined;
             if (self.ctx.getDriverOptU32(0)) |v| {
-                log.info("FTDI driver {d}.{d}.{d}", .{ (v >> 24) & 0xff, (v >> 16) & 0xff, v & 0xffff });
+                if (builtin.os.tag == .windows)
+                    log.info("FTDI driver {s}", .{ftdiWindowsVersion(&version_buf, v)})
+                else
+                    log.info("FTDI driver {d}.{d}.{d}", .{ (v >> 24) & 0xff, (v >> 16) & 0xff, v & 0xffff });
                 if (ftdiDriverTooOld(builtin.os.tag, v)) {
                     log.err("FTDI's driver for the board (0x{x:0>8}) is older than 1.3.0.10: it can deliver data out of order. Install FTDI's D3XX driver 1.3.0.10 or later", .{v});
                     return error.FtdiDriverTooOld;
@@ -287,7 +297,10 @@ pub const Board = struct {
                 if (builtin.os.tag == .windows) log.warn("FTDI's driver did not give its version: it must be 1.3.0.10 or later, which is not checked", .{});
             }
             if (self.ctx.getDriverOptU32(1)) |v| {
-                log.info("FTDI library {d}.{d}.{d}", .{ (v >> 24) & 0xff, (v >> 16) & 0xff, v & 0xff });
+                if (builtin.os.tag == .windows)
+                    log.info("FTDI library {s}", .{ftdiWindowsVersion(&version_buf, v)})
+                else
+                    log.info("FTDI library {d}.{d}.{d}", .{ (v >> 24) & 0xff, (v >> 16) & 0xff, v & 0xff });
             } else |_| {}
         }
         const v = try self.ctx.readReg(device_info, 2);
@@ -1230,9 +1243,14 @@ pub const Board = struct {
 
 test "FTDI's Windows driver: 1.3.0.10 and later are taken, older ones refused; elsewhere any" {
     try std.testing.expect(ftdiDriverTooOld(.windows, 0x0103_0008));
+    try std.testing.expect(ftdiDriverTooOld(.windows, 0x0103_0009));
     try std.testing.expect(ftdiDriverTooOld(.windows, 0x0102_0006));
-    try std.testing.expect(!ftdiDriverTooOld(.windows, 0x0103_000A));
+    // 1.3.0.10, as the tower's driver reports it.
+    try std.testing.expect(!ftdiDriverTooOld(.windows, 0x0103_0010));
     try std.testing.expect(!ftdiDriverTooOld(.windows, 0x0104_0000));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("1.3.0.10", ftdiWindowsVersion(&buf, 0x0103_0010));
+    try std.testing.expectEqualStrings("1.3.0.8", ftdiWindowsVersion(&buf, 0x0103_0008));
     // D3XX 1.0.14 on Linux, as the rig has it.
     try std.testing.expect(!ftdiDriverTooOld(.linux, 0x0100_000E));
     try std.testing.expect(!ftdiDriverTooOld(.macos, 0));

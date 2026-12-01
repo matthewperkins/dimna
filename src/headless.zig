@@ -281,10 +281,11 @@ fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.s
     var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
     if (args.driver == .d3xx) {
         if (dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf)) |d| {
-            log.info("using libonidriver_ft600.so from {s}", .{d});
-        } else log.info("libonidriver_ft600.so not found in known locations; trying the default library path", .{});
+            log.info("using {s} from {s}", .{ dimna.oni.driver_file, d });
+        } else log.info("{s} not found in known locations; trying the default library path", .{dimna.oni.driver_file});
     }
-    if (!dimna.acquisition.lockMemory()) log.warn("mlockall failed; pages may be swapped out", .{});
+    // Windows has no such call: the ring is locked by itself there, and says so if it cannot.
+    if (!dimna.acquisition.lockMemory() and @import("builtin").os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
     board.* = Board.open(io, args.driver) catch |e| {
         log.err("could not open the board: {t} (liboni: {s})", .{ e, dimna.oni.errorStr(dimna.oni.lastError()) });
         return error.BoardOpenFailed;
