@@ -3,8 +3,8 @@
 The dimna icon (`dimna-icon.svg` and the `dimna-*.png` renders) shows **Kalila and Dimna**, the two
 jackals whose conversations frame the first books of the *Panchatantra*, known in its Arabic
 and later European versions as *Kalila wa-Dimna* or the *Tales of Bidpai*. Two jackal heads in
-profile overlap like stacked silhouettes: Dimna, the schemer, in slate blue behind; Kalila, the
-cautious one, in vermilion in front; on a parchment tile with a gold border and a small leaf
+profile overlap like stacked silhouettes: Dimna, the schemer, in Yale blue behind; Kalila, the
+cautious one, in red ochre in front; on a parchment tile with a gold border and a small leaf
 and fruit sprig.
 
 It is an **original drawing**, written by hand as SVG paths and shapes. No image was traced,
@@ -27,3 +27,8 @@ each at 32, 48, 64, 128 and 256 px on a dark and a light background.
 
 To re-render the PNGs: `rsvg-convert -w N -h N dimna-icon.svg -o dimna-N.png` for N in
 32, 48, 64, 128, 256.
+
+The colours were strengthened on 2026-12-01 at the owner's request (brighter paper, malachite
+green, a clear pink, Yale blue `#0e4d92`, red ochre `#b0461f`), on the thought that the
+manuscripts' paint was more vivid when new than reproductions show. The files in `candidates/`
+keep the earlier colours.

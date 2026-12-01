@@ -4,24 +4,24 @@
 <g id="head" stroke="#2a1a14" stroke-width="5" stroke-linejoin="round">
 <path d="M96 88 L 110 18 L 128 82 Z" fill="currentColor"/>
 <use xlink:href="#sil"/>
-<path d="M84 34 C 90 52, 98 66, 106 80 C 96 82, 88 86, 80 90 C 80 70, 82 52, 84 34 Z" fill="#efc9a0" stroke="none"/>
+<path d="M84 34 C 90 52, 98 66, 106 80 C 96 82, 88 86, 80 90 C 80 70, 82 52, 84 34 Z" fill="#f5a3a6" stroke="none"/>
 <path d="M226 134 C 210 136, 194 138, 180 138" fill="none" stroke-width="4" stroke-linecap="round"/>
 <path d="M134 110 C 140 103, 152 103, 160 110 C 152 115, 141 115, 134 110 Z" fill="#2a1a14" stroke="none"/>
 <circle cx="230" cy="125" r="5" fill="#2a1a14" stroke="none"/>
 </g>
 <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="44"/></clipPath>
 </defs>
-<rect x="8" y="8" width="240" height="240" rx="44" fill="#efe0bd"/>
+<rect x="8" y="8" width="240" height="240" rx="44" fill="#f8e6b2"/>
 <g clip-path="url(#tile)">
 <g stroke="#2a1a14" stroke-width="3" stroke-linejoin="round">
-<path d="M246 20 C 226 30, 206 44, 194 64" fill="none" stroke="#a87a26" stroke-width="5"/>
-<path d="M226 32 C 228 48, 222 60, 210 66 C 208 52, 214 40, 226 32 Z" fill="#3d6b45"/>
-<path d="M214 40 C 200 30, 190 30, 178 34 C 188 44, 200 46, 214 40 Z" fill="#3d6b45"/>
-<circle cx="192" cy="70" r="10" fill="#d9a83e"/>
+<path d="M246 20 C 226 30, 206 44, 194 64" fill="none" stroke="#bd8418" stroke-width="5"/>
+<path d="M226 32 C 228 48, 222 60, 210 66 C 208 52, 214 40, 226 32 Z" fill="#1f9156"/>
+<path d="M214 40 C 200 30, 190 30, 178 34 C 188 44, 200 46, 214 40 Z" fill="#1f9156"/>
+<circle cx="192" cy="70" r="10" fill="#f2b526"/>
 </g>
-<use xlink:href="#head" transform="translate(-2 8) scale(0.7)" fill="#3f5a9c" color="#2c3f72"/>
-<use xlink:href="#sil" transform="translate(66 94) scale(0.7)" fill="none" stroke="#efe0bd" stroke-width="20"/>
-<use xlink:href="#head" transform="translate(66 94) scale(0.7)" fill="#cf3d23" color="#8e2414"/>
+<use xlink:href="#head" transform="translate(-2 8) scale(0.7)" fill="#0e4d92" color="#093566"/>
+<use xlink:href="#sil" transform="translate(66 94) scale(0.7)" fill="none" stroke="#f8e6b2" stroke-width="20"/>
+<use xlink:href="#head" transform="translate(66 94) scale(0.7)" fill="#b0461f" color="#7c2d12"/>
 </g>
-<rect x="8" y="8" width="240" height="240" rx="44" fill="none" stroke="#b8862b" stroke-width="8"/>
+<rect x="8" y="8" width="240" height="240" rx="44" fill="none" stroke="#d49a1c" stroke-width="8"/>
 </svg>
