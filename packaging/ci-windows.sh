@@ -11,9 +11,9 @@
 # recording for 5 s; with OUT_DIR, dimna-windows-x86_64.zip is then made there.
 # No board is touched: there is none.
 #
-# The zip has no driver for the board: libonidriver_ft600.dll is built against FTDI's D3XX
-# library, which is FTDI's to give out and is not in this repository (`-Dftd3xx`, see
-# docs/hardware.md). What is in it runs the simulator and reads recordings.
+# The zip has the board's driver: libonidriver_ft600.dll (liboni's, built here) and FTDI's
+# FTD3XX.dll that it needs (vendor/ftd3xx, FTDI's and under FTDI's licence, which goes
+# into the zip with it). That the driver loads is checked; no board answers on a runner.
 set -eu
 
 : "${ZIG_VERSION:?}" "${ZIG_WINDOWS_SHA256:?}"
@@ -83,6 +83,16 @@ grep -E '^summary|^CLEAN' "$work/headless.log"
 grep -q '^CLEAN' "$work/headless.log" || fail "the simulator run was not CLEAN"
 grep -q 'dropped=0 gaps=0 bad=0' "$work/headless.log" || fail "the simulator run lost samples"
 
+# The board's driver must load (it needs FTD3XX.dll beside it). There is no board here, so
+# opening it fails, but not for want of the driver.
+[ -f zig-out/bin/libonidriver_ft600.dll ] || fail "libonidriver_ft600.dll was not built"
+[ -f zig-out/bin/FTD3XX.dll ] || fail "FTD3XX.dll is not beside the programs"
+timeout 120 zig-out/bin/dimna-headless.exe --seconds 1 >"$work/board.log" 2>&1 && fail "dimna-headless opened a board on a machine that has none"
+cat "$work/board.log"
+grep -q 'using libonidriver_ft600.dll from' "$work/board.log" || fail "the driver was not found beside the program"
+grep -q 'could not open the board' "$work/board.log" || fail "dimna-headless failed some other way than at opening the board"
+if grep -q 'DriverNotFound' "$work/board.log"; then fail "the driver did not load"; fi
+
 # The reference reader checks every chunk, where there is a Python that can run it.
 session=$(find "$rec" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -n "$session" ] || fail "no recording was written"
@@ -99,7 +109,8 @@ if [ "$#" -ge 1 ]; then
     version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",[[:space:]]*$/\1/p' build.zig.zon)
     stage=$work/dimna-windows-x86_64
     mkdir -p "$stage/licenses" "$stage/tools"
-    cp zig-out/bin/dimna.exe zig-out/bin/dimna-headless.exe "$stage/"
+    cp zig-out/bin/dimna.exe zig-out/bin/dimna-headless.exe zig-out/bin/libonidriver_ft600.dll zig-out/bin/FTD3XX.dll "$stage/"
+    cmp -s vendor/ftd3xx/x64/DLL/FTD3XX.dll "$stage/FTD3XX.dll" || fail "FTD3XX.dll is not the one in vendor/ftd3xx"
     cp tools/dimna_read.py "$stage/tools/"
     cp README.md "$stage/"
     cp LICENSE "$stage/licenses/dimna.LICENSE"
@@ -108,19 +119,31 @@ if [ "$#" -ge 1 ]; then
     vk_licence=$(find zig-pkg -maxdepth 2 -name LICENSE -path '*vulkan*' | head -n 1)
     [ -n "$vk_licence" ] || fail "vulkan-zig's LICENSE was not found under zig-pkg/"
     cp "$vk_licence" "$stage/licenses/vulkan-zig.LICENSE"
+    # FTDI's terms for FTD3XX.dll: the notice at the top of their header, as it is (up to
+    # the end of that comment), after two lines saying what it is about.
+    {
+        printf 'FTD3XX.dll is FTDI'"'"'s D3XX library (version 1.3.0.10), unchanged, and is not under\r\n'
+        printf 'dimna'"'"'s licence. FTDI'"'"'s notice, from the top of their FTD3XX.h:\r\n\r\n'
+        sed '/^--\*\//q' vendor/ftd3xx/FTD3XX.h
+    } >"$stage/licenses/FTDI-D3XX.txt"
+    grep -q 'MAY BE DISTRIBUTED IN ANY FORM' "$stage/licenses/FTDI-D3XX.txt" || fail "FTDI's notice was not found in their header"
     cat >"$stage/WINDOWS.txt" <<TXT
 dimna $version for Windows (x86_64, baseline CPU, ReleaseSafe), commit $(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
 
-dimna.exe            the display, the control window and the tiles (needs a Vulkan driver)
-dimna-headless.exe   acquisition and recording without windows
-tools/dimna_read.py  the reference reader for recordings (Python 3.11+, numpy)
+dimna.exe               the display, the control window and the tiles (needs a Vulkan driver)
+dimna-headless.exe      acquisition and recording without windows
+libonidriver_ft600.dll  the board's driver (liboni's), which the programs load
+FTD3XX.dll              FTDI's D3XX library, which the driver needs: FTDI's, not dimna's,
+                        and under FTDI's terms (licenses/FTDI-D3XX.txt)
+tools/dimna_read.py     the reference reader for recordings (Python 3.11+, numpy)
 
-Try it without a board:   dimna.exe --sim 32,16
+Keep the four files of this folder together.
 
-The board is not usable with these files alone. Its driver, libonidriver_ft600.dll, is
-built against FTDI's D3XX library, which is not dimna's to give out: get FTDI's D3XX
-library and driver (1.3.0.10 or newer) from ftdichip.com and build dimna from source
-with -Dftd3xx=<the folder the library unpacks to>. docs/hardware.md has the details.
+Without a board:   dimna.exe --sim 32,16
+With the board:    dimna.exe
+The board needs FTDI's D3XX kernel driver, 1.3.0.10 or newer (Device Manager shows the
+board under "Universal Serial Bus controllers" as an FTDI FT60x device when it is there;
+Windows Update or the Open Ephys GUI's installer brings it).
 
 Licences of the code in these programs are in licenses/.
 TXT

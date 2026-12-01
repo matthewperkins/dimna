@@ -118,10 +118,9 @@ jobs:
           if-no-files-found: error
 
   # Windows (x86_64): builds from source under Git's bash (packaging/ci-windows.sh), runs
-  # the simulator, and makes dimna-windows-x86_64.zip for the release. The zip has no
-  # driver for the board: that is built against FTDI's D3XX library, which is not in this
-  # repository (see the script). A release waits for it: the tests, the build and the
-  # simulator run.
+  # the simulator, and makes dimna-windows-x86_64.zip for the release, with the board's
+  # driver and FTDI's DLL (vendor/ftd3xx) in it. A release waits for it: the tests, the
+  # build, the simulator run and the driver loading.
   windows:
     runs-on: windows-latest
     defaults:

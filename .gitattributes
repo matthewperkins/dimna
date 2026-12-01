@@ -1,0 +1,2 @@
+vendor/ftd3xx/FTD3XX.h -text
+vendor/ftd3xx/x64/DLL/* binary

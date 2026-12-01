@@ -616,6 +616,14 @@ steady scroll: their frames are aimed at the refresh too.
 simulator's blocks arrive less evenly than the board's, and the steady scroll cost
 3.8 ms there.
 
+FTDI's library in the repository (2026-12-01, the owner's decision): `vendor/ftd3xx` holds
+FTDI's header, import library and `FTD3XX.dll` (1.3.0.10), unchanged, with their notice,
+which allows distributing them in any form with the licence information unmodified. A
+Windows build now makes `libonidriver_ft600.dll` by itself, and the release's Windows zip
+carries it and `FTD3XX.dll`, so the board works from the zip (the Open Ephys GUI ships
+its driver with FTDI's library linked into it). Earlier statements here that FTDI's files
+are not in the repository are from before this. v0.4.0's zip has no driver.
+
 Recordings from the control window (2026-12-01, the owner at the tower, the board): three,
 of 34 to 59 s, all complete and passed by `dimna_read.py`. `current` is a junction to the
 newest and reads through. The third was ended by closing the display with its X while
