@@ -22,8 +22,9 @@ itself a change that quitting asks about.
 It runs on its own thread with its own Wayland connection (`src/gui/control.zig`), and
 shares no lock with the display: the display publishes a snapshot of its panels, the
 control window queues edits, and the display applies them between frames as it does key
-presses. So a slow or hidden control window cannot delay a trace, and closing it leaves the
-display running. Both windows use one Vulkan instance (with two, NVIDIA's driver crashed
+presses. So a slow or hidden control window cannot delay a trace. Closing it asks to quit
+dimna, as closing the display does ("On quitting", below): to have it out of the way, move
+it to another workspace or minimise it; `--no-control` runs without it. Both windows use one Vulkan instance (with two, NVIDIA's driver crashed
 at exit). The control window must not open on the neural display's monitor, or tearing
 stops; a Hyprland rule places it:
 
@@ -100,16 +101,16 @@ The control window's Headstages section changes them for the run:
 - **Save as default** writes the settings in use into the config's `[board]` table (only
   that table is rewritten; the file is replaced by rename, so a config that is a symlink
   becomes a plain file).
-- **On quitting** (Ctrl+Q or Esc on the display, closing the display window, or Quit; plain
+- **On quitting** (Ctrl+Q or Esc on the display, closing either window, or Quit; plain
   `q` does not quit), if the settings differ from what the config gave at launch, the
   control window lists the differences and asks: save as default and quit, quit without
   saving, or cancel. A second request quits without saving.
 - **While recording, nothing quits without asking.** The control window says a recording is
   running and offers Keep recording (the default) or Stop recording and quit; only those
   buttons answer, and asking to quit again changes nothing. Stop recording and quit closes
-  the recording properly, then asks about unsaved settings as above. If the control window
-  has been closed, a notice over the display says so instead, and a second Ctrl+Q (or Esc)
-  while it is up, within 8 s, stops the recording and quits.
+  the recording properly, then asks about unsaved settings as above. If there is no control
+  window (`--no-control`, or it has stopped), a notice over the display says so instead,
+  and a second Ctrl+Q (or Esc) while it is up, within 8 s, stops the recording and quits.
 - **`SIGTERM`, `SIGINT` or `SIGHUP`** (a shutdown, Ctrl-C in the terminal that started dimna,
   that terminal closed) quit at once, without asking: whoever sends the signal has decided.
   The recording is closed properly first, as with Stop recording. A second signal ends

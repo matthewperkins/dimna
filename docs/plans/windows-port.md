@@ -616,9 +616,15 @@ steady scroll: their frames are aimed at the refresh too.
 simulator's blocks arrive less evenly than the board's, and the steady scroll cost
 3.8 ms there.
 
-Not yet run on Windows: Ctrl-C and closing while recording, a recording started from
-the control window, the display on the board, sound by ear, the config file being
-written on a real run, hours rather than a minute.
+Recordings from the control window (2026-12-01, the owner at the tower, the board): three,
+of 34 to 59 s, all complete and passed by `dimna_read.py`. `current` is a junction to the
+newest and reads through. The third was ended by closing the display with its X while
+recording: the control window asked, the owner chose to quit, and the recording was closed
+whole. The display lost no block and the sound dropped nothing while recording.
+
+Not yet run on Windows: Ctrl-C while recording, quitting with Ctrl+Q or Esc while
+recording, sound by ear, the config file being written on a real run, hours rather than
+a minute.
 
 ## The day on Windows
 

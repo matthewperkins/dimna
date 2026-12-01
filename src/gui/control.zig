@@ -448,8 +448,9 @@ fn loop(cfg: *Config) !void {
     // For tests: "SECONDS:X,Y;..." clicks at those pixels of this window.
     var script: []const u8 = cfg.env.control_clicks;
     const t_start = nowSeconds();
-    while (!shared.stop.load(.acquire) and !win.closed) {
+    while (!shared.stop.load(.acquire)) {
         try win.pump(if (dirty or script.len > 0) 20 else 100);
+        if (closeAsksToQuit(&win.closed, shared)) dirty = true;
         var in = win.takeInput();
         if (script.len > 0) {
             // A number that does not parse reads as 0 (a test script's mistake).
@@ -502,7 +503,31 @@ fn loop(cfg: *Config) !void {
             .busy => {},
         }
     }
-    if (win.closed) log.info("control window closed; the display and its keys carry on", .{});
+}
+
+/// The control window's X (or the compositor's close) asks to quit dimna, as the display's
+/// does: the window stays, and the display's loop quits, or asks first in this window
+/// (a recording running, settings not saved). dimna does not run on without its controls
+/// because a window was closed by mistake; `--no-control` is the way to run without them.
+/// True if a close was asked for.
+fn closeAsksToQuit(closed: *bool, shared: *Shared) bool {
+    if (!closed.*) return false;
+    closed.* = false;
+    shared.push(.quit);
+    return true;
+}
+
+test "closing the control window asks to quit and leaves the window" {
+    var shared: Shared = .{};
+    var closed = false;
+    try testing.expect(!closeAsksToQuit(&closed, &shared));
+    try testing.expectEqual(null, shared.pop());
+    closed = true;
+    try testing.expect(closeAsksToQuit(&closed, &shared));
+    try testing.expect(!closed);
+    try testing.expect(shared.pop().? == .quit);
+    try testing.expectEqual(null, shared.pop());
+    try testing.expect(!shared.closed.load(.acquire));
 }
 
 fn nowSeconds() f64 {
