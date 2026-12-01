@@ -529,20 +529,24 @@ fn addWinGui(
         .optimize = optimize,
         .link_libc = true,
     });
+    // Windows' own libraries, whose import libraries Zig brings: pkg-config knows nothing
+    // of them, and asking it prints errors where a broken one is on the PATH (GitHub's
+    // Windows runner has Strawberry Perl's).
+    const win_lib: std.Build.Module.LinkSystemLibraryOptions = .{ .use_pkg_config = .no };
     for ([_]*std.Build.Module{ gui_mod, gui_test_mod }) |m| {
         m.addImport("dimna", dimna);
         m.addImport("vulkan", vulkan);
         m.addImport("win32", win32_mod);
         m.addImport("wasapi_shim", wasapi_mod);
         m.addCSourceFile(.{ .file = b.path("src/gui/wasapi_shim.c"), .flags = &.{"-Wall"} });
-        m.linkSystemLibrary("ole32", .{});
-        m.linkSystemLibrary("avrt", .{});
+        m.linkSystemLibrary("ole32", win_lib);
+        m.linkSystemLibrary("avrt", win_lib);
         m.addImport("dwrite_shim", dwrite_mod);
         m.addCSourceFile(.{ .file = b.path("src/gui/dwrite_shim.c"), .flags = &.{"-Wall"} });
-        m.linkSystemLibrary("dwrite", .{});
+        m.linkSystemLibrary("dwrite", win_lib);
         m.addImport("vblank_shim", vblank_mod);
         m.addCSourceFile(.{ .file = b.path("src/gui/vblank_shim.c"), .flags = &.{"-Wall"} });
-        m.linkSystemLibrary("dxgi", .{});
+        m.linkSystemLibrary("dxgi", win_lib);
         m.addImport("stb", stb_mod);
         m.addCSourceFile(.{
             .file = b.path("vendor/stb/stb_impl.c"),
@@ -550,8 +554,8 @@ fn addWinGui(
         });
         m.addIncludePath(b.path("vendor/stb"));
         // The window; the compositor's refresh timing.
-        m.linkSystemLibrary("user32", .{});
-        m.linkSystemLibrary("dwmapi", .{});
+        m.linkSystemLibrary("user32", win_lib);
+        m.linkSystemLibrary("dwmapi", win_lib);
         // The picture the default colours are taken from (main.zig).
         m.addAnonymousImport("dimna-icon.png", .{ .root_source_file = b.path("packaging/icon/dimna-256.png") });
         inline for (shader_names, shaders) |name, spv| {

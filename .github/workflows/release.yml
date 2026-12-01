@@ -120,7 +120,8 @@ jobs:
   # Windows (x86_64): builds from source under Git's bash (packaging/ci-windows.sh), runs
   # the simulator, and makes dimna-windows-x86_64.zip for the release. The zip has no
   # driver for the board: that is built against FTDI's D3XX library, which is not in this
-  # repository (see the script). A release waits for the build and the simulator run.
+  # repository (see the script). A release waits for it: the tests, the build and the
+  # simulator run.
   windows:
     runs-on: windows-latest
     defaults:
@@ -133,11 +134,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The tests have passed on one Windows machine (the rig's tower) and never on a
-      # runner; until they have passed here once, a failure is reported but does not hold
-      # the release back.
-      - name: Tests (not yet required)
-        continue-on-error: true
+      # First passed here on 2026-12-01 (16 tests skip: the runner has no Persian font and
+      # no DejaVu Sans).
+      - name: Tests
         run: sh packaging/ci-windows.sh test
       - name: Build, run the simulator, make the zip
         run: sh packaging/ci-windows.sh build dist-windows
