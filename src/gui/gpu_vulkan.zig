@@ -503,6 +503,16 @@ pub const Gpu = struct {
                 return std.mem.indexOfScalar(vk.PresentModeKHR, list, m) != null;
             }
         }.f;
+        // Said once when what was asked for is not there, with what is: FIFO then stands in.
+        const wanted: ?vk.PresentModeKHR = switch (mode) {
+            .mailbox => .mailbox_khr,
+            .immediate => .immediate_khr,
+            .auto, .fifo => null,
+        };
+        if (wanted) |w| if (!has(modes, w)) {
+            log.warn("present mode {t} was asked for and the surface does not offer it; fifo_khr instead. It offers:", .{w});
+            for (modes) |m| log.warn("  {t}", .{m});
+        };
         return switch (mode) {
             .auto => if (has(modes, .mailbox_khr)) .mailbox_khr else if (has(modes, .immediate_khr)) .immediate_khr else .fifo_khr,
             .mailbox => if (has(modes, .mailbox_khr)) .mailbox_khr else .fifo_khr,
