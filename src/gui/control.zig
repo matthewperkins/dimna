@@ -422,7 +422,7 @@ fn loop(cfg: *Config) !void {
     const class = std.fmt.bufPrintSentinel(&class_buf, "{s}-control", .{cfg.env.app_id}, 0) catch "dimna-control";
     try win.init("dimna control", class, cfg.env.key_debug);
     defer win.deinit();
-    var gpu = try gpu_mod.Gpu.init(gpa, win.gpuTarget(), .fifo, cfg.display_gpu);
+    var gpu = try gpu_mod.Gpu.init(gpa, win.gpuTarget(), gpu_mod.side_window_present, cfg.display_gpu);
     defer gpu.deinit();
     var face = try font.Font.init(gpa, std.mem.sliceTo(&cfg.font_buf, 0), cfg.font_px);
     defer face.deinit(gpa);

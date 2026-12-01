@@ -70,6 +70,13 @@ pub const Target = backend.Target;
 /// it does instead (Metal has no mailbox: it presents at once, as `immediate`).
 pub const PresentMode = enum { auto, mailbox, immediate, fifo };
 
+/// How the control window and the tiles present. They draw when something changed, at
+/// most once a refresh, so nothing needs a queue to hold them back. On Windows their
+/// frames go out at once: three windows each queueing a frame a refresh made the
+/// display's own queue wait (seen on the tower, 2026-12-01; the display alone missed no
+/// refresh in two minutes, with the other two up to 8 a second).
+pub const side_window_present: PresentMode = if (@import("builtin").os.tag == .windows) .immediate else .fifo;
+
 /// Matches `Params` in traces.vert, and `TraceParams` in traces.metal.
 pub const TraceParams = extern struct {
     nch: u32,
