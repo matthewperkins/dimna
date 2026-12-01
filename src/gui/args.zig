@@ -88,8 +88,11 @@ pub const Args = struct {
     /// Free-running: least interval between frames in ms; negative = paced to the refresh.
     free_ms: f64 = -1,
     /// The scrolling right edge follows the clock, a little behind the newest sample,
-    /// and not each block's arrival (steady.zig): an even scroll, some 2 ms later.
+    /// and not each block's arrival (steady.zig): an even scroll, some 2 ms later. The
+    /// default is `steadyDefault`.
     steady_scroll: bool = false,
+    /// `steady_scroll` as the config or the command line gave it; null: not given.
+    steady_asked: ?bool = null,
     /// The language of the GUI's texts (`language` in the config: "en", "de", ...; "" = from
     /// `LANG`). Not checked here: see `i18n.pick`.
     language: []const u8 = "",
@@ -149,7 +152,9 @@ pub const usage =
     \\                      one frame a refresh instead (smoothest, a refresh or two later)
     \\  --free MS           draw whenever new samples have arrived, at most every MS ms
     \\  --steady-scroll     scroll evenly: the right edge follows the clock, about 2 ms
-    \\                      behind the newest sample, not each block's arrival
+    \\                      behind the newest sample, not each block's arrival (the
+    \\                      default on Windows with --no-tearing)
+    \\  --no-steady-scroll  the right edge is the newest sample
     \\  --margin-ms MS      draw this long before each refresh (default: 3, adapted)
     \\  --present auto|mailbox|immediate|fifo    the Vulkan present mode
     \\  --sweep             all panels as a sweep (traces stand still, a cursor moves across)
@@ -232,7 +237,7 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
         } else if (std.mem.eql(u8, e.key, "free_ms") and e.value == .number) {
             a.free_ms = e.value.number;
         } else if (std.mem.eql(u8, e.key, "steady_scroll") and e.value == .boolean) {
-            a.steady_scroll = e.value.boolean;
+            a.steady_asked = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "language") and e.value == .string) {
             a.language = e.value.string;
         } else if (std.mem.eql(u8, e.key, "font") and e.value == .string) {
@@ -335,7 +340,9 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
         } else if (std.mem.eql(u8, arg, "--free")) {
             a.free_ms = try std.fmt.parseFloat(f64, try next(args, &i, arg));
         } else if (std.mem.eql(u8, arg, "--steady-scroll")) {
-            a.steady_scroll = true;
+            a.steady_asked = true;
+        } else if (std.mem.eql(u8, arg, "--no-steady-scroll")) {
+            a.steady_asked = false;
         } else if (std.mem.eql(u8, arg, "--script")) {
             a.script = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--margin-ms")) {
@@ -398,6 +405,7 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     }
     // Tearing shows frames as they are presented, so draw as samples arrive.
     if (a.tearing and a.free_ms < 0) a.free_ms = 2;
+    a.steady_scroll = a.steady_asked orelse steadyDefault(builtin.os.tag, a.tearing);
     return a;
 }
 
@@ -499,14 +507,39 @@ test "--sim-hum takes a frequency and a size, and nothing else" {
         try std.testing.expectEqual(null, parseHum(bad));
 }
 
-test "steady_scroll is off unless the config or the command line asks for it" {
+/// Whether the scroll is steady when nothing says. On Windows with frames queued one a
+/// refresh (`--no-tearing`): yes, the owner's choice by eye on the tower (2026-12-01),
+/// where it took the hum's jumping away for 1.6 ms. Shown at once it costs latency and
+/// cannot hold a signal still; on Linux and macOS it has not been looked at.
+fn steadyDefault(os_tag: std.Target.Os.Tag, tearing: bool) bool {
+    return os_tag == .windows and !tearing;
+}
+
+test "the steady scroll's default: on Windows with frames queued, nowhere else" {
+    try std.testing.expect(steadyDefault(.windows, false));
+    try std.testing.expect(!steadyDefault(.windows, true));
+    try std.testing.expect(!steadyDefault(.linux, false));
+    try std.testing.expect(!steadyDefault(.linux, true));
+    try std.testing.expect(!steadyDefault(.macos, false));
+}
+
+test "steady_scroll: what the config or the command line says wins over the default" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var diag: dimna.toml.Diagnostics = .{};
-    try std.testing.expect(!(try parseArgs(&.{"dimna"}, .{ .entries = &.{} })).steady_scroll);
-    try std.testing.expect((try parseArgs(&.{ "dimna", "--steady-scroll" }, .{ .entries = &.{} })).steady_scroll);
-    const doc = try dimna.toml.parse(arena.allocator(), "steady_scroll = true\n", &diag);
-    try std.testing.expect((try parseArgs(&.{"dimna"}, doc)).steady_scroll);
+    const none: dimna.toml.Document = .{ .entries = &.{} };
+    // Nothing said, frames at once (the default on Windows) or paced elsewhere: off.
+    try std.testing.expectEqual(null, (try parseArgs(&.{"dimna"}, none)).steady_asked);
+    try std.testing.expect(!(try parseArgs(&.{"dimna"}, none)).steady_scroll);
+    try std.testing.expectEqual(builtin.os.tag == .windows, (try parseArgs(&.{ "dimna", "--no-tearing" }, none)).steady_scroll);
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--steady-scroll" }, none)).steady_scroll);
+    try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-tearing", "--no-steady-scroll" }, none)).steady_scroll);
+    const on = try dimna.toml.parse(arena.allocator(), "steady_scroll = true\n", &diag);
+    try std.testing.expect((try parseArgs(&.{"dimna"}, on)).steady_scroll);
+    // The command line over the config.
+    try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-steady-scroll" }, on)).steady_scroll);
+    const off = try dimna.toml.parse(arena.allocator(), "steady_scroll = false\n", &diag);
+    try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-tearing" }, off)).steady_scroll);
 }
 
 test "scheme_image is read from the config, and the scheme options from the command line" {

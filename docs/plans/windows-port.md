@@ -584,6 +584,38 @@ Mac, the colours come from dimna's icon when no `scheme_image` is named. The own
 the icon's colours on the tower from a config that named the icon; the built-in default
 has not been looked at there.
 
+## The queued mode made even (2026-12-01, branch `steady-scroll`, the board on the tower)
+
+The owner saw the board's mains hum jump about in the display where it should drift.
+Two causes were found by measuring (`DIMNA_FRAME_DEBUG=1` logs how many samples each frame
+moved on by, and the per-second line counts frames a refresh late), and both are fixed for
+`--no-tearing`:
+
+- **Frames showed whatever had arrived.** Blocks are 32 samples and their delivery varies
+  by a millisecond or two, so frames a refresh apart (500.4 samples) moved on by 448 to
+  544 (SD 24). With the steady scroll (`steady.zig`, `steady_scroll`) the right edge is
+  sample rate times the time of the refresh aimed at, kept just behind what has arrived:
+  500 or 501 samples a frame, for 1.6 ms more latency (5.2 ms against 3.6, as the
+  program estimates it). The default on Windows with `--no-tearing`, the owner's choice
+  by eye; off elsewhere. Shown at once (the Windows default) it took the spread from 25
+  samples to about 7 and cost 1 to 2 ms: not the default there.
+- **The control window and the tiles queued their frames too**, and the display's
+  hand-over then sometimes waited for a slot, its frames reaching the screen a refresh
+  late: none in some runs, 7 or 8 a second for a whole run in others (it seems to depend
+  on how the three line up at start). The display alone: none in two minutes. With the
+  two other windows presenting at once (`gpu.side_window_present`): none in three runs
+  of 90 s, against 0, 249 and 17 for the program before, alternating. The owner saw no
+  difference in the tiles.
+
+Not looked at: the smaller wiggle from a pixel column holding different samples each
+frame (the edge moves by a fraction of a column); it needs the edge given to the shaders
+in fractions of a sample, in all three renderers. And whether Linux and the Mac want the
+steady scroll: their frames are aimed at the refresh too.
+
+`--sim-hum HZ,UV` gives the simulator a hum to look at (its own is 50 Hz at 4 uV). The
+simulator's blocks arrive less evenly than the board's, and the steady scroll cost
+3.8 ms there.
+
 Not yet run on Windows: Ctrl-C and closing while recording, a recording started from
 the control window, the display on the board, sound by ear, the config file being
 written on a real run, hours rather than a minute.
