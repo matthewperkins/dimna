@@ -79,7 +79,7 @@ comptime {
     // 17 words of TraceParams, then 24 of palette: the shader's `TraceParams` struct.
     std.debug.assert(@sizeOf(TraceParams) == 17 * 4);
     std.debug.assert(@offsetOf(ShaderParams, "pal") == @sizeOf(TraceParams));
-    std.debug.assert(@sizeOf(ShaderParams) == 26 * 4);
+    std.debug.assert(@sizeOf(ShaderParams) == 41 * 4);
     const info = @typeInfo(TraceParams).@"struct";
     for (info.field_names, info.field_types, 0..) |name, t, i| {
         std.debug.assert(t == u32 or t == f32);
