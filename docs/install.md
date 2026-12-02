@@ -249,7 +249,9 @@ verifies it; it needs Python 3.11 or newer with numpy), Ctrl-C ending a recordin
   frames a second and 20 ms from sample to screen on a 60 Hz MacBook Air, scrolling evenly.
 - **Where the display is quick.** With `--tearing`, fullscreen (`--monitor "Built-in
   Retina Display"`, or another screen's name as macOS shows it): about 210 frames a second and
-  7 ms from sample to screen as macOS reports it, on a 60 Hz MacBook Air. In a window it is
+  7 ms from sample to screen as macOS reports it, on a 60 Hz MacBook Air with little else
+  running; with many other applications open the same Mac gave about 120 frames a second
+  and 16 ms (2026-12-02; `docs/plans/macos-port.md`). In a window it is
   as quick only while it is in front and nothing else on the screen is redrawing (about
   225 frames a second, 6 ms, alone); with dimna's control and tile windows beside it, about
   110 frames a second and 20 ms; behind another application's window, 60 and 45 ms. The

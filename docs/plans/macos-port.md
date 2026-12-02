@@ -353,6 +353,44 @@ Also since the last entry: on the Mac the display waits for the refresh by defau
 (`--present fifo`, the owner's choice by eye on 2026-11-16: about 20 ms, an even scroll);
 `--tearing` is the quick mode. dimna is under the GPL, version 3 (`LICENSE`).
 
+### Tearing mode measured again: slower, and not by dimna (2026-12-02)
+
+On the owner's Mac (the same MacBook Air M4, macOS 27.0.1, built-in 60 Hz screen, on AC,
+Low Power Mode off, no thermal warning), `dimna --sim 32,16 --tearing --monitor "Built-in
+Retina Display"` gave about 120 frames a second and 16 ms as macOS reports it, worst
+frames about 60 ms, where 200 to 210 a second and 6 to 7 ms were measured on 2026-11-16.
+
+It is not a change in dimna:
+
+- `v0.2.1` and `main` (`b8d8216`, 0.4.1) built and run back to back, twice each: 125 and
+  122 frames a second, 15.9 and 16.4 ms for `v0.2.1`; 124 and 115, 16.2 and 17.9 ms for
+  `main`.
+- `tools/metal-latency` (unchanged since 2026-11-15), fullscreen, sync off, 5 s, five
+  runs: a frame shown every 8.0 to 8.9 ms (median; 5.5 then), latency median 7.6 to 8.5 ms
+  (5.2 then), 95th percentile 20 to 23 ms (8.9 then), 90 to 115 frames shown a second
+  (about 180 then).
+- The same program in a window, sync off: a frame every 4.1 ms, faster than fullscreen
+  (the other way round on 2026-11-15: 7.1 ms median latency in a window, 5.2 fullscreen).
+- With sync on, fullscreen: a frame every 16.67 ms, latency median 16.3 ms, as on
+  2026-11-15. The default mode (waiting for the refresh) is not affected.
+
+Ruled out: power and thermal state (above); the macOS version; a window above dimna's
+(while the fullscreen probe ran, no other on-screen window was at or above its level 25).
+
+What was different about the machine, none of it shown to be the cause: WindowServer used
+about 42 % of a core with dimna not running; many applications were open (47 windows on
+screen, two of them screen-sized ones under dimna's); the terminal was Ghostty, which
+draws with the GPU and was redrawing for the session's own progress display. The entry
+above already has "other windows redrawing on the same screen" costing the display about
+half its rate. Not tested, because it means quitting the owner's applications: the same
+measurement on a quiet session. To settle it: `tools/metal-latency/run-all.sh 5` with
+the other applications quit, from a terminal that is not animating; "shown every" near
+5.5 ms on the `fullscreen sync=off` lines means it was the other windows.
+
+What follows for now: the tearing figures of 2026-11-16 are those of a quiet machine, not
+what a Mac in ordinary use gives; waiting for the refresh (the default) held its 20 ms
+through all of this.
+
 ## The layout aimed at
 
 Names are proposals; the step that makes each file settles its name.
