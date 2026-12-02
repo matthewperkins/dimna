@@ -1,10 +1,11 @@
 //! A colour scheme taken from an image (`scheme_image` in the config, `dimna --print-scheme`).
 //!
 //! The image is shrunk to at most 96x96 cells by box-averaging in linear light, each cell
-//! becomes an Oklab colour, and k-means (k = 8, k-means++ seeded from a fixed seed) finds
-//! the image's main colours. Roles are then assigned in OkLCh: neutrals take the hue of the
-//! heaviest cluster at a fixed lightness and low chroma; the four trace colours are the most
-//! chromatic, most present clusters whose hues differ; the accent is the first trace
+//! becomes an Oklab colour, and k-means (k = 16, k-means++ seeded from a fixed seed) finds
+//! the image's colours. Roles are then assigned in OkLCh: neutrals take the hue of the
+//! heaviest cluster at a fixed lightness and low chroma; the four trace colours are
+//! clusters chosen colourful before plentiful and unlike each other in colour, the greyish
+//! ones drawn somewhat more colourful than they are; the accent is the first trace
 //! colour's hue. Text and traces are raised in lightness until they contrast with the
 //! background by a fixed ratio. The same pixels always give the same scheme.
 //!
@@ -21,7 +22,7 @@ const Colour = [4]u8;
 const Fill = [4]f32;
 
 pub const max_cells = 96;
-pub const k_clusters = 8;
+pub const k_clusters = 16;
 /// Larger files are refused before they are read.
 pub const max_file_bytes = 64 << 20;
 
@@ -234,6 +235,19 @@ fn dist2(a: Lab, b: Lab) f32 {
     return d0 * d0 + d1 * d1 + d2 * d2;
 }
 
+/// How much a difference of colour (Oklab a, b) counts against one of lightness when the
+/// cells are clustered. With 1 a picture's clusters are mostly its lights and darks, and a
+/// small vivid part of it (a red shirt) is shared out among greys.
+const colour_weight = 2.0;
+
+/// The distance the clustering goes by: `dist2` with colour weighted by `colour_weight`.
+fn clusterDist2(a: Lab, b: Lab) f32 {
+    const d0 = a[0] - b[0];
+    const d1 = colour_weight * (a[1] - b[1]);
+    const d2 = colour_weight * (a[2] - b[2]);
+    return d0 * d0 + d1 * d1 + d2 * d2;
+}
+
 /// Clusters the cells: k-means++ seeding from a fixed seed, at most 20 iterations or until no
 /// assignment changes. The clusters come heaviest first; empty ones are dropped.
 pub fn cluster(cells: *const Cells, out: *[k_clusters]Cluster) usize {
@@ -245,7 +259,7 @@ pub fn cluster(cells: *const Cells, out: *[k_clusters]Cluster) usize {
     var d2: [max_cells * max_cells]f32 = undefined;
     var k: usize = 1;
     centres[0] = pts[rng.uintLessThan(usize, pts.len)];
-    for (pts, 0..) |p, i| d2[i] = dist2(p, centres[0]);
+    for (pts, 0..) |p, i| d2[i] = clusterDist2(p, centres[0]);
     while (k < k_clusters) {
         var total: f64 = 0;
         for (d2[0..pts.len]) |v| total += v;
@@ -260,7 +274,7 @@ pub fn cluster(cells: *const Cells, out: *[k_clusters]Cluster) usize {
             pick -= v;
         }
         centres[k] = pts[chosen];
-        for (pts, 0..) |p, i| d2[i] = @min(d2[i], dist2(p, centres[k]));
+        for (pts, 0..) |p, i| d2[i] = @min(d2[i], clusterDist2(p, centres[k]));
         k += 1;
     }
 
@@ -272,7 +286,7 @@ pub fn cluster(cells: *const Cells, out: *[k_clusters]Cluster) usize {
             var best: usize = 0;
             var best_d = std.math.inf(f32);
             for (centres[0..k], 0..) |c, j| {
-                const d = dist2(p, c);
+                const d = clusterDist2(p, c);
                 if (d < best_d) {
                     best_d = d;
                     best = j;
@@ -369,8 +383,26 @@ fn hueDistance(a: f32, b: f32) f32 {
 
 /// How far apart (Oklab distance, as drawn) the trace colours must be: a little.
 const trace_apart = 0.04;
+/// Trace colours this far apart in colour (Oklab a, b) or more are as good as unrelated.
+const trace_unlike = 0.06;
+/// A trace colour is drawn more colourful than it is in the picture, by this factor but
+/// not beyond `trace_lift_to`: a photograph's colours are greyer in its pixels than to
+/// the eye, and thin lines on a dark ground show less colour still.
+const trace_lift = 1.6;
+const trace_lift_to = 0.09;
 /// The least contrast of a trace colour with the background.
 const trace_contrast = 4.5;
+
+/// Whether a cluster of `count` cells out of `total` is a part of the picture and not a
+/// speck in it: a two-hundredth or more. (The icon's leaves are 0.7% of it.)
+fn sizeable(count: u32, total: u64) bool {
+    return @as(u64, count) * 200 >= total;
+}
+
+/// The chroma a trace colour of chroma `c` in the picture is drawn with.
+fn lifted(c: f32) f32 {
+    return @max(c, @min(c * trace_lift, trace_lift_to));
+}
 
 fn labOf(v: [3]u8) Lab {
     const f = [3]f32{ srgbToLinear(@as(f32, @floatFromInt(v[0])) / 255), srgbToLinear(@as(f32, @floatFromInt(v[1])) / 255), srgbToLinear(@as(f32, @floatFromInt(v[2])) / 255) };
@@ -434,28 +466,44 @@ pub fn assign(clusters: []const Cluster) Result {
     s.text_dim = .{ td[0], td[1], td[2], 255 };
     s.tile_range_text = bld.colour(0.62, @min(bc, 0.025), bh, 255);
 
-    // Trace colours: the image's own colours, most present and most colourful first, each
-    // only lightened as far as it must be to stand out from the background. Neighbours
-    // need only differ a little (`trace_apart`, in Oklab, as drawn); greys count. No
-    // colour is invented: an image with fewer distinct colours gives lighter and darker
-    // shades of the ones it has, so a monotonous image gives a monotonous display.
+    // Trace colours: the image's own colours, colourful before plentiful and unlike each
+    // other (the score below), each lightened as far as it must be to stand out from the
+    // background and, if greyish, drawn more colourful (`lifted`). Neighbours need only
+    // differ a little (`trace_apart`, in Oklab, as drawn); greys count. No hue is
+    // invented: an image with fewer distinct colours gives lighter and darker shades of
+    // the ones it has, so a monotonous image gives a monotonous display.
     var picks: [4]Lch = undefined;
+    var picked: [4]Lab = undefined;
     var drawn: [4]Lab = undefined;
     var np: usize = 0;
     var used: [k_clusters]bool = @splat(false);
+    var total: u64 = 0;
+    for (clusters) |c| total += c.count;
     while (np < 4) {
         var best: ?usize = null;
         var best_score: f32 = 0;
         for (clusters, 0..) |c, i| {
             if (used[i]) continue;
+            // A speck is not a colour of the picture, however vivid.
+            if (!sizeable(c.count, total)) continue;
             const lch = labToLch(c.lab);
-            const lab = labOf(bld.contrasting(lch.l, lch.c, lch.h, bg3, trace_contrast));
+            const lab = labOf(bld.contrasting(lch.l, lifted(lch.c), lch.h, bg3, trace_contrast));
             var far = true;
             for (drawn[0..np]) |d| if (@sqrt(dist2(d, lab)) < trace_apart) {
                 far = false;
             };
             if (!far) continue;
-            const score = (lch.c + 0.03) * @as(f32, @floatFromInt(c.count));
+            // Colourful before plentiful (a small vivid part of the picture is what the
+            // eye takes it for), and unlike in colour, lightness aside, what is picked
+            // already: four shades of one olive say less of a picture than its olive,
+            // its red and its blue.
+            var unlike: f32 = 1;
+            for (picked[0..np]) |q| {
+                const da = c.lab[1] - q[1];
+                const db = c.lab[2] - q[2];
+                unlike = @min(unlike, std.math.clamp(@sqrt(da * da + db * db) / trace_unlike, 0.15, 1));
+            }
+            const score = @sqrt(@as(f32, @floatFromInt(c.count))) * std.math.pow(f32, lch.c + 0.01, 1.5) * unlike;
             if (best == null or score > best_score) {
                 best = i;
                 best_score = score;
@@ -463,7 +511,9 @@ pub fn assign(clusters: []const Cluster) Result {
         }
         const i = best orelse break;
         used[i] = true;
+        picked[np] = clusters[i].lab;
         picks[np] = labToLch(clusters[i].lab);
+        picks[np].c = lifted(picks[np].c);
         const lch = picks[np];
         drawn[np] = labOf(bld.contrasting(lch.l, lch.c, lch.h, bg3, trace_contrast));
         np += 1;
@@ -473,8 +523,8 @@ pub fn assign(clusters: []const Cluster) Result {
     while (np < 4) : (np += 1) {
         const from = picks[(np - found) % found];
         const lighter = (np - found) % 2 == 0;
-        const lifted = labToLch(drawn[(np - found) % found]);
-        const l = if (lighter) @min(0.95, lifted.l + 0.12) else @max(0.0, lifted.l - 0.12);
+        const shown = labToLch(drawn[(np - found) % found]);
+        const l = if (lighter) @min(0.95, shown.l + 0.12) else @max(0.0, shown.l - 0.12);
         picks[np] = .{ .l = l, .c = from.c, .h = from.h };
     }
     var trace_rgb: [4][3]u8 = undefined;
@@ -499,9 +549,13 @@ pub fn assign(clusters: []const Cluster) Result {
     // degrees from it. A grey image keeps red and amber.
     var hues: [k_clusters + 4]Lch = undefined;
     var nh: usize = 0;
+    // (A colour on less than a two-hundredth of the picture does not keep an alarm off its
+    // hue, unless it is a trace colour: sixteen clusters would leave little room. A small
+    // part of it does: the icon's leaves, 0.7% of it, are not to be the alarm's green.
+    // Nor does one too grey to be seen as a hue, such as the icon's near-black navy.)
     for (clusters) |c| {
         const lch = labToLch(c.lab);
-        if (lch.c >= 0.03) {
+        if (lch.c >= 0.05 and sizeable(c.count, total)) {
             hues[nh] = .{ .l = @floatFromInt(c.count), .c = lch.c, .h = lch.h };
             nh += 1;
         }
@@ -910,9 +964,28 @@ test "the trace colours differ a little from each other when the image has sever
     };
 }
 
-test "the trace colours are the image's strongest colours, even when they are close in hue" {
+/// Mostly greys and dull olives of several lightnesses, as a hazy photograph is, with a
+/// red on 3% of it.
+fn hazyWithRed(x: usize, y: usize) [3]u8 {
+    if (x >= 100 and x < 112 and y < 24) return .{ 190, 50, 45 };
+    const v: u8 = @intCast(70 + (x * 7 + y * 13) % 120);
+    return if (y < 40) .{ v, v, v } else .{ v, v, v - 30 };
+}
+
+test "a small vivid part of the picture is one of the trace colours" {
+    const img = makeImage(120, 80, hazyWithRed);
+    const r = derive(&img, 120, 80).?;
+    var reds: usize = 0;
+    for (0..4) |i| {
+        const t = traceLch(&r, i);
+        if (hueDistance(t.h, 28) < 15 and t.c > 0.1) reds += 1;
+    }
+    try testing.expectEqual(1, reds);
+}
+
+test "the trace colours are unlike in colour where the picture has unlike colours" {
     // Three oranges of nearly one hue make up most of the image; green, blue and magenta
-    // are small. The oranges are what the image is: they lead.
+    // are small. One orange leads, and the others are not three more oranges.
     const f = struct {
         fn f(x: usize, _: usize) [3]u8 {
             return if (x < 25) .{ 230, 60, 40 } else if (x < 50) .{ 230, 90, 40 } else if (x < 75) .{ 230, 120, 40 } else if (x < 90) .{ 40, 200, 80 } else if (x < 105) .{ 50, 90, 230 } else .{ 200, 60, 200 };
@@ -920,12 +993,32 @@ test "the trace colours are the image's strongest colours, even when they are cl
     }.f;
     const img = makeImage(120, 80, f);
     const r = derive(&img, 120, 80).?;
+    const h0 = traceLch(&r, 0).h;
+    try testing.expect(h0 > 20 and h0 < 75);
     var oranges: usize = 0;
     for (0..4) |i| {
         const h = traceLch(&r, i).h;
         if (h > 20 and h < 75) oranges += 1;
     }
-    try testing.expect(oranges >= 3);
+    try testing.expectEqual(1, oranges);
+}
+
+test "a greyish trace colour is drawn more colourful than in the picture, a vivid one as it is" {
+    // A dull blue and a dull green, each at chroma about 0.04; and a strong red.
+    const dull = struct {
+        fn f(x: usize, _: usize) [3]u8 {
+            return if (x < 60) .{ 120, 135, 160 } else .{ 125, 150, 125 };
+        }
+    }.f;
+    const img = makeImage(120, 80, dull);
+    const r = derive(&img, 120, 80).?;
+    const in_picture = labToLch(r.clusters[0].lab).c;
+    try testing.expect(in_picture < 0.05);
+    try testing.expect(traceLch(&r, 0).c > 1.4 * in_picture);
+    try testing.expect(traceLch(&r, 0).c <= trace_lift_to + 0.005);
+    try testing.expectApproxEqAbs(0.064, lifted(0.04), 1e-6);
+    try testing.expectApproxEqAbs(trace_lift_to, lifted(0.08), 1e-6);
+    try testing.expectApproxEqAbs(0.14, lifted(0.14), 1e-6);
 }
 
 test "a one-colour image gives shades of that colour, no invented hues" {
@@ -954,6 +1047,43 @@ test "the alarm and warning take the hues the image does not use" {
         try testing.expect(hueDistance(r.alarm_hues[1], labToLch(c.lab).h) >= 30);
     }
     try testing.expect(hueDistance(r.alarm_hues[0], r.alarm_hues[1]) >= 60);
+}
+
+fn magentaTraces(r: *const Result) usize {
+    var n: usize = 0;
+    for (0..4) |i| {
+        if (hueDistance(traceLch(r, i).h, 328) < 15) n += 1;
+    }
+    return n;
+}
+
+test "a speck of colour is no trace colour and moves no alarm; a small part of the picture does both" {
+    // Blue and gold: the warning comes at 357 degrees, near magenta (328).
+    const plain2 = makeImage(120, 80, twoHues);
+    const base = derive(&plain2, 120, 80).?;
+    try testing.expect(hueDistance(base.alarm_hues[1], 328) < 40);
+    try testing.expectEqual(0, magentaTraces(&base));
+    // Magenta on 12 of 9600 pixels, an eighth of a percent: nothing changes.
+    const speck = struct {
+        fn f(x: usize, y: usize) [3]u8 {
+            return if (x < 4 and y < 3) .{ 200, 60, 200 } else twoHues(x, y);
+        }
+    }.f;
+    const img = makeImage(120, 80, speck);
+    const r = derive(&img, 120, 80).?;
+    try testing.expectEqual(base.alarm_hues, r.alarm_hues);
+    try testing.expectEqual(0, magentaTraces(&r));
+    // On 1% of it: it is a trace colour, and the warning keeps off it.
+    const part = struct {
+        fn f(x: usize, y: usize) [3]u8 {
+            return if (x < 12 and y < 8) .{ 200, 60, 200 } else twoHues(x, y);
+        }
+    }.f;
+    const img2 = makeImage(120, 80, part);
+    const r2 = derive(&img2, 120, 80).?;
+    try testing.expectEqual(1, magentaTraces(&r2));
+    try testing.expect(hueDistance(r2.alarm_hues[0], 328) >= 40);
+    try testing.expect(hueDistance(r2.alarm_hues[1], 328) >= 40);
 }
 
 test "a grey image keeps a red alarm and an amber warning" {

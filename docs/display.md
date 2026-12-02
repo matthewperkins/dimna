@@ -108,13 +108,19 @@ file and the reason, and the built-in colours stay; it never stops the program. 
 UI for it, and the colours are set once at startup.
 
 How: the picture is shrunk to at most 96x96 cells by box-averaging in linear light, each
-cell becomes an Oklab colour, and k-means (8 clusters, k-means++ seeding from a fixed seed)
-finds its main colours. The same picture always gives the same scheme. The neutrals
-(background, panels, buttons, rules, text) take the hue of the heaviest cluster at fixed
-lightnesses and low chroma; the background is always dark. The four trace colours (rows
-use them in turn) are the picture's own colours, the most present and most colourful
-first, greys included; neighbours need only differ a little. Each is only lightened, as far
-as it must be to contrast with the background by 4.5 (WCAG ratio). Nothing is invented: a
+cell becomes an Oklab colour, and k-means (16 clusters, k-means++ seeding from a fixed seed,
+a difference of colour counting double one of lightness) finds its colours. The same
+picture always gives the same scheme. The neutrals (background, panels, buttons, rules,
+text) take the hue of the heaviest cluster at fixed lightnesses and low chroma; the
+background is always dark. The four trace colours (rows use them in turn) are the
+picture's own colours, chosen colourful before plentiful and each unlike in colour the
+ones chosen before it, so a small vivid part of a picture (a red shirt, on 3% of it) is
+among them, and four shades of its commonest colour are not; a speck (under half a
+percent) is not a colour of the picture. Neighbours need only differ a little; greys count.
+Each is lightened as far as it must be to contrast with the background by 4.5 (WCAG
+ratio), and a greyish one is drawn more colourful than it is in the picture (by 1.6, to a
+moderate chroma at most; a vivid one as it is): a photograph is greyer in its pixels than
+to the eye, and thin lines on a dark ground show less colour still. No hue is invented: a
 picture with fewer distinct colours gives lighter and darker shades of the ones it has, so
 a monotonous picture gives a monotonous display (pick another). Transparent pixels (an
 icon's corners) are left out. The accent (a button that is on, the key colour in `?`, the
