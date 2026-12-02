@@ -50,12 +50,27 @@
 #control_font_px = 24
 #tiles_font_px = 14
 
-# Colours taken from a picture (JPEG or PNG); a path, "~/..." or beside this file.
-# Without it: the built-in colours on Linux, those of dimna's icon on macOS and Windows.
-#scheme_image = "~/Pictures/lab.jpg"
-
 # The language of the texts: en, es, fr, de, pl, zh, fa. Not set: the system's.
 #language = "en"
+
+# ---- Colours ----
+
+# All three windows' colours (background, text, buttons, the traces) are set once, when
+# dimna starts: either its built-in ones, or ones taken from a picture. With nothing set
+# here that is the built-in colours on Linux, and the colours of dimna's own icon on macOS
+# and Windows.
+#
+# To take them from a picture of yours, name a JPEG or PNG: a full path, "~/..." for your
+# own folder, or a file beside this one. The traces get the picture's main colours and the
+# background a dark shade of its commonest, so a picture with a few distinct colours does
+# best. For its first seconds the display says which picture is in use, or why the one
+# named could not be used (the built-in colours are used then).
+#
+# For the icon's colours on Linux, name the icon: /usr/share/icons/hicolor/256x256/apps/dimna.png
+# where dimna was installed from a package, packaging/icon/dimna-256.png in its source.
+# To see what a picture would give without opening a window: dimna --print-scheme PICTURE
+# More: docs/display.md, "Colour scheme from a picture".
+#scheme_image = "~/Pictures/lab.jpg"
 
 # ---- The other windows, and sound ----
 
