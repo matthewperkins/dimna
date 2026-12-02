@@ -37,7 +37,7 @@ options. Only one program can hold the board at a time.
 | the spike tiles | one tile per electrode with its last spike waveforms, threshold, noise and rate |
 
 Left click focuses a channel (amber, in both the tiles and the display); right click
-listens to it (♪). Shift+wheel scrolls back in time, `l` returns to live.
+listens to it (♪). PgUp or Ctrl+Shift+wheel goes back in time, `l` returns to live.
 
 ## A minimal config
 

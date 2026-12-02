@@ -6,6 +6,8 @@
 //!   source = "B1"                 # a headstage (A1..D2), "electrodes", "aux", "adc" or "ttl"
 //!   rect = [0.0, 0.0, 0.5, 1.0]   # x, y, width, height as fractions of the display
 //!   span_s = 2.0                  # optional: time across the panel
+//!   spacing = 1.0                 # optional: how far apart the rows are, 1 (they all just
+//!                                 #   fit the panel) to 16 (the rest is scrolled to)
 //!   scale = 400                   # optional: µV per row (V per row for aux and adc)
 //!   mode = "sweep"                # optional: see `Mode`; a top-level `mode` sets all panels
 //!   trigger = 2                   # optional, with mode = "triggered": the TTL input line
@@ -153,8 +155,16 @@ pub const Panel = struct {
     /// when that shrinks below it. Not settings: never saved.
     span_limit: f64 = span_max,
     live_span_s: f64 = 2.0,
-    /// Units per row: µV for electrodes, V for aux and adc.
+    /// Units per row: µV for electrodes, V for aux and adc. ("Per row" as rows are when
+    /// they just fit the panel: `spacing` moves rows apart without making traces larger.)
     scale: f64,
+    /// How far apart the rows are, as a multiple of the distance at which they all just
+    /// fit the panel (1, the least). Beyond 1 the lower rows are below the panel's bottom
+    /// edge and `scroll` brings them up.
+    spacing: f64 = 1,
+    /// How far down the rows the panel is scrolled, in panel heights: 0 (the first row at
+    /// the top) to `spacing - 1` (the last at the bottom). Not a setting: never saved.
+    scroll: f64 = 0,
     mode: Mode = .scroll,
     trigger: Trigger = .{},
     per_row: PerRow = .{},
@@ -303,10 +313,41 @@ pub const Panel = struct {
         const top = self.place.y + header;
         const h = self.place.h - header;
         if (fy < top or fy >= self.place.y + self.place.h or shown == 0 or h <= 0) return null;
+        // In panel heights from the first row's top edge, then in rows.
+        const down = (fy - top) / h + self.scroll;
         return self.rowOfShown(@min(
             shown - 1,
-            @as(usize, @intFromFloat((fy - top) / h * @as(f64, @floatFromInt(shown)))),
+            @as(usize, @intFromFloat(@max(0, down / self.spacing * @as(f64, @floatFromInt(shown))))),
         ));
+    }
+
+    pub const spacing_max = 16;
+
+    /// Where the centre of the `k`-th row drawn is, in panel heights down from the top of
+    /// the panel's rows (below 0 or above 1: scrolled out of sight).
+    pub fn rowCentre(self: *const Panel, k: usize) f64 {
+        const shown: f64 = @floatFromInt(@max(self.shownRows(), 1));
+        return (@as(f64, @floatFromInt(k)) + 0.5) * self.spacing / shown - self.scroll;
+    }
+
+    /// Moves the rows `factor` times as far apart, keeping what is at `at` (panel heights
+    /// down from the top of the rows; the pointer) where it is as far as the ends allow.
+    pub fn spread(self: *Panel, factor: f64, at: f64) void {
+        const was = self.spacing;
+        self.spacing = std.math.clamp(was * factor, 1, spacing_max);
+        self.scroll = (at + self.scroll) * self.spacing / was - at;
+        self.clampScroll();
+    }
+
+    /// Scrolls the rows by `by` panel heights (positive: towards the last row).
+    pub fn scrollBy(self: *Panel, by: f64) void {
+        self.scroll += by;
+        self.clampScroll();
+    }
+
+    fn clampScroll(self: *Panel) void {
+        self.spacing = std.math.clamp(self.spacing, 1, spacing_max);
+        self.scroll = std.math.clamp(self.scroll, 0, self.spacing - 1);
     }
 
     /// How many rows are drawn (all of them, less the hidden ones of an electrode panel).
@@ -434,6 +475,7 @@ pub const Panel = struct {
         const lim = self.scaleLimits();
         self.span_s = std.math.clamp(self.span_s, span_min, self.span_limit);
         self.scale = std.math.clamp(self.scale, lim[0], lim[1]);
+        self.clampScroll();
         self.trigger.pre_ms = std.math.clamp(self.trigger.pre_ms, 0, 1000);
         self.trigger.post_ms = std.math.clamp(self.trigger.post_ms, 0.2, 2000);
         self.trigger.row = @min(self.trigger.row, self.rows -| 1);
@@ -675,6 +717,7 @@ fn rowSetFrom(doc: toml.Document, table: []const u8, i: usize, key: []const u8, 
 fn applyKeys(p: *Panel, doc: toml.Document, table: []const u8, i: usize, diag: *Diagnostics) Error!void {
     if (doc.number(table, i, "span_s")) |v| p.span_s = v;
     if (doc.number(table, i, "scale")) |v| p.scale = v;
+    if (doc.number(table, i, "spacing")) |v| p.spacing = v;
     if (try parseMode(doc.get(table, i, "mode"), "panel", i + 1, diag)) |m| p.mode = m;
     if (doc.string(table, i, "trigger_source")) |v| {
         if (std.mem.eql(u8, v, "ttl"))
@@ -1254,6 +1297,7 @@ pub fn renderViews(w: *std.Io.Writer, set: *const Set) !void {
             "\n[[view]]\nname = \"{s}\"\nrows = {d}\nspan_s = {d}\nscale = {d}\nmode = \"{t}\"\n",
             .{ p.name(), p.rows, p.span_s, p.scale, p.mode },
         );
+        if (p.spacing != 1) try w.print("spacing = {d}\n", .{p.spacing});
         if (p.tint_line != 0) try w.print("tint = {d}\n", .{p.tint_line});
         try w.print("trigger = {d}\nsweeps = {d}\n", .{ p.trigger.line, p.trigger.overlay });
         if (p.kind == .electrode) {
@@ -1680,4 +1724,65 @@ test "hiding the ADC panels with none changes nothing" {
     const original = set;
     try testing.expect(!hideAdc(&set, &original, true));
     try testing.expect(!set.items[0].hidden);
+}
+
+test "row spacing: rows further apart, the pointer's row kept in place, scrolled within the ends" {
+    const l = testLayout();
+    var set = default(&l, .scroll);
+    const p = &set.items[0];
+    p.rows = 32;
+    p.place = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    // They just fit: row k's centre at (k + 0.5) / 32 of the panel; nothing to scroll.
+    try std.testing.expectApproxEqAbs(0.5 / 32.0, p.rowCentre(0), 1e-12);
+    try std.testing.expectApproxEqAbs(31.5 / 32.0, p.rowCentre(31), 1e-12);
+    p.scrollBy(0.3);
+    try std.testing.expectEqual(0, p.scroll);
+    try std.testing.expectEqual(16, p.rowAt(0.5 + 1e-9).?);
+    // Twice as far apart with the pointer in the middle (on row 16's upper edge): that
+    // edge stays in the middle, rows 8 to 23 are in sight.
+    p.spread(2, 0.5);
+    try std.testing.expectEqual(2, p.spacing);
+    try std.testing.expectApproxEqAbs(0.5, p.scroll, 1e-12);
+    try std.testing.expectApproxEqAbs(0.5 + 0.5 / 16.0, p.rowCentre(16), 1e-12);
+    try std.testing.expectEqual(16, p.rowAt(0.5 + 1e-9).?);
+    try std.testing.expectEqual(8, p.rowAt(1e-9).?);
+    try std.testing.expectEqual(23, p.rowAt(1 - 1e-9).?);
+    // Scrolled: by panel heights, no further than the last row at the bottom or the first
+    // at the top.
+    p.scrollBy(0.25);
+    try std.testing.expectEqual(12, p.rowAt(1e-9).?);
+    p.scrollBy(5);
+    try std.testing.expectEqual(1, p.scroll);
+    try std.testing.expectEqual(31, p.rowAt(1 - 1e-9).?);
+    p.scrollBy(-5);
+    try std.testing.expectEqual(0, p.scroll);
+    try std.testing.expectEqual(0, p.rowAt(1e-9).?);
+    // Back together: no tighter than they all fit, and nothing left scrolled.
+    p.scrollBy(1);
+    p.spread(0.01, 0.5);
+    try std.testing.expectEqual(1, p.spacing);
+    try std.testing.expectEqual(0, p.scroll);
+    // And no further apart than the limit.
+    p.spread(1000, 0);
+    try std.testing.expectEqual(Panel.spacing_max, p.spacing);
+}
+
+test "row spacing is saved with a view and read back; the scroll position is not" {
+    const l = testLayout();
+    var set = default(&l, .scroll);
+    set.items[0].spread(3, 0);
+    set.items[0].scrollBy(1);
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderViews(&w, &set);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "spacing = 3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "scroll =") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const doc = try toml.parse(arena.allocator(), w.buffered(), null);
+    var fresh = default(&l, .scroll);
+    var diag: Diagnostics = .{};
+    try std.testing.expectEqual(fresh.len, try applyViews(&fresh, doc, &diag));
+    try std.testing.expectEqual(3, fresh.items[0].spacing);
+    try std.testing.expectEqual(0, fresh.items[0].scroll);
 }

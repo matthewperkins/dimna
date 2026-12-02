@@ -64,6 +64,11 @@ pub const Args = struct {
     /// An image the GUI's colours are taken from (`scheme_image` in the config; "" = the
     /// built-in colours). Not resolved: see `scheme.resolvePath`.
     scheme_image: []const u8 = "",
+    /// How many rows from its row's centre a trace may reach (`trace_reach` in the config).
+    trace_reach: f32 = gpu_mod.default_trace_reach,
+    /// Whether a picture with too few colours for the four trace colours gets hues it
+    /// does not have (`scheme_invent` in the config, `--no-invent`).
+    scheme_invent: bool = true,
     /// `--print-scheme`: print the scheme of this image and exit ("" = no).
     print_scheme: []const u8 = "",
     /// `--swatch`: also write a swatch PNG of it here.
@@ -146,6 +151,9 @@ pub const usage =
     \\  --print-scheme IMG  print the colours derived from a JPEG or PNG and exit (no window,
     \\                      no board); with --swatch OUT.png also draw them
     \\  --swatch OUT.png    where --print-scheme writes its swatch
+    \\  --no-invent         a picture with too few colours gives shades of the ones it has,
+    \\                      no hues of its own making (--invent: the default; in the
+    \\                      config, scheme_invent)
     \\  --tearing           show each frame at once, mid-scan (lowest latency; implies
     \\                      --present immediate and --free 2; see docs/latency.md)
     \\  --no-tearing        Windows, where showing frames at once is the default: queue
@@ -173,11 +181,14 @@ pub const usage =
     \\On the display (? shows these there, with the spike-tile window's):
     \\  wheel                          Y scale (µV per row; also a two-finger scroll)
     \\  Ctrl+wheel                     Y scale of the row under the pointer alone
-    \\  Shift+wheel                    back and forth in time: scroll-back review, a tenth of the
+    \\  Shift+wheel                    rows further apart or closer together (no closer than they
+    \\                                 all fit the panel); the traces stay the size they are
+    \\  middle-drag, Shift+drag        scroll the rows, when they are further apart than fit
+    \\  Ctrl+Shift+wheel               back and forth in time: scroll-back review, a tenth of the
     \\                                 time base a click; back from now enters it, forward to now
     \\                                 leaves it (from the recording's file while recording, else
     \\                                 the last half minute)
-    \\  sideways scroll                the same as Shift+wheel
+    \\  sideways scroll                the same as Ctrl+Shift+wheel
     \\  Alt+wheel                      time base (triggered: the window around the trigger)
     \\  touchpad pinch                 time base
     \\  - =                            Y scale
@@ -268,8 +279,14 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.control = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "mode")) {
             // Read with the panels.
+        } else if (std.mem.eql(u8, e.key, "trace_reach") and e.value == .number) {
+            if (e.value.number >= 0.5 and e.value.number <= 64) {
+                a.trace_reach = @floatCast(e.value.number);
+            } else log.warn("config line {d}: trace_reach {d} is not from 0.5 to 64 rows; ignored", .{ e.line, e.value.number });
         } else if (std.mem.eql(u8, e.key, "scheme_image") and e.value == .string) {
             a.scheme_image = e.value.string;
+        } else if (std.mem.eql(u8, e.key, "scheme_invent") and e.value == .boolean) {
+            a.scheme_invent = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "tearing") and e.value == .boolean) {
             a.tearing = e.value.boolean;
             // Off where it is the default (Windows): the present mode that goes with it too.
@@ -316,6 +333,10 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             a.print_scheme = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--swatch")) {
             a.swatch = try next(args, &i, arg);
+        } else if (std.mem.eql(u8, arg, "--invent")) {
+            a.scheme_invent = true;
+        } else if (std.mem.eql(u8, arg, "--no-invent")) {
+            a.scheme_invent = false;
         } else if (std.mem.eql(u8, arg, "--no-tearing")) {
             // Where tearing is the default (Windows): frames aimed at the refresh instead.
             a.tearing = false;
@@ -558,6 +579,16 @@ test "scheme_image is read from the config, and the scheme options from the comm
     const a = try parseArgs(&.{ "dimna", "--print-scheme", "x.png", "--swatch", "out.png" }, doc);
     try std.testing.expectEqualStrings("~/pics/lab.jpg", a.scheme_image);
     try std.testing.expectEqualStrings("x.png", a.print_scheme);
+    try std.testing.expect(a.scheme_invent);
+    try std.testing.expectEqual(4, a.trace_reach);
+    const reach = try dimna.toml.parse(arena.allocator(), "trace_reach = 1.5\n", &diag);
+    try std.testing.expectEqual(1.5, (try parseArgs(&.{"dimna"}, reach)).trace_reach);
+    const far = try dimna.toml.parse(arena.allocator(), "trace_reach = 500\n", &diag);
+    try std.testing.expectEqual(4, (try parseArgs(&.{"dimna"}, far)).trace_reach);
+    const off = try dimna.toml.parse(arena.allocator(), "scheme_invent = false\n", &diag);
+    try std.testing.expect(!(try parseArgs(&.{"dimna"}, off)).scheme_invent);
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--invent" }, off)).scheme_invent);
+    try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-invent" }, doc)).scheme_invent);
     try std.testing.expectEqualStrings("out.png", a.swatch);
 }
 

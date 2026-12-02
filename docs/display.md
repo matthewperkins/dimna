@@ -20,6 +20,7 @@ display_font_px = 20  # optional: one window's own size, which wins over font_px
 control_font_px = 24  #   likewise control_font_px and tiles_font_px. With none of the
 tiles_font_px = 14    #   four, Linux uses 14 everywhere and macOS 20, 24 and 14 (as here)
 scheme_image = "~/Pictures/lab.jpg"   # optional: colours taken from this picture (below)
+scheme_invent = true                  # optional: make up trace colours a picture lacks (below)
 language = "en"       # optional: the language of the texts (below)
 
 [[panel]]
@@ -56,6 +57,15 @@ marked by a bar along its top; Ctrl+Q or Esc quits (plain `q` does not; while re
 it asks first, see docs/control.md). **`?` shows every key and mouse action** of the
 display and of the tile window in a panel over the display (Esc or `?` closes it);
 `dimna --help` prints the display's.
+Shift+wheel moves the rows further apart or closer together, about the row under the
+pointer, without making the traces larger (the scale is still per row as rows are when
+they all fit the panel, which is the closest they go). Further apart, the lower rows are
+below the panel's edge: drag with the middle button, or with Shift and the left button, to
+scroll them, and a bar down the panel's right edge shows which part is in sight. The
+spacing is a panel's `spacing` in the config (1 to 16), is saved with the view, and `r`
+puts it back. (Until 0.4.1 Shift+wheel went back and forth in time; that is
+Ctrl+Shift+wheel now, with a sideways scroll and the keys as before.)
+
 Ctrl+wheel scales only the row under the pointer; that row's label then shows its own
 scale in amber. The plain wheel still moves every row, keeping such a row's ratio, and `r`
 clears it. (Per-row scales are not saved in the config.)
@@ -112,7 +122,9 @@ cell becomes an Oklab colour, and k-means (16 clusters, k-means++ seeding from a
 a difference of colour counting double one of lightness) finds its colours. The same
 picture always gives the same scheme. The neutrals (background, panels, buttons, rules,
 text) take the hue of the heaviest cluster at fixed lightnesses and low chroma; the
-background is always dark. The four trace colours (rows use them in turn) are the
+background is always dark. There are eight trace colours, which channels use in turn:
+four colours, then a second shade of each (the same hue, lighter, or darker where the
+first is light already), so that channels four apart are told apart too. The four colours are the
 picture's own colours, chosen colourful before plentiful and each unlike in colour the
 ones chosen before it, so a small vivid part of a picture (a red shirt, on 3% of it) is
 among them, and four shades of its commonest colour are not; a speck (under half a
@@ -127,7 +139,9 @@ trace colour is of a hue the picture does not have: the first trace colour's tur
 degrees, then 60 the other way, then to its opposite, keeping 40 degrees clear of the
 other trace colours, at the first one's colourfulness (within moderate bounds) and the
 replaced shade's lightness. So a brown picture gives brown, a sage green, a dusty rose and
-a slate blue; `--print-scheme` marks such colours. A grey picture has no hue to turn and
+a slate blue; `--print-scheme` marks such colours. `scheme_invent = false` in the config
+(`--no-invent`) turns this off: the picture then gives lighter and darker shades of the
+colours it has. A grey picture has no hue to turn and
 gives four greys. Transparent pixels (an
 icon's corners) are left out. The accent (a button that is on, the key colour in `?`, the
 bar over the panel that input goes to) takes the first trace colour's hue; the spike tiles'
@@ -154,7 +168,9 @@ board. That is how to judge a picture before putting it in the config.
 
 ## Off scale
 
-A trace may reach 1.5 rows from its row's centre. Where it is wholly beyond that, a dashed
+A trace may reach 4 rows from its row's centre (rows as far apart as they are drawn, so
+as many neighbours however far apart Shift+wheel has put them), drawing over them (`trace_reach`
+in the config, 0.5 to 64 rows; it was 1.5 until 0.4.1). Where it is wholly beyond that, a dashed
 line in the trace's own colour near the row's upper or lower edge shows which way it has
 gone, instead of a flat line in a neighbour's row. Nothing marks a saturated amplifier or
 converter on the traces.
@@ -375,7 +391,7 @@ going back to live is instant.
 
 | | |
 |---|---|
-| Shift+wheel, sideways scroll | back and forth in time, a tenth of the window per click; back from live enters review, forward to the live edge leaves it |
+| Ctrl+Shift+wheel, sideways scroll | back and forth in time, a tenth of the window per click; back from live enters review, forward to the live edge leaves it |
 | Space | freeze where the display is (again: back to live) |
 | Left / Right | back and forth by a tenth of the window |
 | PgUp / PgDn | by a whole window |
