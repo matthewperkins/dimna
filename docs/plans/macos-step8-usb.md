@@ -109,7 +109,7 @@ through Apple's A2119 adapter, no animal. The owner gave leave for the day's run
    the worst block of a second: median 1.49 ms, 99th percentile 9.38 ms, max 16.64 ms, 25
    of the 600 seconds above 5 ms (the rig's worst over 45 s was 2.58 ms). Nothing was
    lost in them (hardware buffer peak 0.0 %). Not explained; the laptop was in use.
-5. **Unplug**: not done yet.
+5. **Unplug**: done on 2026-12-02: see "The cable pulled".
 6. **Soak**: of hours, not done. Two shorter ones, both stopped early by the owner: see
    "The soaks so far".
 7. **Delivery delay by USB block** (10 s each, all CLEAN):
@@ -185,7 +185,35 @@ Neither is the soak of hours that session 6 asks for.
   unverified tail 0 bytes, OK. Meant for an hour; stopped by the owner (SIGINT) and
   closed cleanly. The recording was then deleted.
 
-Still to do from the sessions: 5 (unplug), 6 (hours), 8 (against the rig).
+Still to do from the sessions: 6 (hours), 8 (against the rig).
+
+## The cable pulled (2026-12-02)
+
+`dimna-headless --seconds 300 --record`, `main` at `c994565`, the owner pulling the board's
+USB cable 55 s in and putting it back about half a minute later.
+
+- At the pull: `data read failed: NoDevice`, `acquisition stopped by a read error:
+  OniFailed`, in the same second; no hang. So a transfer on an unplugged board reports
+  what `mapError` sends to `NoDevice` (assumption 5 holds).
+- The recording was closed at once: 1,649,888 samples in 549 chunks, 0 gaps; `dimna_read.py`:
+  complete, "stopped: acquisition stopped by a read error (OniFailed)", OK. 25 samples
+  acquired in the block under way were not written.
+- dimna did not end: "the board is gone; waiting for it", looking for the board every few
+  seconds (the reopen of the 0.2.1 review, here for the first time with a real board on a
+  Mac). With the cable back it found the board (5000 Mbit/s), set it up, found both
+  headstages and started a second recording, which says it continues the first:
+  1,014,176 samples, 0 gaps, OK; 37 of 37 seconds clean after the restart. The summary:
+  "acquisition was restarted 1 time(s) after read errors (OniFailed); about 33.02 s not
+  acquired".
+- One thing wrong: straight after the restart the log said "NO DATA FROM THE BOARD for
+  3.2 s: it has gone quiet without an error ..." and at once "the board is sending data
+  again, after 3.2 s without". Data was coming; the watch for a silent board seems to
+  count the time the board took to be opened again. A false alarm, not looked into
+  (`headless.zig`, about line 648).
+
+Not tried: the box's power switched off with the cable in (the USB chip may stay
+connected and only fall silent, which is another path); the display (`dimna`) through an
+unplug; an unplug on Linux with this version.
 
 ## Break it on purpose
 
