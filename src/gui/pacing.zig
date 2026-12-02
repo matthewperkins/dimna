@@ -27,6 +27,11 @@ const alike_ns: i128 = 100 * std.time.ns_per_us;
 /// while the compositor was busy with the other monitor.)
 const state_run: u32 = 4;
 const held_run: u32 = 30;
+/// A frame handed over less than this before the refresh it aimed at (or after it) has
+/// overrun the margin.
+const overrun_ms = 0.3;
+/// The margin kept over the mean drawing time once frames overrun.
+const overrun_room_ms = 1.0;
 
 /// The mean, spread and range of some values, kept as sums.
 pub const Spread = struct {
@@ -119,6 +124,11 @@ pub const Pacer = struct {
     best_ms: f64 = std.math.inf(f64),
     best_age: u32 = 0,
     clean_seconds: u32 = 0,
+    /// This second: frames handed over less than `overrun_ms` before the refresh aimed at
+    /// (or after it), and how long drawing took (sum, count).
+    overruns_this_second: u32 = 0,
+    draw_sum_ms: f64 = 0,
+    draw_n: u32 = 0,
 
     // Recovery of immediate presentation: skip one frame when frames keep landing a
     // refresh after the one aimed at, and back off if that does not help.
@@ -207,6 +217,11 @@ pub const Pacer = struct {
             self.lat_n += 1;
             const ft = self.timing[p.tag % self.timing.len];
             const after_target_ms = if (ft.target_ns != 0) @as(f64, @floatFromInt(p.time_ns - ft.target_ns)) / 1e6 else 0;
+            if (ft.target_ns != 0) {
+                self.draw_sum_ms += ft.draw_ms;
+                self.draw_n += 1;
+                if (ft.before_refresh_ms < overrun_ms) self.overruns_this_second += 1;
+            }
             // Did it reach the screen at the refresh aimed at, or a refresh later?
             if (ft.target_ns != 0 and p.refresh_ns > 0) {
                 if (p.time_ns - ft.target_ns > p.refresh_ns / 2) {
@@ -418,18 +433,41 @@ pub const Pacer = struct {
         // towards 3 ms after 3 clean seconds.
         // (Not fullscreen: there, frames a refresh late are a lost direct-scanout state,
         // which a wider margin does not prevent and the skip recovers.)
-        if (!self.margin_fixed and !self.fullscreen) {
-            if (self.misses_this_second >= 5) {
-                self.margin_ms = @min(self.margin_ms + 0.5, @max(3.0, 0.5 * refresh_ms));
+        //
+        // Drawing that takes longer than the margin is another matter, fullscreen or not:
+        // the frame is handed over after the refresh it aimed at. A compositor that holds
+        // frames shows it a refresh late; one that shows them at once shows it part-way
+        // down the screen, a tear that moves with every frame's drawing time (seen on the
+        // rig with 128 rows: drawn in 4.4 ms and more, handed over 1.4 ms after the
+        // refresh, 2026-12-02). So when 5 frames in a second were handed over later than
+        // `overrun_ms` before their refresh, the margin becomes the mean drawing time and
+        // `overrun_room_ms` if that is more than it was (no more: a few slow frames a second
+        // among quick ones walked it to its limit when it grew each time, seen on the rig);
+        // and it does not come back below that while drawing takes as long.
+        // The drawing time is the loop's: the card's own is in it only with
+        // DIMNA_FRAME_DEBUG, which waits for the card.
+        const cap = @max(3.0, 0.5 * refresh_ms);
+        const draw_ms = if (self.draw_n > 0) self.draw_sum_ms / @as(f64, @floatFromInt(self.draw_n)) else 0;
+        const late = !self.fullscreen and self.misses_this_second >= 5;
+        const clean = self.overruns_this_second == 0 and (self.fullscreen or self.misses_this_second == 0);
+        if (!self.margin_fixed) {
+            if (self.overruns_this_second >= 5) {
+                self.margin_ms = @min(@max(self.margin_ms, draw_ms + overrun_room_ms), cap);
                 self.clean_seconds = 0;
-            } else if (self.misses_this_second == 0) {
+            } else if (late) {
+                self.margin_ms = @min(self.margin_ms + 0.5, cap);
+                self.clean_seconds = 0;
+            } else if (clean) {
                 self.clean_seconds += 1;
-                if (self.clean_seconds >= 3 and self.margin_ms > 3.0) {
+                if (self.clean_seconds >= 3 and self.margin_ms > 3.0 and self.margin_ms - 0.5 >= draw_ms + overrun_room_ms) {
                     self.margin_ms = @max(3.0, self.margin_ms - 0.5);
                     self.clean_seconds = 0;
                 }
             } else self.clean_seconds = 0;
         }
+        self.overruns_this_second = 0;
+        self.draw_sum_ms = 0;
+        self.draw_n = 0;
         self.misses_this_second = 0;
         // Forget the best now and then, so a change of regime (direct scanout lost to
         // an overlapping window, say) is not counted as lateness for ever.
@@ -464,6 +502,8 @@ const Sim = struct {
     /// The last frame: the refresh it aimed at and when it was shown.
     target: i128 = 0,
     shown: i128 = 0,
+    /// When its drawing was done (the frame handed over).
+    done: i128 = 0,
     newest: i64 = 1,
 
     fn frame(self: *Sim) void {
@@ -473,6 +513,7 @@ const Sim = struct {
         self.target = self.pacer.target_refresh_ns;
         const tag = self.pacer.begin(self.now);
         const done = self.now + self.draw_ns;
+        self.done = done;
         self.pacer.end(self.now, done, .presented, self.newest, self.newest, null);
         self.newest += 500;
         self.shown = if (self.shows_at_once)
@@ -484,6 +525,44 @@ const Sim = struct {
         self.pacer.presented(.{ .tag = tag, .time_ns = self.shown, .refresh_ns = self.reported_ns }, self.now, true, 1);
     }
 };
+
+test "drawing that takes longer than the margin: the margin grows to hold it, and comes back when drawing is quick again" {
+    for ([_]bool{ true, false }) |at_once| {
+        var sim: Sim = .{ .shows_at_once = at_once, .draw_ns = 4_400_000 };
+        sim.pacer.fullscreen = at_once;
+        // Handed over 1.4 ms after the refresh aimed at, every frame.
+        for (0..60) |_| sim.frame();
+        try std.testing.expect(sim.done > sim.target);
+        _ = sim.pacer.second();
+        // 4.4 ms of drawing and 1 ms of room.
+        try std.testing.expectApproxEqAbs(5.4, sim.pacer.margin_ms, 0.01);
+        for (0..5) |_| {
+            for (0..60) |_| {
+                sim.frame();
+                try std.testing.expect(sim.target - sim.done >= 900_000);
+            }
+            _ = sim.pacer.second();
+        }
+        // It stays while drawing takes as long.
+        try std.testing.expectApproxEqAbs(5.4, sim.pacer.margin_ms, 0.01);
+        // Quick again: back to 3 ms, half a millisecond every three seconds.
+        sim.draw_ns = 1_300_000;
+        for (0..18) |_| {
+            for (0..60) |_| sim.frame();
+            _ = sim.pacer.second();
+        }
+        try std.testing.expectEqual(3.0, sim.pacer.margin_ms);
+    }
+}
+
+test "a margin given by the user is not changed by slow drawing" {
+    var sim: Sim = .{ .shows_at_once = true, .draw_ns = 4_400_000, .pacer = .init(3, -1, true, 0) };
+    for (0..3) |_| {
+        for (0..60) |_| sim.frame();
+        _ = sim.pacer.second();
+    }
+    try std.testing.expectEqual(3.0, sim.pacer.margin_ms);
+}
 
 test "frames shown at once: the beat stays one frame a refresh" {
     var sim: Sim = .{ .shows_at_once = true };

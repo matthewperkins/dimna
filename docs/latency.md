@@ -90,7 +90,13 @@ slowly as the reported period differs from the screen's.
 
 The margin is 3 ms. It widens only while frames keep landing late (judged against the
 best latency of the last seconds, so it works in either regime) and then returns;
---margin-ms fixes it. Direct scanout needs Hyprland's render.direct_scanout = 1, or = 2
+--margin-ms fixes it. It also widens, fullscreen or not, when drawing takes longer than
+it: 5 frames in a second handed over less than 0.3 ms before the refresh they aimed at
+(or after it) make it the mean drawing time and 1 ms, if that is more, and it stays there
+while drawing takes as long. That time is the program's own, not the card's (which it
+does not wait for, except with DIMNA_FRAME_DEBUG). Without that, 128 rows on the rig (drawn in 4.4 ms and more) were handed
+over 1.4 ms after their refresh and, shown at once, tore a tenth of the way down the
+screen and further, differently every frame. Direct scanout needs Hyprland's render.direct_scanout = 1, or = 2
 (only surfaces declared as game content, which dimna does) and a fullscreen window
 (--monitor, or `monitor` in the config file). Free-running (--free) without tearing
 queues frames under direct scanout (33.6 ms).

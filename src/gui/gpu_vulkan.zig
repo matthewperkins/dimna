@@ -332,6 +332,10 @@ pub const Gpu = struct {
     /// per frame rose from 0.37 ms to 1.5 ms, peaks 3.8 ms.)
     wait_render: bool = false,
     last_render_ns: u64 = 0,
+    /// With `wait_render`: how long the parts of the last `draw` took, in ns: waiting for
+    /// the frame before, taking the next image, recording the commands (with the text
+    /// vertices' copy), handing them to the card, and presenting.
+    stage_ns: [5]u64 = @splat(0),
 
     /// `share`: another Gpu whose Vulkan instance this one uses instead of creating its
     /// own (it must outlive this one). A second window needs this: with two instances in
@@ -1368,6 +1372,14 @@ pub const Gpu = struct {
     /// `before_present` runs right before the frame is handed to the compositor (frame
     /// callback and presentation feedback requests must be made then, so they attach to
     /// this frame's commit).
+    /// With `wait_render`: the time since `mark` is part `i`'s, and `mark` is now.
+    fn stage(self: *Gpu, i: usize, mark: *i128) void {
+        if (!self.wait_render) return;
+        const t = os.nowNs();
+        self.stage_ns[i] = @intCast(t - mark.*);
+        mark.* = t;
+    }
+
     pub fn draw(
         self: *Gpu,
         panels: []const PanelDraw,
@@ -1378,7 +1390,9 @@ pub const Gpu = struct {
     ) !DrawResult {
         const dev = self.dev;
         if (self.swapchain == .null) return .busy;
+        var mark = if (self.wait_render) os.nowNs() else 0;
         _ = try dev.waitForFences(&[_]vk.Fence{self.in_flight}, .true, std.math.maxInt(u64));
+        self.stage(0, &mark);
         // Glyphs drawn on demand since the last frame: their rows, kept until copied.
         if (self.text_font) |f| if (f.takeDirty()) |d| {
             self.atlas_pending = if (self.atlas_pending) |p| .{ @min(p[0], d[0]), @max(p[1], d[1]) } else d;
@@ -1389,6 +1403,7 @@ pub const Gpu = struct {
         };
         if (acquired.result == .not_ready or acquired.result == .timeout) return .busy;
         try dev.resetFences(&[_]vk.Fence{self.in_flight});
+        self.stage(1, &mark);
 
         const cmd = self.cmd;
         try dev.resetCommandBuffer(cmd, .{});
@@ -1475,6 +1490,7 @@ pub const Gpu = struct {
         }
         dev.cmdEndRenderPass(cmd);
         try dev.endCommandBuffer(cmd);
+        self.stage(2, &mark);
 
         try dev.queueSubmit(self.queue, &[_]vk.SubmitInfo{.{
             .wait_semaphore_count = 1,
@@ -1485,12 +1501,14 @@ pub const Gpu = struct {
             .signal_semaphore_count = 1,
             .p_signal_semaphores = &[_]vk.Semaphore{self.render_done[acquired.image_index]},
         }}, self.in_flight);
+        self.stage(3, &mark);
 
         if (self.wait_render) {
             const t0 = os.nowNs();
             _ = try dev.waitForFences(&[_]vk.Fence{self.in_flight}, .true, std.math.maxInt(u64));
             self.last_render_ns = @intCast(os.nowNs() - t0);
         }
+        if (self.wait_render) mark = os.nowNs();
         before_present(context);
         // Numbered, where the driver can be asked when it was shown (Windows).
         const present_id: u64 = if (self.watch) |watch| watch.nextId() else 0;
@@ -1506,6 +1524,7 @@ pub const Gpu = struct {
             error.OutOfDateKHR => return .out_of_date,
             else => return e,
         };
+        self.stage(4, &mark);
         // `before_present` left the window's tag for this frame in its mailbox.
         if (self.watch) |watch| watch.handedOver(present_id, watch.log.next_tag);
         return if (result == .suboptimal_khr) .out_of_date else .presented;

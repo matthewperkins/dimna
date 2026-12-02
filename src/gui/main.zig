@@ -27,6 +27,25 @@ const window_mod = @import("window.zig");
 const Window = window_mod.Window;
 const gpu_mod = @import("gpu.zig");
 const Gpu = gpu_mod.Gpu;
+
+/// Sums and maxima, over a second, of how long the parts of a frame took (ns): laying it
+/// out, then `Gpu.stage_ns`, then the card's own time.
+const FrameParts = struct {
+    sum: [7]u64 = @splat(0),
+    most: [7]u64 = @splat(0),
+    n: u32 = 0,
+
+    fn add(self: *FrameParts, k: usize, ns: u64) void {
+        self.sum[k] += ns;
+        self.most[k] = @max(self.most[k], ns);
+    }
+    fn avg(self: *const FrameParts, k: usize) f64 {
+        return @as(f64, @floatFromInt(self.sum[k])) / @as(f64, @floatFromInt(@max(self.n, 1))) / 1e6;
+    }
+    fn max(self: *const FrameParts, k: usize) f64 {
+        return @as(f64, @floatFromInt(self.most[k])) / 1e6;
+    }
+};
 const font = @import("font.zig");
 const fontfind = @import("fontfind.zig");
 const format = @import("format.zig");
@@ -157,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     // The language of every text, before any window draws.
     i18n.current = i18n.pick(args.language, init.environ_map.get("LANG") orelse "");
+    gpu_mod.trace_reach = args.trace_reach;
     // `--print-scheme`: derive and print the colours of an image, without a window or the board.
     if (args.print_scheme.len > 0) return scheme.printCommand(io, gpa, args.print_scheme, args.swatch, args.scheme_invent);
     // No config file: one is written with every setting commented out, so that what can
@@ -442,6 +462,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     if (args.steady_scroll) log.info("steady scroll: the right edge follows the clock, a little behind the newest sample", .{});
     // When to draw, and how the frames landed (see pacing.zig).
     var pacer: Pacer = .init(args.margin_ms, args.free_ms, fullscreen, env.frame_debug);
+    // With DIMNA_FRAME_DEBUG: where a frame's time goes, for the once-a-second log.
+    var parts: FrameParts = .{};
     // Diagnostics only: time the GPU per frame (it delays presenting, see gpu.zig).
     gpu.wait_render = pacer.debug;
     var script_pos: usize = 0;
@@ -917,6 +939,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             const shown = if (args.steady_scroll) steady.at(edge_ns, newest) else newest;
             const shown_acquired_ns = newest_acquired_ns - @as(i128, @intFromFloat(@as(f64, @floatFromInt(newest - shown)) / pl.fs * 1e9));
             const fr = display.frame(.of(&gpu), layout, shown, review.view(shown, pl.fs), status, &notes, &batch, &draws, &fills);
+            const framed = nowNs();
             const Ctx = struct { win: *Window, tag: u64 };
             const result = try gpu.draw(fr.draws, fr.fills, fr.text, Ctx{ .win = &win, .tag = pacer.begin(shown_acquired_ns) }, struct {
                 fn f(c: Ctx) void {
@@ -924,6 +947,12 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 }
             }.f);
             pacer.end(now, nowNs(), result, newest, shown, if (gpu.wait_render) @as(f64, @floatFromInt(gpu.last_render_ns)) / 1e6 else null);
+            if (gpu.wait_render and @hasField(Gpu, "stage_ns")) {
+                parts.add(0, @intCast(framed - now));
+                for (gpu.stage_ns, 1..) |ns, k| parts.add(k, ns);
+                parts.add(6, gpu.last_render_ns);
+                parts.n += 1;
+            }
             switch (result) {
                 .presented => {},
                 .out_of_date => {
@@ -937,6 +966,13 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         if (now >= next_report) {
             const secs = @as(f64, @floatFromInt(now - t_start)) / 1e9;
             const r = pacer.second();
+            if (parts.n > 0) {
+                log.info("  a frame's parts, ms avg (max): laying out {d:.2} ({d:.2}), waiting for the frame before {d:.2} ({d:.2}), taking an image {d:.2} ({d:.2}), recording {d:.2} ({d:.2}), submitting {d:.2} ({d:.2}), presenting {d:.2} ({d:.2}); the card {d:.2} ({d:.2})", .{
+                    parts.avg(0), parts.max(0), parts.avg(1), parts.max(1), parts.avg(2), parts.max(2), parts.avg(3), parts.max(3),
+                    parts.avg(4), parts.max(4), parts.avg(5), parts.max(5), parts.avg(6), parts.max(6),
+                });
+                parts = .{};
+            }
             const tp = &display.set.items[display.target];
             log.info("t={d:.0}s {d} fps, latency ms avg {d:.1} min {d:.1} max {d:.1}, at the refresh aimed at {d}, a refresh later {d}, recovery skips {d}, margin {d:.1} ms, refresh {d:.2} ms, display lost {d} blocks, ring overflow {d}, panel {d} span {d:.2} s scale {d:.1}, {d}x{d}", .{
                 secs,                  r.frames,                           r.avg_ms,           r.min_ms,    r.max_ms,
