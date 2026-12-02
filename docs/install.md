@@ -198,8 +198,10 @@ Each release has `dimna-macos-arm64.zip`: `dimna.app`, made and checked by
    The drawing tests draw
    offscreen with Metal and read the pixels back (they need the Mac's GPU, no window), and
    `DIMNA_GPU_SPEED=1` adds a speed check that prints how long frames like the rig's take.
-   The shaders are Metal Shading Language source compiled when dimna starts (no `metal`
-   tool, so no Xcode needed). `zig build shaders` and `zig build release` are Linux's (they
+   The shaders are Metal Shading Language source compiled when dimna starts, so no
+   Xcode is needed. Where Xcode's `metal` compiler is installed, the build also compiles
+   them into a library dimna loads instead (the log says "shaders loaded (compiled with
+   dimna)"); `-Dmetal-shaders=false` leaves that out. `zig build shaders` and `zig build release` are Linux's (they
    say so on a Mac).
 
 What works: the core's tests, `dimna-headless --sim` with a recording (`tools/dimna_read.py`

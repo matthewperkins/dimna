@@ -622,11 +622,48 @@ fn addMacGui(
     }
     // ---- The renderer (gpu_metal.zig): Metal through an Objective-C shim, compiled with
     // ARC, and its C interface translated for Zig. The shaders are Metal Shading Language
-    // source, embedded and compiled when the renderer is made (no `metal` tool needed). ----
+    // source, embedded and compiled when the renderer is made. Where Xcode's `metal`
+    // compiler is installed and runs (`xcrun metal --version`; the Command Line Tools
+    // alone have none, and Xcode's is a component of its own), they are also compiled here
+    // into a library that dimna loads instead. What that saves is the first start after
+    // the shaders changed (449 ms on the release workflow's runner): later starts take
+    // Metal's cached copy either way (2 to 9 ms on the owner's Mac, against 2 to 3 ms
+    // loaded). It also makes a shader that does not compile fail the build, not the
+    // start. -Dmetal-shaders=false leaves it out. ----
     {
+        const want_precompiled = b.option(bool, "metal-shaders", "macOS: compile the Metal shaders now, if Xcode's metal compiler is there (default: true)") orelse true;
+        const metal_exe: ?[]const u8 = if (!want_precompiled) null else blk: {
+            var code: u8 = undefined;
+            const found = b.runAllowFail(&.{ "xcrun", "-f", "metal" }, &code, .ignore) catch break :blk null;
+            const exe = std.mem.trim(u8, found, " \n");
+            // Found is not enough: without the Metal toolchain installed the tool is a stub
+            // that fails when run.
+            _ = b.runAllowFail(&.{ exe, "--version" }, &code, .ignore) catch break :blk null;
+            break :blk exe;
+        };
+        const metal_options = b.addOptions();
+        metal_options.addOption(bool, "precompiled", metal_exe != null);
+        const metal_options_mod = metal_options.createModule();
+        var metallib: ?std.Build.LazyPath = null;
+        if (metal_exe) |exe| {
+            const min = target.result.os.version_range.semver.min;
+            // The math settings metal_shim.m asks for when it compiles the source itself.
+            // The two files go in as they are (each is complete in itself; at run time they
+            // are compiled as one source), so the build sees when either changes.
+            const metal = b.addSystemCommand(&.{
+                exe,                                                              "-fmetal-math-mode=safe",
+                "-fmetal-math-fp32-functions=precise",                            "-Wall",
+                b.fmt("-mmacosx-version-min={d}.{d}", .{ min.major, min.minor }), "-o",
+            });
+            metallib = metal.addOutputFileArg("dimna-shaders.metallib");
+            metal.addFileArg(b.path("src/gui/shaders/traces.metal"));
+            metal.addFileArg(b.path("src/gui/shaders/text.metal"));
+        }
         const metal_shim = b.addTranslateC(.{ .root_source_file = b.path("src/gui/metal_shim.h"), .target = target, .optimize = optimize }).createModule();
         for ([_]*std.Build.Module{ gui_mod, gui_test_mod }) |m| {
             m.addImport("metal_shim", metal_shim);
+            m.addImport("metal_options", metal_options_mod);
+            if (metallib) |lib| m.addAnonymousImport("dimna-shaders.metallib", .{ .root_source_file = lib });
             m.addCSourceFile(.{ .file = b.path("src/gui/metal_shim.m"), .flags = &.{"-fobjc-arc"} });
             m.linkFramework("Metal", .{});
             m.linkFramework("QuartzCore", .{});

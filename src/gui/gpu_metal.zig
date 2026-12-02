@@ -10,8 +10,8 @@
 //!   copy and no flush.
 //! - Shaders: `shaders/traces.metal` and `shaders/text.metal`, Metal Shading Language
 //!   doing what the GLSL does, embedded and compiled from source when the first `Gpu` of
-//!   the process is made (there is no offline `metal` compiler with the Command Line
-//!   Tools), with fast math off. A compile error fails `init` with the compiler's message.
+//!   the process is made, with fast math off; or, where dimna was built with Xcode's
+//!   `metal` compiler at hand, compiled then and only loaded now (`precompiled`). A compile error fails `init` with the compiler's message.
 //!   Static asserts appended to the source hold the shader's `TraceParams` and text vertex
 //!   to the layouts here.
 //! - One frame in flight, as on Linux: a frame is begun only when the last one is finished
@@ -87,6 +87,13 @@ comptime {
     }
     std.debug.assert(@sizeOf(font.Vertex) == 20);
 }
+
+/// The shader library compiled when dimna was built (build.zig, where Xcode's `metal` is
+/// installed): `traces.metal` and `text.metal`, with the same math settings
+/// as `metal_shim.m` asks for at run time, but without the layout asserts below, which
+/// only Zig can write. Null: none (no `metal` at build time); the source is compiled when
+/// the first `Gpu` is made, as the tests always do for the asserts' sake.
+const precompiled: ?[]const u8 = if (@import("metal_options").precompiled) @embedFile("dimna-shaders.metallib") else null;
 
 /// The shaders, as compiled: both sources, and static asserts that the shader's structs
 /// have the layouts above (field by field, by name, offset and type), so a shader that
@@ -206,10 +213,25 @@ pub const Gpu = struct {
         return self;
     }
 
-    /// The device, the shader library compiled from `source` and the pipelines.
+    /// The device, the shader library and the pipelines. The library is the one compiled
+    /// when dimna was built, if there is one and Metal loads it; else it is compiled now
+    /// from `source`.
     fn createContext(source: []const u8) !*ms.MSContext {
         var err: [4096]u8 = undefined;
-        const ctx = makeContext(source, &err) catch |e| {
+        var built = false;
+        const ctx = (if (precompiled) |lib| blk: {
+            var code: c_int = 0;
+            if (ms.ms_context_create_precompiled(lib.ptr, lib.len, &code, &err, err.len)) |ctx| {
+                built = true;
+                break :blk ctx;
+            }
+            if (code == ms.MS_ERR_NO_DEVICE) {
+                log.err("no Metal device", .{});
+                return error.NoMetalDevice;
+            }
+            log.warn("the shaders compiled with dimna were not usable ({s}); compiling them now", .{std.mem.sliceTo(&err, 0)});
+            break :blk null;
+        } else null) orelse makeContext(source, &err) catch |e| {
             const why = std.mem.sliceTo(&err, 0);
             switch (e) {
                 error.NoMetalDevice => log.err("no Metal device", .{}),
@@ -223,8 +245,9 @@ pub const Gpu = struct {
         var working_set: u64 = 0;
         var compile_ms: f64 = 0;
         ms.ms_context_info(ctx, &name, name.len, &max_buffer, &working_set, &compile_ms);
-        log.info("Metal device: {s}; shaders compiled in {d:.1} ms; largest buffer {d:.0} MB, working set {d:.0} MB", .{
+        log.info("Metal device: {s}; shaders {s} in {d:.1} ms; largest buffer {d:.0} MB, working set {d:.0} MB", .{
             std.mem.sliceTo(&name, 0),
+            if (built) "loaded (compiled with dimna)" else "compiled",
             compile_ms,
             @as(f64, @floatFromInt(max_buffer)) / 1e6,
             @as(f64, @floatFromInt(working_set)) / 1e6,

@@ -50,6 +50,10 @@ enum {
 // pipelines `trace_*`, `text_*` and `fill_*`. NULL on failure, with `*code` (MS_ERR_*) and
 // the reason (the compiler's message for MS_ERR_COMPILE) in `err`, zero-terminated.
 MSContext *ms_context_create(const char *source, size_t source_len, int *code, char *err, size_t err_len);
+// The same from a library compiled when dimna was built (a .metallib's bytes, which must
+// stay valid: they are not copied). MS_ERR_COMPILE with the reason if Metal will not load
+// it (made for a newer macOS, say).
+MSContext *ms_context_create_precompiled(const void *library, size_t library_len, int *code, char *err, size_t err_len);
 void ms_context_destroy(MSContext *ctx);
 // The device's name (zero-terminated, cut to `name_len`), its largest buffer, the memory
 // it recommends using at most, and how long making the library and pipelines took.

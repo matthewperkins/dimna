@@ -163,6 +163,24 @@ static id<MTLRenderPipelineState> make_pipeline(id<MTLDevice> dev, id<MTLLibrary
     return [dev newRenderPipelineStateWithDescriptor:pd error:err];
 }
 
+// The context for `lib` on `dev`: its three pipelines. `t0`: when making the library began.
+static MSContext *finish_context(id<MTLDevice> dev, id<MTLLibrary> lib, uint64_t t0, int *code, char *err, size_t err_len) {
+    NSError *e = nil;
+    MSCtx *c = [MSCtx new];
+    c->device = dev;
+    c->library = lib;
+    c->traces = make_pipeline(dev, lib, @"trace_vertex", @"trace_fragment", NO, &e);
+    if (c->traces) c->fill = make_pipeline(dev, lib, @"fill_vertex", @"fill_fragment", NO, &e);
+    if (c->fill) c->text = make_pipeline(dev, lib, @"text_vertex", @"text_fragment", YES, &e);
+    if (!c->text) {
+        *code = MS_ERR_PIPELINE;
+        put_string(err, err_len, e ? e.localizedDescription.UTF8String : "a shader function is missing");
+        return NULL;
+    }
+    c->compile_ms = (double)(now_ns() - t0) / 1e6;
+    return (__bridge_retained MSContext *)c;
+}
+
 MSContext *ms_context_create(const char *source, size_t source_len, int *code, char *err, size_t err_len) {
     @autoreleasepool {
         *code = 0;
@@ -192,19 +210,30 @@ MSContext *ms_context_create(const char *source, size_t source_len, int *code, c
             put_string(err, err_len, e ? e.localizedDescription.UTF8String : "the shader library was not made");
             return NULL;
         }
-        MSCtx *c = [MSCtx new];
-        c->device = dev;
-        c->library = lib;
-        c->traces = make_pipeline(dev, lib, @"trace_vertex", @"trace_fragment", NO, &e);
-        if (c->traces) c->fill = make_pipeline(dev, lib, @"fill_vertex", @"fill_fragment", NO, &e);
-        if (c->fill) c->text = make_pipeline(dev, lib, @"text_vertex", @"text_fragment", YES, &e);
-        if (!c->text) {
-            *code = MS_ERR_PIPELINE;
-            put_string(err, err_len, e ? e.localizedDescription.UTF8String : "a shader function is missing");
+        return finish_context(dev, lib, t0, code, err, err_len);
+    }
+}
+
+MSContext *ms_context_create_precompiled(const void *library, size_t library_len, int *code, char *err, size_t err_len) {
+    @autoreleasepool {
+        *code = 0;
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) {
+            *code = MS_ERR_NO_DEVICE;
+            put_string(err, err_len, "no Metal device");
             return NULL;
         }
-        c->compile_ms = (double)(now_ns() - t0) / 1e6;
-        return (__bridge_retained MSContext *)c;
+        uint64_t t0 = now_ns();
+        // The bytes are in the program's image and stay there: no copy, nothing to free.
+        dispatch_data_t data = dispatch_data_create(library, library_len, NULL, ^{});
+        NSError *e = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithData:data error:&e];
+        if (!lib) {
+            *code = MS_ERR_COMPILE;
+            put_string(err, err_len, e ? e.localizedDescription.UTF8String : "the shader library was not loaded");
+            return NULL;
+        }
+        return finish_context(dev, lib, t0, code, err, err_len);
     }
 }
 
