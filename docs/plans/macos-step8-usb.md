@@ -110,7 +110,8 @@ through Apple's A2119 adapter, no animal. The owner gave leave for the day's run
    of the 600 seconds above 5 ms (the rig's worst over 45 s was 2.58 ms). Nothing was
    lost in them (hardware buffer peak 0.0 %). Not explained; the laptop was in use.
 5. **Unplug**: not done yet.
-6. **Soak**: see below.
+6. **Soak**: of hours, not done. Two shorter ones, both stopped early by the owner: see
+   "The soaks so far".
 7. **Delivery delay by USB block** (10 s each, all CLEAN):
 
    | usb block | delivery avg / worst | CPU per 10 s (user + sys) | transfers per s |
@@ -164,6 +165,27 @@ before). Found the same afternoon: it is the audio feeder's own 0.5 ms polling s
 worst, 5 gaps. With the acquisition thread's time-constraint policy: none, 3 gaps. The
 feeder now asks for that policy on macOS. The display thread's class made no difference
 that two runs each could show (a frame over 30 ms in 0 to 3 of 117 seconds either way).
+
+## The soaks so far
+
+Neither is the soak of hours that session 6 asks for.
+
+- **2026-11-24, 21 min 40 s, without `--record`** (the disk had 43 GB free, less than four
+  hours of recording): 39,017,952 samples in 1,219,311 blocks, `dropped=0 gaps=0 bad=0`,
+  1300 of 1300 seconds clean, CLEAN. Stopped by the owner (SIGINT), who wanted the
+  display. Read pacing was still on (it was turned off on macOS later that day).
+- **2026-12-02, 23 min 30 s, with `--record`**, `main` at `41bc96f` (0.4.1, read pacing off
+  on macOS, the Mac a good deal quieter than on 2026-11-24): 42,287,776 samples in
+  1,321,493 blocks, `dropped=0 gaps=0 bad=0`, 1409 of 1409 seconds clean, hardware buffer
+  peak 0.0 %, CLEAN. Delivery delay avg 0.75 ms, worst 1.59 ms; the worst block of a
+  second: median 1.51 ms, 99th percentile 1.55 ms, none above 5 ms (the ten minutes of
+  2026-11-24 had 25 of 600 seconds above 5 ms and a worst of 16.64 ms). `DIMNA_USB_STATS=4000`
+  reported one read over 4 ms, the control channel's at shutdown. The recording, 3.8 GB:
+  `dimna_read.py` says 42,287,776 samples (1409.593 s) in 14,059 chunks, complete, gaps 0,
+  unverified tail 0 bytes, OK. Meant for an hour; stopped by the owner (SIGINT) and
+  closed cleanly. The recording was then deleted.
+
+Still to do from the sessions: 5 (unplug), 6 (hours), 8 (against the rig).
 
 ## Break it on purpose
 
