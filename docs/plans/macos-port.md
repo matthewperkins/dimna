@@ -446,6 +446,34 @@ paced one frame a refresh: frames shown mid-scan, 2 to 7 ms on a quiet machine, 
 day unreliable: median 7 to 11 ms, 95th percentile 23 ms, whatever the pacing), and a
 screen with a faster refresh (120 Hz halves every figure here; not tried).
 
+### The four ways of showing frames, from the board (2026-12-02, afternoon)
+
+The owner's Mac again, fewer applications open than in the morning (7, not about 20) but
+WindowServer still at 38 % of a core and the terminal (Ghostty) at 10 %; a run meant to be
+quiet (this session idle) was not: those two figures did not move, and neither did the
+results. `tools/metal-latency`, fullscreen, sync off, had recovered: a frame every 4.6 to
+4.8 ms, latency median 4.3 to 4.5 ms (8 ms in the morning, 5.5 on 2026-11-15), 95th
+percentile still 20 ms.
+
+dimna from the board (RHD2132 and RHD2216), fullscreen, 20 s each, the last 16 s counted:
+
+| | frames a second | latency avg / best | worst frame | seconds with a skipped frame |
+|---|---|---|---|---|
+| default (wait for the refresh), steady scroll | 59 | 21.9 / 21.3 ms | 39 ms | 10 of 16 |
+| `--tearing` | 181 | 8.7 / 4.1 ms | 24 ms | (not one a refresh) |
+| `--present immediate`, steady scroll | 53 | 16.4 / 12.4 ms | 31 ms | 15 of 16 |
+| `--present immediate --margin-ms 1` | 51 | 13.0 / 7.0 ms | 37 ms | 16 of 16 |
+
+No blocks lost by the display in any. From the simulator the same minute, `--tearing` gave
+103 to 122 frames a second and 18 to 22 ms: tearing draws when samples come, and the
+simulator's blocks come from a timer, which this Mac wakes late (the pacing-sleep finding
+of 2026-11-24); the board's come from USB. So the morning's "tearing is slower" was partly
+the simulator's doing, and the tearing figure to quote is the board's.
+
+What it says: `--tearing` is the quick mode from the board (about 9 ms, as low as 4), with
+an uneven scroll; showing frames at once but one a refresh is neither: slower than tearing
+and it skips a frame most seconds, more than the default does.
+
 ## The layout aimed at
 
 Names are proposals; the step that makes each file settles its name.
