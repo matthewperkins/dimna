@@ -416,6 +416,36 @@ on a quiet session. Also seen and not explained: two of four simulator runs with
 `--steady-scroll` printed no per-second status line at all, one of them with every frame
 about 38 ms late; no run without it did.
 
+### CAMetalDisplayLink tried: no way under one refresh with sync on (2026-12-02)
+
+The question: every frame in the default mode is shown a refresh after the one dimna aims
+at (about 20 ms); can `CAMetalDisplayLink` (macOS 14) get it onto the screen sooner?
+`tools/metal-latency` got a mode for it (`--pace link:F[:MS]`: `preferredFrameLatency` F,
+and the data taken MS ms before the link's deadline, or after it with a negative MS).
+Fullscreen, sync on, 60 Hz, 5 s a run, on the owner's Mac (a busy session: the entry of
+the same day):
+
+- The link calls about 32.9 ms before the frame is to be shown and gives a deadline
+  (`targetTimestamp`) 16.2 ms after the call: **one whole refresh before the
+  presentation**. `preferredFrameLatency` 1 and 2 gave the same times (0 reads back as 2).
+- Drawing at the call: latency 33.0 ms (median). Drawing 3 ms before the deadline: 18.7 ms.
+  1 ms before it: 16.7 ms (95th percentile 17.0), every frame on its refresh.
+- Drawing after the deadline (2, 6, 10, 12, 14 ms after it): nearly every frame was shown
+  a refresh late (198 of 199, 147 of 148 ...), at 18 to 30 ms, and half the frames went.
+  So the deadline is real: a frame not handed over a refresh ahead is not shown at the
+  next refresh.
+
+So with display sync on, macOS shows a frame no sooner than one refresh after it was
+drawn, link or no link: 16.7 ms on a 60 Hz screen. The plain layer already gives that
+(16.3 ms, `--pace block`). dimna's 20 to 21 ms is that plus its 3 ms margin and the steady
+scroll's lead; the link would bring nothing dimna's own pacing does not have, and is not
+taken into dimna. What is left to gain there is the margin (2 ms or so), not a refresh.
+
+Under one refresh there are only: display sync off (`--tearing`, or `--present immediate`
+paced one frame a refresh: frames shown mid-scan, 2 to 7 ms on a quiet machine, and that
+day unreliable: median 7 to 11 ms, 95th percentile 23 ms, whatever the pacing), and a
+screen with a faster refresh (120 Hz halves every figure here; not tried).
+
 ## The layout aimed at
 
 Names are proposals; the step that makes each file settles its name.
