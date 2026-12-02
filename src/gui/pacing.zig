@@ -17,6 +17,15 @@ const DrawResult = @import("gpu.zig").DrawResult;
 const log = std.log.scoped(.dimna);
 
 const skip_backoff_min: i128 = 250 * std.time.ns_per_ms;
+/// Shown this long before the refresh aimed at: not held for it.
+const early_ns: i128 = 250 * std.time.ns_per_us;
+/// Frames held for a refresh are shown this nearly the same time after the one aimed at.
+const alike_ns: i128 = 100 * std.time.ns_per_us;
+/// So many frames early before the pacer takes frames to be shown at once, and so many
+/// held alike before it takes them to be held for a refresh again. (More of the latter:
+/// three or four late frames in a row do land alike by chance, as seen on the rig.)
+const state_run: u32 = 4;
+const held_run: u32 = 8;
 
 /// The mean, spread and range of some values, kept as sums.
 pub const Spread = struct {
@@ -83,6 +92,19 @@ pub const Pacer = struct {
     /// The last presentation time and the refresh period, from the compositor.
     last_present_ns: i128 = 0,
     refresh_ns: u32 = 0,
+    /// The time of some refresh, from which the next ones are counted in whole periods.
+    /// It follows the presentation times, except while frames are shown at once.
+    grid_ns: i128 = 0,
+    /// Frames are being shown as soon as they are handed over, not at a refresh (a
+    /// compositor that tears whatever was asked for): their times say nothing of where
+    /// the refreshes are, so the grid is left to run on by whole periods.
+    at_once: bool = false,
+    /// Consecutive frames shown before the refresh aimed at, and not before it.
+    /// (not before it, and as long after it as the frame before, give or take whole periods).
+    early_run: u32 = 0,
+    timely_run: u32 = 0,
+    /// How long after the refresh it aimed at the last such frame was shown.
+    last_after_ns: i128 = 0,
     /// When the pending frame is due; 0: none planned.
     draw_at: i128 = 0,
     /// The newest sample of the last frame presented, and when it was drawn.
@@ -227,6 +249,43 @@ pub const Pacer = struct {
         }
         self.refresh_ns = p.refresh_ns;
         self.last_present_ns = p.time_ns;
+        // A frame handed over a margin before a refresh and shown before that refresh was
+        // not held for it. One such frame can be a grid that was a little late, which
+        // following the time puts right; a run of them is a compositor showing frames at
+        // once. Following those would start each frame the hand-over time early: more
+        // frames a second than refreshes, their spacing set by how long drawing took.
+        const target = self.timing[p.tag % self.timing.len].target_ns;
+        // Whether this time is to be taken for a refresh's.
+        var follow = !self.at_once;
+        if (target != 0) {
+            if (p.time_ns < target - early_ns) {
+                self.early_run += 1;
+                self.timely_run = 0;
+            } else {
+                // Held for a refresh, a frame is shown the same time after the one it
+                // aimed at as the frame before was (or whole periods more). Shown at once
+                // but late (the draw or the compositor was slow, as when the pointer moves
+                // over another of dimna's windows), it is not, and is no reason to follow.
+                const after = p.time_ns - target;
+                const period: i128 = @max(p.refresh_ns, 1);
+                const apart = @mod(after - self.last_after_ns, period);
+                const alike = @min(apart, period - apart) < alike_ns;
+                self.timely_run = if (alike) self.timely_run + 1 else 1;
+                self.last_after_ns = after;
+                self.early_run = 0;
+                // Nor is a time that disagrees with the one before a refresh's, in
+                // either state.
+                if (!alike) follow = false;
+            }
+            const was = self.at_once;
+            if (self.early_run >= state_run) self.at_once = true;
+            if (self.timely_run >= held_run) self.at_once = false;
+            if (self.debug and was != self.at_once) log.info("frame {d}: frames are {s}", .{
+                p.tag,
+                if (self.at_once) "shown at once, before the refresh aimed at; keeping an even beat" else "held for a refresh again; following its times",
+            });
+        }
+        if (follow or self.grid_ns == 0) self.grid_ns = p.time_ns;
         if (!self.clock_checked) {
             self.clock_checked = true;
             if (!on_now_clock) log.warn("presentation clock is {d}, not CLOCK_MONOTONIC: latency figures will be off", .{clock});
@@ -242,12 +301,12 @@ pub const Pacer = struct {
             // The next refresh after now, less the margin. Without presentation feedback
             // (or before the first), draw at once.
             self.draw_at = now;
-            // (`last_present_ns` can be slightly ahead of now: the compositor reports a flip it
+            // (`grid_ns` can be slightly ahead of now: the compositor reports a flip it
             // has just queued. The arithmetic below handles that; drawing at once instead
             // would put two commits in one refresh and knock direct scanout into queueing.)
-            if (self.refresh_ns > 0 and self.last_present_ns > 0) {
+            if (self.refresh_ns > 0 and self.grid_ns > 0) {
                 const period: i128 = self.refresh_ns;
-                const next_refresh = self.last_present_ns + (@divFloor(now - self.last_present_ns, period) + 1) * period;
+                const next_refresh = self.grid_ns + (@divFloor(now - self.grid_ns, period) + 1) * period;
                 const at = next_refresh - @as(i128, @intFromFloat(self.margin_ms * 1e6));
                 // Already inside the margin: this refresh is lost anyway, so aim at the next.
                 self.draw_at = if (at >= now) at else at + period;
@@ -388,3 +447,128 @@ pub const Pacer = struct {
         return report;
     }
 };
+
+/// A stand-in for the loop and the compositor: frames are drawn when due and handed over
+/// `draw_ns` later, then shown either at once (`at_once_after` later) or at the first of
+/// the screen's refreshes (every `real_ns`, from `phase`) that is `lead_ns` or more away.
+const Sim = struct {
+    pacer: Pacer = .init(-1, -1, false, 0),
+    now: i128 = 1_000_000_000,
+    /// What the compositor reports as the period, and what the screen really does.
+    reported_ns: u32 = 16_666_667,
+    real_ns: i128 = 16_666_667,
+    phase: i128 = 5_000_000,
+    draw_ns: i128 = 1_300_000,
+    lead_ns: i128 = 1_000_000,
+    shows_at_once: bool = false,
+    at_once_after: i128 = 800_000,
+    /// The last frame: the refresh it aimed at and when it was shown.
+    target: i128 = 0,
+    shown: i128 = 0,
+    newest: i64 = 1,
+
+    fn frame(self: *Sim) void {
+        _ = self.pacer.due(self.now, true, self.newest);
+        self.now = @max(self.now, self.pacer.draw_at);
+        std.debug.assert(self.pacer.due(self.now, true, self.newest));
+        self.target = self.pacer.target_refresh_ns;
+        const tag = self.pacer.begin(self.now);
+        const done = self.now + self.draw_ns;
+        self.pacer.end(self.now, done, .presented, self.newest, self.newest, null);
+        self.newest += 500;
+        self.shown = if (self.shows_at_once)
+            done + self.at_once_after
+        else
+            self.phase + (@divFloor(done + self.lead_ns - self.phase - 1, self.real_ns) + 1) * self.real_ns;
+        // The report comes, and with it the next frame callback.
+        self.now = self.shown + 100_000;
+        self.pacer.presented(.{ .tag = tag, .time_ns = self.shown, .refresh_ns = self.reported_ns }, self.now, true, 1);
+    }
+};
+
+test "frames shown at once: the beat stays one frame a refresh" {
+    var sim: Sim = .{ .shows_at_once = true };
+    for (0..20) |_| sim.frame();
+    try std.testing.expect(sim.pacer.at_once);
+    // From here every frame aims one reported period after the last, though each is
+    // shown 0.9 ms before the refresh it aimed at.
+    var last = sim.target;
+    for (0..600) |_| {
+        sim.frame();
+        try std.testing.expectEqual(@as(i128, sim.reported_ns), sim.target - last);
+        try std.testing.expect(sim.shown < sim.target);
+        last = sim.target;
+    }
+}
+
+test "frames held for the refresh: the grid follows the screen, not the reported period" {
+    // The screen runs 80 ppm slower than reported: over 600 frames that is 0.8 ms, which
+    // a grid counted on from the first frame would be out by.
+    var sim: Sim = .{ .real_ns = 16_668_000 };
+    for (0..600) |_| sim.frame();
+    try std.testing.expect(!sim.pacer.at_once);
+    for (0..60) |_| {
+        sim.frame();
+        // (Out by the 1.3 us the screen's period differs from the reported one, no more.)
+        try std.testing.expect(@abs(sim.shown - sim.target) < 2_000);
+    }
+}
+
+test "frames shown at once, some of them late: the beat is kept" {
+    var sim: Sim = .{ .shows_at_once = true };
+    for (0..20) |_| sim.frame();
+    var last = sim.target;
+    // Runs of six slow frames, shown 1 to 3 ms after the refresh aimed at, unevenly.
+    for (0..600) |i| {
+        const slow = i % 50 < 6;
+        sim.at_once_after = if (slow) 2_800_000 + @as(i128, @intCast(i * 700_001 % 2_000_000)) else 800_000;
+        sim.frame();
+        if (slow) try std.testing.expect(sim.shown > sim.target);
+        try std.testing.expectEqual(@as(i128, sim.reported_ns), sim.target - last);
+        last = sim.target;
+    }
+    try std.testing.expect(sim.pacer.at_once);
+}
+
+test "frames held for the refresh, one of them shown late: its time is not followed" {
+    var sim: Sim = .{};
+    for (0..20) |_| sim.frame();
+    // The compositor misses with one frame and shows it 2.5 ms into the refresh (as when
+    // it shows frames at once but late); the next frames are held as before.
+    const phase = sim.phase;
+    sim.phase += 2_500_000;
+    sim.frame();
+    try std.testing.expectEqual(sim.target + 2_500_000, sim.shown);
+    sim.phase = phase;
+    sim.frame();
+    try std.testing.expectEqual(sim.target, sim.shown);
+}
+
+test "one early frame is followed; a run of them is not" {
+    var sim: Sim = .{};
+    for (0..20) |_| sim.frame();
+    // The screen's refreshes move 0.5 ms earlier (a change of mode, say): the first frame
+    // after is shown before the refresh aimed at, and the grid takes its time.
+    sim.phase -= 500_000;
+    sim.frame();
+    try std.testing.expect(sim.shown < sim.target);
+    sim.frame();
+    try std.testing.expectEqual(sim.target, sim.shown);
+    try std.testing.expect(!sim.pacer.at_once);
+}
+
+test "back from frames shown at once to frames held for the refresh" {
+    var sim: Sim = .{ .shows_at_once = true };
+    for (0..100) |_| sim.frame();
+    try std.testing.expect(sim.pacer.at_once);
+    // The compositor takes to holding frames, and needs 4 ms: more than the margin, so
+    // each frame is shown a refresh after the one aimed at.
+    sim.shows_at_once = false;
+    sim.lead_ns = 4_000_000;
+    for (0..held_run + 1) |_| sim.frame();
+    try std.testing.expect(!sim.pacer.at_once);
+    for (0..60) |_| {
+        sim.frame();
+        try std.testing.expectEqual(sim.target + sim.real_ns, sim.shown);
+    }
+}

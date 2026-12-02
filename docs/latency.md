@@ -72,6 +72,22 @@ frames on time. The losses that remain come from the compositor's side (unverifi
 it is busy drawing the other monitor when the commit arrives; only owning the display
 would remove them).
 
+A compositor may also show a fullscreen window's frames at once whatever dimna asked for
+(Hyprland with `general.allow_tearing` and a window rule `immediate` for dimna, as on the
+rig): each frame is then on screen under a millisecond after it is handed over, before the
+refresh it aimed at, and its presentation time says nothing of where the refreshes are.
+Counting the next refresh from such a time started every frame that much early (63 frames
+a second on a 60 Hz screen, measured, with the scroll uneven to match). So after 4 frames
+in a row shown more than 0.25 ms before the refresh aimed at, the pacer stops following
+the times and counts refreshes on from where it was, by the reported period. It follows
+them again after 8 frames in a row that are not early and are each shown the same time
+(within 0.1 ms, give or take whole periods) after the refresh aimed at as the one before:
+frames held for a refresh are, while frames shown at once but late (a slow draw, a busy
+compositor) are not, and following those made the scroll jump. For the same reason a
+time that disagrees with the one before is never taken for a refresh's, in either state. In this state the frames are one period apart
+and, since they are shown mid-refresh, a tear line stands where the beam was, drifting as
+slowly as the reported period differs from the screen's.
+
 The margin is 3 ms. It widens only while frames keep landing late (judged against the
 best latency of the last seconds, so it works in either regime) and then returns;
 --margin-ms fixes it. Direct scanout needs Hyprland's render.direct_scanout = 1, or = 2
