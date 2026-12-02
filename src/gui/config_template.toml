@@ -35,7 +35,8 @@
 
 # An even scroll: the right edge follows the clock, about 2 ms behind the newest sample,
 # and not each block's arrival. A steady signal (mains hum) then drifts and does not jump.
-# The default is true on Windows when tearing = false, and false otherwise.
+# The default is true on Windows and Linux when frames come one a refresh (tearing = false,
+# no free_ms), and false otherwise.
 #steady_scroll = false
 
 # All panels as "scroll" (the default), "sweep" or "triggered"; a panel's own mode wins.

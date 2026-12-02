@@ -153,7 +153,7 @@ pub const usage =
     \\  --free MS           draw whenever new samples have arrived, at most every MS ms
     \\  --steady-scroll     scroll evenly: the right edge follows the clock, about 2 ms
     \\                      behind the newest sample, not each block's arrival (the
-    \\                      default on Windows with --no-tearing)
+    \\                      default on Windows and Linux with a frame a refresh)
     \\  --no-steady-scroll  the right edge is the newest sample
     \\  --margin-ms MS      draw this long before each refresh (default: 3, adapted)
     \\  --present auto|mailbox|immediate|fifo    the Vulkan present mode
@@ -405,7 +405,7 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     }
     // Tearing shows frames as they are presented, so draw as samples arrive.
     if (a.tearing and a.free_ms < 0) a.free_ms = 2;
-    a.steady_scroll = a.steady_asked orelse steadyDefault(builtin.os.tag, a.tearing);
+    a.steady_scroll = a.steady_asked orelse steadyDefault(builtin.os.tag, a.tearing or a.free_ms >= 0);
     return a;
 }
 
@@ -507,20 +507,24 @@ test "--sim-hum takes a frequency and a size, and nothing else" {
         try std.testing.expectEqual(null, parseHum(bad));
 }
 
-/// Whether the scroll is steady when nothing says. On Windows with frames queued one a
-/// refresh (`--no-tearing`): yes, the owner's choice by eye on the tower (2026-12-01),
-/// where it took the hum's jumping away for 1.6 ms. Shown at once it costs latency and
-/// cannot hold a signal still; on Linux and macOS it has not been looked at.
-fn steadyDefault(os_tag: std.Target.Os.Tag, tearing: bool) bool {
-    return os_tag == .windows and !tearing;
+/// Whether the scroll is steady when nothing says. `free`: frames are drawn whenever
+/// samples have come (tearing, or `--free`), not one a refresh. On Windows and Linux with
+/// one frame a refresh: yes, the owner's choice by eye, on the tower in Windows
+/// (2026-12-01), where it took the hum's jumping away for 1.6 ms, and on the rig in
+/// Linux (2026-12-02; 500 +/- 1 samples a frame at 4.4 ms). Shown at once whenever
+/// samples come it costs latency and cannot hold a signal still; on macOS it has not
+/// been looked at.
+fn steadyDefault(os_tag: std.Target.Os.Tag, free: bool) bool {
+    return (os_tag == .windows or os_tag == .linux) and !free;
 }
 
-test "the steady scroll's default: on Windows with frames queued, nowhere else" {
+test "the steady scroll's default: on Windows and Linux with a frame a refresh, nowhere else" {
     try std.testing.expect(steadyDefault(.windows, false));
     try std.testing.expect(!steadyDefault(.windows, true));
-    try std.testing.expect(!steadyDefault(.linux, false));
+    try std.testing.expect(steadyDefault(.linux, false));
     try std.testing.expect(!steadyDefault(.linux, true));
     try std.testing.expect(!steadyDefault(.macos, false));
+    try std.testing.expect(!steadyDefault(.macos, true));
 }
 
 test "steady_scroll: what the config or the command line says wins over the default" {
@@ -528,10 +532,12 @@ test "steady_scroll: what the config or the command line says wins over the defa
     defer arena.deinit();
     var diag: dimna.toml.Diagnostics = .{};
     const none: dimna.toml.Document = .{ .entries = &.{} };
-    // Nothing said, frames at once (the default on Windows) or paced elsewhere: off.
+    // Nothing said: on where frames come one a refresh by default (Linux), off where
+    // they are shown at once (Windows) and on macOS. Never with --free.
     try std.testing.expectEqual(null, (try parseArgs(&.{"dimna"}, none)).steady_asked);
-    try std.testing.expect(!(try parseArgs(&.{"dimna"}, none)).steady_scroll);
-    try std.testing.expectEqual(builtin.os.tag == .windows, (try parseArgs(&.{ "dimna", "--no-tearing" }, none)).steady_scroll);
+    try std.testing.expectEqual(builtin.os.tag == .linux, (try parseArgs(&.{"dimna"}, none)).steady_scroll);
+    try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-tearing", "--free", "2" }, none)).steady_scroll);
+    try std.testing.expectEqual(builtin.os.tag != .macos, (try parseArgs(&.{ "dimna", "--no-tearing" }, none)).steady_scroll);
     try std.testing.expect((try parseArgs(&.{ "dimna", "--steady-scroll" }, none)).steady_scroll);
     try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-tearing", "--no-steady-scroll" }, none)).steady_scroll);
     const on = try dimna.toml.parse(arena.allocator(), "steady_scroll = true\n", &diag);
