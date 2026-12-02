@@ -39,6 +39,12 @@ pub const Steady = struct {
     /// later than any of the last second's does not knock the edge back.
     pub const guard: f64 = 16;
 
+    /// The board's sample rate now. A change of it (acquisition restarted at another
+    /// rate) starts afresh: the edge must move at the rate the samples come at.
+    pub fn rate(self: *Steady, fs: f64) void {
+        if (fs != self.fs) self.* = .{ .fs = fs };
+    }
+
     /// The sample after the last one a frame drawn at `now` shows (as `newest` is the one
     /// after the last received). Never past `newest`, and never before what an earlier
     /// frame showed: when samples stop coming the picture stands still. `newest` going
@@ -184,6 +190,24 @@ test "samples stop coming: the picture stands still, then goes on from where it 
     try std.testing.expectEqual(2, stood);
     // Three seconds later the lost ground (1500 samples) has been made up.
     try std.testing.expect(last_behind < 108);
+}
+
+test "acquisition restarted at another sample rate: even at the new rate" {
+    var s: Steady = .{ .fs = 30000 };
+    _ = try run(&s, .{}, 300, 120, false);
+    // 16.68 ms is 83.4 samples at 5 kHz and 417 at 25 kHz.
+    s.rate(5000);
+    const slow = try run(&s, .{ .fs = 5000 }, 600, 120, false);
+    try std.testing.expect(slow.least >= 83);
+    try std.testing.expect(slow.most <= 84);
+    s.rate(25000);
+    const fast = try run(&s, .{ .fs = 25000 }, 600, 120, false);
+    try std.testing.expect(fast.least >= 416);
+    try std.testing.expect(fast.most <= 418);
+    // The same rate again changes nothing.
+    const shown = s.shown;
+    s.rate(25000);
+    try std.testing.expectEqual(shown, s.shown);
 }
 
 test "acquisition restarted (sample numbers from 0 again): starts afresh" {

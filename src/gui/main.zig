@@ -912,6 +912,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             // The clock it follows is the refresh the frame is aimed at, where there is one:
             // those are evenly spaced, and the moment of drawing is not quite.
             const edge_ns = if (pacer.target_refresh_ns != 0) pacer.target_refresh_ns else now;
+            steady.rate(pl.fs);
             const shown = if (args.steady_scroll) steady.at(edge_ns, newest) else newest;
             const shown_acquired_ns = newest_acquired_ns - @as(i128, @intFromFloat(@as(f64, @floatFromInt(newest - shown)) / pl.fs * 1e9));
             const fr = display.frame(.of(&gpu), layout, shown, review.view(shown, pl.fs), status, &notes, &batch, &draws, &fills);
