@@ -22,10 +22,11 @@ const early_ns: i128 = 250 * std.time.ns_per_us;
 /// Frames held for a refresh are shown this nearly the same time after the one aimed at.
 const alike_ns: i128 = 100 * std.time.ns_per_us;
 /// So many frames early before the pacer takes frames to be shown at once, and so many
-/// held alike before it takes them to be held for a refresh again. (More of the latter:
-/// three or four late frames in a row do land alike by chance, as seen on the rig.)
+/// held alike before it takes them to be held for a refresh again. (Many more of the
+/// latter: on the rig, frames shown at once came 1 ms late and alike for 9 frames on end
+/// while the compositor was busy with the other monitor.)
 const state_run: u32 = 4;
-const held_run: u32 = 8;
+const held_run: u32 = 30;
 
 /// The mean, spread and range of some values, kept as sums.
 pub const Spread = struct {
@@ -258,24 +259,22 @@ pub const Pacer = struct {
         // Whether this time is to be taken for a refresh's.
         var follow = !self.at_once;
         if (target != 0) {
-            if (p.time_ns < target - early_ns) {
+            // A refresh comes the same time after the one aimed at as the one before did
+            // (or whole periods more). A frame shown at once but late does not: the draw
+            // or the compositor was slow, as when the pointer moves and the compositor
+            // is drawing the other monitor. Its time is no refresh's, in either state.
+            const after = p.time_ns - target;
+            const period: i128 = @max(p.refresh_ns, 1);
+            const apart = @mod(after - self.last_after_ns, period);
+            const alike = @min(apart, period - apart) < alike_ns;
+            self.last_after_ns = after;
+            if (!alike) follow = false;
+            if (after < -early_ns) {
                 self.early_run += 1;
                 self.timely_run = 0;
             } else {
-                // Held for a refresh, a frame is shown the same time after the one it
-                // aimed at as the frame before was (or whole periods more). Shown at once
-                // but late (the draw or the compositor was slow, as when the pointer moves
-                // over another of dimna's windows), it is not, and is no reason to follow.
-                const after = p.time_ns - target;
-                const period: i128 = @max(p.refresh_ns, 1);
-                const apart = @mod(after - self.last_after_ns, period);
-                const alike = @min(apart, period - apart) < alike_ns;
                 self.timely_run = if (alike) self.timely_run + 1 else 1;
-                self.last_after_ns = after;
                 self.early_run = 0;
-                // Nor is a time that disagrees with the one before a refresh's, in
-                // either state.
-                if (!alike) follow = false;
             }
             const was = self.at_once;
             if (self.early_run >= state_run) self.at_once = true;
@@ -544,12 +543,15 @@ test "frames held for the refresh, one of them shown late: its time is not follo
     try std.testing.expectEqual(sim.target, sim.shown);
 }
 
-test "one early frame is followed; a run of them is not" {
+test "early frames that agree are followed; a run of them is not" {
     var sim: Sim = .{};
     for (0..20) |_| sim.frame();
-    // The screen's refreshes move 0.5 ms earlier (a change of mode, say): the first frame
-    // after is shown before the refresh aimed at, and the grid takes its time.
+    // The screen's refreshes move 0.5 ms earlier (a change of mode, say): the frames after
+    // are shown before the refresh aimed at, and when two have been, alike, the grid
+    // takes their time.
     sim.phase -= 500_000;
+    sim.frame();
+    try std.testing.expect(sim.shown < sim.target);
     sim.frame();
     try std.testing.expect(sim.shown < sim.target);
     sim.frame();

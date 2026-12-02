@@ -80,7 +80,7 @@ Counting the next refresh from such a time started every frame that much early (
 a second on a 60 Hz screen, measured, with the scroll uneven to match). So after 4 frames
 in a row shown more than 0.25 ms before the refresh aimed at, the pacer stops following
 the times and counts refreshes on from where it was, by the reported period. It follows
-them again after 8 frames in a row that are not early and are each shown the same time
+them again after 30 frames in a row that are not early and are each shown the same time
 (within 0.1 ms, give or take whole periods) after the refresh aimed at as the one before:
 frames held for a refresh are, while frames shown at once but late (a slow draw, a busy
 compositor) are not, and following those made the scroll jump. For the same reason a
