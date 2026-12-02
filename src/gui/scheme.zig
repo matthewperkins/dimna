@@ -5,7 +5,8 @@
 //! the image's colours. Roles are then assigned in OkLCh: neutrals take the hue of the
 //! heaviest cluster at a fixed lightness and low chroma; the four trace colours are
 //! clusters chosen colourful before plentiful and unlike each other in colour, the greyish
-//! ones drawn somewhat more colourful than they are; the accent is the first trace
+//! ones drawn somewhat more colourful than they are, and hues turned from the first one's
+//! where the image has too few colours; the accent is the first trace
 //! colour's hue. Text and traces are raised in lightness until they contrast with the
 //! background by a fixed ratio. The same pixels always give the same scheme.
 //!
@@ -71,6 +72,8 @@ pub const Result = struct {
     base_hue: f32,
     /// The alarm's and the warning's hues (degrees).
     alarm_hues: [2]f32,
+    /// Which trace colours are of a hue the picture does not have (it had too few).
+    invented: [4]bool,
     /// How far, at most, any colour fell outside 0..1 before it was rounded (0 = every
     /// colour was inside sRGB as mapped).
     overshoot: f32,
@@ -399,6 +402,28 @@ fn sizeable(count: u32, total: u64) bool {
     return @as(u64, count) * 200 >= total;
 }
 
+/// Hues tried, in this order, for a trace colour the picture cannot supply: degrees
+/// from the first trace colour's hue. Neighbours on the colour wheel first, then the
+/// opposite.
+const invented_turns = [_]f32{ 60, -60, 180, 120, -120 };
+/// An invented hue keeps this far (degrees) from every other trace colour's.
+const invented_clear = 40;
+/// An invented colour's chroma: the first trace colour's, within these.
+const invented_c_min = 0.07;
+const invented_c_max = 0.14;
+/// Two trace colours as drawn are shades of one colour when their hues are within this
+/// many degrees and they differ in colour (lightness aside) by less than `same_ab`; or,
+/// whatever their hues (two near-greys), by less than `same_grey_ab`.
+const same_hue = 15;
+const same_ab = 0.045;
+const same_grey_ab = 0.02;
+
+fn sameColour(a: Lab, b: Lab) bool {
+    const d = @sqrt((a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+    if (d < same_grey_ab) return true;
+    return d < same_ab and hueDistance(labToLch(a).h, labToLch(b).h) < same_hue;
+}
+
 /// The chroma a trace colour of chroma `c` in the picture is drawn with.
 fn lifted(c: f32) f32 {
     return @max(c, @min(c * trace_lift, trace_lift_to));
@@ -469,9 +494,8 @@ pub fn assign(clusters: []const Cluster) Result {
     // Trace colours: the image's own colours, colourful before plentiful and unlike each
     // other (the score below), each lightened as far as it must be to stand out from the
     // background and, if greyish, drawn more colourful (`lifted`). Neighbours need only
-    // differ a little (`trace_apart`, in Oklab, as drawn); greys count. No hue is
-    // invented: an image with fewer distinct colours gives lighter and darker shades of
-    // the ones it has, so a monotonous image gives a monotonous display.
+    // differ a little (`trace_apart`, in Oklab, as drawn); greys count. An image with
+    // too few colours for four has the rest invented, further down.
     var picks: [4]Lch = undefined;
     var picked: [4]Lab = undefined;
     var drawn: [4]Lab = undefined;
@@ -527,6 +551,33 @@ pub fn assign(clusters: []const Cluster) Result {
         const l = if (lighter) @min(0.95, shown.l + 0.12) else @max(0.0, shown.l - 0.12);
         picks[np] = .{ .l = l, .c = from.c, .h = from.h };
     }
+    // A pick that is one more shade of a colour picked before it gives way to a hue the
+    // picture does not have, turned from the first pick's: four browns tell four rows
+    // apart poorly. A grey picture has no hue to turn, and keeps its shades.
+    var invented: [4]bool = @splat(false);
+    if (picks[0].c >= 0.03) {
+        const turned_c = std.math.clamp(picks[0].c, invented_c_min, invented_c_max);
+        for (1..4) |i| {
+            const mine = labOf(bld.contrasting(picks[i].l, picks[i].c, picks[i].h, bg3, trace_contrast));
+            var same = false;
+            for (0..i) |j| {
+                const other = labOf(bld.contrasting(picks[j].l, picks[j].c, picks[j].h, bg3, trace_contrast));
+                if (sameColour(mine, other)) same = true;
+            }
+            if (!same) continue;
+            for (invented_turns) |turn| {
+                const h = @mod(picks[0].h + turn, 360);
+                var clear = true;
+                for (picks, 0..) |q, j| {
+                    if (j != i and q.c >= 0.03 and hueDistance(h, q.h) < invented_clear) clear = false;
+                }
+                if (!clear) continue;
+                picks[i] = .{ .l = picks[i].l, .c = turned_c, .h = h };
+                invented[i] = true;
+                break;
+            }
+        }
+    }
     var trace_rgb: [4][3]u8 = undefined;
     for (picks, 0..) |p, i| {
         trace_rgb[i] = bld.contrasting(p.l, p.c, p.h, bg3, trace_contrast);
@@ -575,7 +626,7 @@ pub fn assign(clusters: []const Cluster) Result {
     s.text_warn = .{ tw[0], tw[1], tw[2], 255 };
     const alarm_hues: [2]f32 = .{ alarm_h, warn_h };
 
-    var r: Result = .{ .scheme = s, .clusters = undefined, .n_clusters = clusters.len, .base_hue = bh, .alarm_hues = alarm_hues, .overshoot = bld.overshoot };
+    var r: Result = .{ .scheme = s, .clusters = undefined, .n_clusters = clusters.len, .base_hue = bh, .alarm_hues = alarm_hues, .invented = invented, .overshoot = bld.overshoot };
     @memcpy(r.clusters[0..clusters.len], clusters);
     return r;
 }
@@ -748,7 +799,7 @@ pub fn describe(w: *Io.Writer, r: *const Result) !void {
     }
     for (0..4) |i| {
         const t = traceRgb(&r.scheme, i);
-        try w.print("  trace {d}           #{x:0>2}{x:0>2}{x:0>2}  contrast {d:.1}\n", .{ i, t[0], t[1], t[2], contrast(t, bg) });
+        try w.print("  trace {d}           #{x:0>2}{x:0>2}{x:0>2}  contrast {d:.1}{s}\n", .{ i, t[0], t[1], t[2], contrast(t, bg), if (r.invented[i]) "  (not in the picture: it has too few colours)" else "" });
     }
     const e = entries(&r.scheme);
     try w.print("contrast with the background: text_bright {d:.1}, text_dim {d:.1}, help_key {d:.1}\n", .{
@@ -1021,18 +1072,57 @@ test "a greyish trace colour is drawn more colourful than in the picture, a vivi
     try testing.expectApproxEqAbs(0.14, lifted(0.14), 1e-6);
 }
 
-test "a one-colour image gives shades of that colour, no invented hues" {
+test "a one-colour image keeps its colour first; the other three are neighbouring hues and the opposite, marked as invented" {
     const img = makeImage(120, 80, plain);
     const r = derive(&img, 120, 80).?;
     const h0 = labToLch(r.clusters[0].lab).h;
-    var ls: [4]f32 = undefined;
-    for (0..4) |i| {
+    try testing.expect(hueDistance(traceLch(&r, 0).h, h0) < 12);
+    try testing.expectEqual([4]bool{ false, true, true, true }, r.invented);
+    const turns = [_]f32{ 60, -60, 180 };
+    for (turns, 1..) |turn, i| {
         const t = traceLch(&r, i);
-        try testing.expect(hueDistance(t.h, h0) < 12);
-        ls[i] = t.l;
+        try testing.expect(hueDistance(t.h, @mod(h0 + turn, 360)) < 12);
+        try testing.expect(t.c >= invented_c_min - 0.01 and t.c <= invented_c_max + 0.01);
     }
-    // Shades, not one colour four times.
-    try testing.expect(@abs(ls[0] - ls[1]) > 0.05);
+}
+
+test "a picture with four unlike colours has none invented" {
+    const img = makeImage(120, 80, rainbow);
+    const r = derive(&img, 120, 80).?;
+    try testing.expectEqual([4]bool{ false, false, false, false }, r.invented);
+}
+
+test "a grey image keeps shades of grey: there is no hue to turn" {
+    const img = makeImage(120, 80, greys);
+    const r = derive(&img, 120, 80).?;
+    try testing.expectEqual([4]bool{ false, false, false, false }, r.invented);
+    for (0..4) |i| try testing.expect(traceLch(&r, i).c < 0.02);
+}
+
+test "an invented hue keeps clear of the picture's other colours" {
+    // Red (hue 25) and a yellow about 60 degrees on from it: the first turn is taken, so
+    // the invented ones are at -60 and 180.
+    const f = struct {
+        fn f(x: usize, _: usize) [3]u8 {
+            return if (x < 70) .{ 200, 60, 60 } else .{ 170, 140, 30 };
+        }
+    }.f;
+    const img = makeImage(120, 80, f);
+    const r = derive(&img, 120, 80).?;
+    const h0 = traceLch(&r, 0).h;
+    const h1 = traceLch(&r, 1).h;
+    try testing.expect(hueDistance(h1, @mod(h0 + 60, 360)) < invented_clear);
+    try testing.expectEqual([4]bool{ false, false, true, true }, r.invented);
+    try testing.expect(hueDistance(traceLch(&r, 2).h, @mod(h0 - 60, 360)) < 12);
+    try testing.expect(hueDistance(traceLch(&r, 3).h, @mod(h0 + 180, 360)) < 12);
+    for (2..4) |i| try testing.expect(hueDistance(traceLch(&r, i).h, h1) >= invented_clear - 5);
+}
+
+test "shades of one colour are the same colour; a cream and a gold, or two hues, are not" {
+    try testing.expect(sameColour(lchToLab(0.7, 0.046, 80), lchToLab(0.6, 0.079, 80)));
+    try testing.expect(!sameColour(lchToLab(0.9, 0.09, 91), lchToLab(0.7, 0.143, 80)));
+    try testing.expect(!sameColour(lchToLab(0.6, 0.11, 26), lchToLab(0.6, 0.09, 46)));
+    try testing.expect(sameColour(lchToLab(0.6, 0.005, 10), lchToLab(0.8, 0.008, 200)));
 }
 
 test "the alarm and warning take the hues the image does not use" {
@@ -1049,41 +1139,42 @@ test "the alarm and warning take the hues the image does not use" {
     try testing.expect(hueDistance(r.alarm_hues[0], r.alarm_hues[1]) >= 60);
 }
 
-fn magentaTraces(r: *const Result) usize {
+/// How many trace colours are the picture's own red (hue about 33).
+fn redTraces(r: *const Result) usize {
     var n: usize = 0;
     for (0..4) |i| {
-        if (hueDistance(traceLch(r, i).h, 328) < 15) n += 1;
+        if (!r.invented[i] and hueDistance(traceLch(r, i).h, 33) < 15) n += 1;
     }
     return n;
 }
 
 test "a speck of colour is no trace colour and moves no alarm; a small part of the picture does both" {
-    // Blue and gold: the warning comes at 357 degrees, near magenta (328).
+    // Blue and gold: the warning comes at 27 degrees, a red.
     const plain2 = makeImage(120, 80, twoHues);
     const base = derive(&plain2, 120, 80).?;
-    try testing.expect(hueDistance(base.alarm_hues[1], 328) < 40);
-    try testing.expectEqual(0, magentaTraces(&base));
-    // Magenta on 12 of 9600 pixels, an eighth of a percent: nothing changes.
+    try testing.expect(hueDistance(base.alarm_hues[1], 33) < 40);
+    try testing.expectEqual(0, redTraces(&base));
+    // Red on 12 of 9600 pixels, an eighth of a percent: nothing changes.
     const speck = struct {
         fn f(x: usize, y: usize) [3]u8 {
-            return if (x < 4 and y < 3) .{ 200, 60, 200 } else twoHues(x, y);
+            return if (x < 4 and y < 3) .{ 210, 70, 50 } else twoHues(x, y);
         }
     }.f;
     const img = makeImage(120, 80, speck);
     const r = derive(&img, 120, 80).?;
     try testing.expectEqual(base.alarm_hues, r.alarm_hues);
-    try testing.expectEqual(0, magentaTraces(&r));
-    // On 1% of it: it is a trace colour, and the warning keeps off it.
+    try testing.expectEqual(0, redTraces(&r));
+    // On 1% of it: it is a trace colour, and the alarm and the warning keep off it.
     const part = struct {
         fn f(x: usize, y: usize) [3]u8 {
-            return if (x < 12 and y < 8) .{ 200, 60, 200 } else twoHues(x, y);
+            return if (x < 12 and y < 8) .{ 210, 70, 50 } else twoHues(x, y);
         }
     }.f;
     const img2 = makeImage(120, 80, part);
     const r2 = derive(&img2, 120, 80).?;
-    try testing.expectEqual(1, magentaTraces(&r2));
-    try testing.expect(hueDistance(r2.alarm_hues[0], 328) >= 40);
-    try testing.expect(hueDistance(r2.alarm_hues[1], 328) >= 40);
+    try testing.expectEqual(1, redTraces(&r2));
+    try testing.expect(hueDistance(r2.alarm_hues[0], 33) >= 40);
+    try testing.expect(hueDistance(r2.alarm_hues[1], 33) >= 40);
 }
 
 test "a grey image keeps a red alarm and an amber warning" {

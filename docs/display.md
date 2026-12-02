@@ -120,9 +120,15 @@ percent) is not a colour of the picture. Neighbours need only differ a little; g
 Each is lightened as far as it must be to contrast with the background by 4.5 (WCAG
 ratio), and a greyish one is drawn more colourful than it is in the picture (by 1.6, to a
 moderate chroma at most; a vivid one as it is): a photograph is greyer in its pixels than
-to the eye, and thin lines on a dark ground show less colour still. No hue is invented: a
-picture with fewer distinct colours gives lighter and darker shades of the ones it has, so
-a monotonous picture gives a monotonous display (pick another). Transparent pixels (an
+to the eye, and thin lines on a dark ground show less colour still. Where the picture
+has too few colours for four (a choice would be one more shade of a colour chosen
+already: the same hue within 15 degrees and little difference in colourfulness), the
+trace colour is of a hue the picture does not have: the first trace colour's turned 60
+degrees, then 60 the other way, then to its opposite, keeping 40 degrees clear of the
+other trace colours, at the first one's colourfulness (within moderate bounds) and the
+replaced shade's lightness. So a brown picture gives brown, a sage green, a dusty rose and
+a slate blue; `--print-scheme` marks such colours. A grey picture has no hue to turn and
+gives four greys. Transparent pixels (an
 icon's corners) are left out. The accent (a button that is on, the key colour in `?`, the
 bar over the panel that input goes to) takes the first trace colour's hue; the spike tiles'
 waveforms take the first trace colour. Text is made lighter until it contrasts with the
