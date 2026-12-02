@@ -732,6 +732,10 @@ const Soak = struct {
         if (!self.reopen.due(now)) return;
         const was = self.reopen.state;
         const outcome = self.acq.reopenSource(self.acq.requested, self.layout);
+        // Opening a board takes seconds (3.2 s on the Mac, 2026-12-02): the attempt's
+        // result is dated when it is known, not when the attempt began. With the earlier
+        // time the new run seemed to have had no data for that long, and `watchQuiet`
+        // said the board had gone quiet the moment it was open again.
         if (outcome) |_| {
             self.carry();
             // The consumer's checks start again with the new run's numbering.
@@ -741,7 +745,7 @@ const Soak = struct {
             self.last_samples = 0;
             if (self.record_root) |root| self.newRecording(root);
             if (self.acq.start()) |_| {
-                self.reopen.result({}, now);
+                self.reopen.result({}, Io.Clock.awake.now(io).nanoseconds);
                 log.warn("acquisition restarted after a read error ({t}), {d} time(s) so far", .{ self.reopen.read_error.?, self.reopen.restarts });
             } else |e| {
                 // As a failed attempt; `start` stopped the source again. The recording
@@ -751,11 +755,12 @@ const Soak = struct {
                     self.closeRecording(r, "acquisition could not be started again");
                     self.rec = null;
                 }
-                self.reopen.result(e, now);
+                self.reopen.result(e, Io.Clock.awake.now(io).nanoseconds);
                 log.warn("starting acquisition again failed ({t})", .{e});
             }
         } else |e| {
-            self.reopen.result(e, now);
+            const after = Io.Clock.awake.now(io).nanoseconds;
+            self.reopen.result(e, after);
             if (e == error.BoardAbsent) {
                 if (was != .absent) log.warn("the board is gone; waiting for it", .{});
             } else if (self.reopen.state == .gave_up) {
@@ -764,7 +769,7 @@ const Soak = struct {
                 e,
                 self.reopen.nextAttempt().n,
                 self.reopen.nextAttempt().of,
-                @divTrunc(self.reopen.due_ns - now, std.time.ns_per_ms),
+                @divTrunc(self.reopen.due_ns - after, std.time.ns_per_ms),
             });
         }
     }
