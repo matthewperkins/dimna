@@ -391,6 +391,31 @@ What follows for now: the tearing figures of 2026-11-16 are those of a quiet mac
 what a Mac in ordinary use gives; waiting for the refresh (the default) held its 20 ms
 through all of this.
 
+### Steady scroll is the default on macOS too (2026-12-02)
+
+From the board on the owner's Mac (RHD2132 and RHD2216, 30 kHz), `--steady-scroll`, waiting
+for the refresh:
+
+| | fullscreen, 101 s | in a window, 136 s |
+|---|---|---|
+| seconds in which every frame moved on by 500 or 501 samples | 52 | 121 |
+| seconds with a frame skipped (a step of 600 samples or more) | 49 | 14 |
+| frames a second | 57.9 | 59.0 |
+| latency as macOS reports it, average | 22.8 ms | 33.3 ms |
+| seconds with a frame over 30 ms | 40 | 103 |
+
+The display lost no blocks in either. The owner, by eye: "scroll looks amazing", and asked
+for it as the default. So `steadyDefault` (`args.zig`) is now true on every system when
+frames are shown one a refresh, and false with `--tearing` or `--free`.
+
+What it does not cure: a frame the window server shows a refresh late. Those were many
+that day (the entry above: the machine was busy), more fullscreen than in a window, and in
+a window the frames were a whole refresh later for most of the run (38 ms, not 21 ms; a
+window is shown at once only while it is the lone front window). Not done: the same runs
+on a quiet session. Also seen and not explained: two of four simulator runs with
+`--steady-scroll` printed no per-second status line at all, one of them with every frame
+about 38 ms late; no run without it did.
+
 ## The layout aimed at
 
 Names are proposals; the step that makes each file settles its name.
