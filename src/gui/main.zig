@@ -158,7 +158,7 @@ pub fn main(init: std.process.Init) !u8 {
     // The language of every text, before any window draws.
     i18n.current = i18n.pick(args.language, init.environ_map.get("LANG") orelse "");
     // `--print-scheme`: derive and print the colours of an image, without a window or the board.
-    if (args.print_scheme.len > 0) return scheme.printCommand(io, gpa, args.print_scheme, args.swatch);
+    if (args.print_scheme.len > 0) return scheme.printCommand(io, gpa, args.print_scheme, args.swatch, args.scheme_invent);
     // No config file: one is written with every setting commented out, so that what can
     // be set is found in the file itself. Never over a file that is there.
     if (config_path.len > 0) {
@@ -176,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
             args.views_doc = vd;
         } else |_| log.warn("{s}: syntax error on line {d}; the view file is ignored", .{ views_path, toml_diag.line });
     }
+    gpu_mod.trace_reach = args.trace_reach;
     // Everything else is the display's, run where this system's windowing wants it (on
     // Linux: here, on the main thread).
     return window_mod.run(runDisplay, .{ init, &env, &args, config_path, views_path });
@@ -233,7 +234,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         var where_buf: [std.fs.max_path_bytes]u8 = undefined;
         const where = files.tildePath(&where_buf, config_path, env.home);
         if (scheme.resolvePath(&spath_buf, args.scheme_image, env.home, std.fs.path.dirname(config_path) orelse ".")) |spath| {
-            if (scheme.loadFile(io, gpa, spath, &sdiag)) |r| {
+            if (scheme.loadFile(io, gpa, spath, args.scheme_invent, &sdiag)) |r| {
                 theme.apply(r.scheme);
                 log.info("colour scheme from {s}", .{spath});
                 scheme_notice.say(.notice_colours_from, .{ .name = std.fs.path.basename(spath) }, .notice_colours_change, .{ .where = where });
@@ -248,7 +249,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // its `scheme_image`, so the three look alike. No banner: nothing was asked for.
         if (scheme.decode(@embedFile("dimna-icon.png"))) |img| {
             defer img.deinit();
-            if (scheme.derivePixels(img.rgb, img.w, img.h, 4)) |r| {
+            if (scheme.derivePixels(img.rgb, img.w, img.h, 4, args.scheme_invent)) |r| {
                 theme.apply(r.scheme);
                 log.info("colour scheme from dimna's icon (the default on macOS and Windows; scheme_image in the config file changes it)", .{});
             }
@@ -514,7 +515,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             display.adcKey(&input);
         }
         notes.handle(&input, note_stamp, recording.sessionPath());
-        // Review keys (what is left of them after a note took its own), and Shift+wheel.
+        // Review keys (what is left of them after a note took its own), and Ctrl+Shift+wheel.
         review.queueInput(display.reviewActions(&input, pl.fs));
         // Quitting (q or Esc here, Quit in the control window) asks first if the board
         // settings were changed; a second request quits.

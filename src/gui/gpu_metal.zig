@@ -70,14 +70,14 @@ pub const Target = struct {
 };
 
 /// What a panel's draw gives the trace shader (`setVertexBytes`, buffer 3): its
-/// `TraceParams`, then the four trace colours (`theme.trace`).
+/// `TraceParams`, then the eight trace colours (`theme.trace`).
 const ShaderParams = extern struct {
     params: TraceParams,
-    pal: [12]f32,
+    pal: [24]f32,
 };
 comptime {
-    // 14 words of TraceParams, then 12 of palette: the shader's `TraceParams` struct.
-    std.debug.assert(@sizeOf(TraceParams) == 14 * 4);
+    // 17 words of TraceParams, then 24 of palette: the shader's `TraceParams` struct.
+    std.debug.assert(@sizeOf(TraceParams) == 17 * 4);
     std.debug.assert(@offsetOf(ShaderParams, "pal") == @sizeOf(TraceParams));
     std.debug.assert(@sizeOf(ShaderParams) == 26 * 4);
     const info = @typeInfo(TraceParams).@"struct";
@@ -589,7 +589,7 @@ fn backgroundRgb() [3]u8 {
 }
 
 fn traceRgb(ch: usize, gain: f32) [3]u8 {
-    const c = theme.trace[ch & 3];
+    const c = theme.trace[ch & 7];
     return .{ unorm(c[0] * gain), unorm(c[1] * gain), unorm(c[2] * gain) };
 }
 

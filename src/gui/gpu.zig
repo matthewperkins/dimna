@@ -99,7 +99,21 @@ pub const TraceParams = extern struct {
     /// Buckets in the decimated ring - 1: pixel columns that hold `bucket_cols` samples or
     /// more are drawn from buckets. 0: always from samples.
     dec_mask: u32 = 0,
+    /// How many rows from its row's centre a trace may reach (`trace_reach`); the display
+    /// gives every panel the configured one.
+    reach: f32 = 1.5,
+    /// How far apart the rows are: 1, they all just fit the panel (`Panel.spacing`).
+    pitch: f32 = 1,
+    /// How far down the rows the panel is scrolled, in panel heights (`Panel.scroll`).
+    scroll: f32 = 0,
 };
+
+/// `trace_reach` where the config has none: a trace at a fine scale draws over four
+/// rows above its own and four below.
+pub const default_trace_reach = 4;
+/// How many rows from its row's centre a trace may reach before it is cut off (and, where
+/// it is wholly beyond, marked off scale). Set once at start-up, from the config.
+pub var trace_reach: f32 = default_trace_reach;
 
 /// Pixel columns per panel in `Gpu.rev_cols`: no panel is wider.
 pub const column_region = 4096;

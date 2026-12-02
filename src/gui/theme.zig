@@ -10,7 +10,7 @@
 //! startup, before any window or thread draws (a scheme taken from an image, `scheme.zig`).
 //! The alarm colours (the alarm and warning bars, REC) are themed too: a scheme gives them
 //! the hues its image uses least, so they clash with everything else. Focus, notes and the
-//! detection threshold are `const` and never change. The four trace colours are `trace`,
+//! detection threshold are `const` and never change. The eight trace colours are `trace`,
 //! which `gpu.zig` pushes to `shaders/traces.vert`. Constants that must match a value
 //! outside this file say so.
 
@@ -18,8 +18,12 @@ const std = @import("std");
 const Colour = @import("font.zig").Colour;
 const scheme_mod = @import("scheme.zig");
 
-/// The four trace colours, by channel & 3 (0..1 each).
-pub var trace: [4][3]f32 = .{ .{ 0.55, 0.85, 1.0 }, .{ 1.0, 0.82, 0.45 }, .{ 0.6, 1.0, 0.65 }, .{ 1.0, 0.6, 0.75 } };
+/// The eight trace colours, by channel & 7 (0..1 each): four colours, then a second shade
+/// of each (here darker by 0.16 in Oklab lightness), so channels four apart are told apart.
+pub var trace: [8][3]f32 = .{
+    .{ 0.55, 0.85, 1.0 },  .{ 1.0, 0.82, 0.45 },  .{ 0.6, 1.0, 0.65 },   .{ 1.0, 0.6, 0.75 },
+    .{ 0.35, 0.65, 0.79 }, .{ 0.79, 0.62, 0.24 }, .{ 0.39, 0.79, 0.45 }, .{ 0.78, 0.41, 0.56 },
+};
 
 const themed = .{
     "text_bright",
@@ -71,7 +75,7 @@ test "apply sets every themed colour and current reads them back" {
     inline for (@typeInfo(scheme_mod.Scheme).@"struct".field_names) |name| {
         // Change every field to something no default has.
         const T = @TypeOf(@field(s, name));
-        if (T == Colour) @field(s, name) = .{ 1, 2, 3, 77 } else if (T == [4]f32) @field(s, name) = .{ 0.5, 0.25, 0.125, 1 } else @field(s, name) = .{ .{ 0.1, 0.2, 0.3 }, .{ 0.4, 0.5, 0.6 }, .{ 0.7, 0.8, 0.9 }, .{ 0.15, 0.25, 0.35 } };
+        if (T == Colour) @field(s, name) = .{ 1, 2, 3, 77 } else if (T == [4]f32) @field(s, name) = .{ 0.5, 0.25, 0.125, 1 } else @field(s, name) = @splat(.{ 0.1, 0.2, 0.3 });
     }
     apply(s);
     try std.testing.expectEqualDeep(s, current());

@@ -51,8 +51,9 @@ pub const Scheme = struct {
     rule: Colour,
     heading_idle: Colour,
     heading_hover: Colour,
-    /// The four trace colours (channel & 3), as the shader takes them.
-    trace: [4][3]f32,
+    /// The eight trace colours (channel & 7), as the shader takes them: four colours,
+    /// then a second shade of each.
+    trace: [8][3]f32,
     text_warn: Colour,
     text_rec: Colour,
     alarm_bar: Colour,
@@ -424,6 +425,11 @@ fn sameColour(a: Lab, b: Lab) bool {
     return d < same_ab and hueDistance(labToLch(a).h, labToLch(b).h) < same_hue;
 }
 
+/// The second shade of a trace colour is this much lighter (Oklab L) than the first as
+/// drawn; darker by as much where the first is at `second_turn` or lighter.
+const second_step = 0.16;
+const second_turn = 0.74;
+
 /// The chroma a trace colour of chroma `c` in the picture is drawn with.
 fn lifted(c: f32) f32 {
     return @max(c, @min(c * trace_lift, trace_lift_to));
@@ -461,7 +467,7 @@ fn emptiestHue(used: []const Lch, away: ?f32) f32 {
 }
 
 /// The scheme for these clusters (heaviest first, at least one).
-pub fn assign(clusters: []const Cluster) Result {
+pub fn assign(clusters: []const Cluster, invent: bool) Result {
     var bld: Builder = .{};
     const base = labToLch(clusters[0].lab);
     const bh = base.h;
@@ -553,9 +559,10 @@ pub fn assign(clusters: []const Cluster) Result {
     }
     // A pick that is one more shade of a colour picked before it gives way to a hue the
     // picture does not have, turned from the first pick's: four browns tell four rows
-    // apart poorly. A grey picture has no hue to turn, and keeps its shades.
+    // apart poorly. A grey picture has no hue to turn, and keeps its shades; so does any
+    // picture when `invent` is off (`scheme_invent = false` in the config).
     var invented: [4]bool = @splat(false);
-    if (picks[0].c >= 0.03) {
+    if (invent and picks[0].c >= 0.03) {
         const turned_c = std.math.clamp(picks[0].c, invented_c_min, invented_c_max);
         for (1..4) |i| {
             const mine = labOf(bld.contrasting(picks[i].l, picks[i].c, picks[i].h, bg3, trace_contrast));
@@ -584,6 +591,15 @@ pub fn assign(clusters: []const Cluster) Result {
         for (0..3) |k| s.trace[i][k] = @as(f32, @floatFromInt(trace_rgb[i][k])) / 255;
     }
     s.tile_wave = .{ trace_rgb[0][0], trace_rgb[0][1], trace_rgb[0][2], 255 };
+    // A second shade of each, for channels five to eight of every eight: the same hue,
+    // clearly lighter, or darker where the first is light already. A blend of two
+    // neighbouring colours was tried instead and came out grey (2026-12-02).
+    for (picks, 0..) |p, i| {
+        const shown = labToLch(labOf(trace_rgb[i]));
+        const l = if (shown.l >= second_turn) shown.l - second_step else shown.l + second_step;
+        const second = bld.contrasting(l, p.c, p.h, bg3, trace_contrast);
+        for (0..3) |k| s.trace[4 + i][k] = @as(f32, @floatFromInt(second[k])) / 255;
+    }
 
     // Accent: the first trace colour's hue, at least a little coloured.
     const ah = picks[0].h;
@@ -633,23 +649,24 @@ pub fn assign(clusters: []const Cluster) Result {
 
 /// The scheme of an image: `rgb` is w x h pixels of three bytes. Null for an empty image.
 pub fn derive(rgb: []const u8, w: usize, h: usize) ?Result {
-    return derivePixels(rgb, w, h, 3);
+    return derivePixels(rgb, w, h, 3, true);
 }
 
 /// `derive` for `nc` bytes a pixel (3: RGB, 4: RGBA). Null for an empty or wholly
-/// transparent image.
-pub fn derivePixels(px: []const u8, w: usize, h: usize, nc: usize) ?Result {
+/// transparent image. `invent`: whether a picture with too few colours for the four
+/// trace colours gets hues it does not have (else shades of the ones it has).
+pub fn derivePixels(px: []const u8, w: usize, h: usize, nc: usize, invent: bool) ?Result {
     if (w == 0 or h == 0 or px.len < w * h * nc) return null;
     var cells: Cells = undefined;
     shrink(px, w, h, nc, &cells);
     if (cells.n == 0) return null;
-    return deriveCells(&cells);
+    return deriveCells(&cells, invent);
 }
 
-pub fn deriveCells(cells: *const Cells) Result {
+pub fn deriveCells(cells: *const Cells, invent: bool) Result {
     var cl: [k_clusters]Cluster = undefined;
     const n = cluster(cells, &cl);
-    return assign(cl[0..n]);
+    return assign(cl[0..n], invent);
 }
 
 // ---- files ----
@@ -722,10 +739,10 @@ pub fn loadImage(io: Io, gpa: std.mem.Allocator, path: []const u8, diag: *Diagno
 }
 
 /// The scheme of the image at `path` (already resolved), or null with the reason in `diag`.
-pub fn loadFile(io: Io, gpa: std.mem.Allocator, path: []const u8, diag: *Diagnostics) ?Result {
+pub fn loadFile(io: Io, gpa: std.mem.Allocator, path: []const u8, invent: bool, diag: *Diagnostics) ?Result {
     const img = loadImage(io, gpa, path, diag) orelse return null;
     defer img.deinit();
-    return derivePixels(img.rgb, img.w, img.h, 4) orelse {
+    return derivePixels(img.rgb, img.w, img.h, 4, invent) orelse {
         diag.set("scheme image '{s}': the image has no pixels (or none that are not transparent)", .{path});
         return null;
     };
@@ -801,6 +818,11 @@ pub fn describe(w: *Io.Writer, r: *const Result) !void {
         const t = traceRgb(&r.scheme, i);
         try w.print("  trace {d}           #{x:0>2}{x:0>2}{x:0>2}  contrast {d:.1}{s}\n", .{ i, t[0], t[1], t[2], contrast(t, bg), if (r.invented[i]) "  (not in the picture: it has too few colours)" else "" });
     }
+    for (4..8) |j| {
+        const i = j - 4;
+        const t = traceRgb(&r.scheme, j);
+        try w.print("  trace {d}           #{x:0>2}{x:0>2}{x:0>2}  contrast {d:.1}  (trace {d}'s second shade)\n", .{ i + 4, t[0], t[1], t[2], contrast(t, bg), i });
+    }
     const e = entries(&r.scheme);
     try w.print("contrast with the background: text_bright {d:.1}, text_dim {d:.1}, help_key {d:.1}\n", .{
         contrast(e[15].rgb, bg), contrast(e[18].rgb, bg), contrast(e[20].rgb, bg),
@@ -810,9 +832,9 @@ pub fn describe(w: *Io.Writer, r: *const Result) !void {
 }
 
 pub const swatch_w = 800;
-pub const swatch_h = 400;
+pub const swatch_h = 520;
 
-/// Draws the swatch: the background, a grid of every themed colour, and four noise traces in
+/// Draws the swatch: the background, a grid of every themed colour, and eight noise traces in
 /// the trace colours over it. `pixels` is swatch_w x swatch_h x 3.
 pub fn drawSwatch(pixels: []u8, s: *const Scheme) void {
     std.debug.assert(pixels.len == swatch_w * swatch_h * 3);
@@ -833,12 +855,12 @@ pub fn drawSwatch(pixels: []u8, s: *const Scheme) void {
             }
         };
     }
-    // Four traces, a random walk with spikes, each in its own band below the swatches.
+    // Eight traces, a random walk with spikes, each in its own band below the swatches.
     var prng = std.Random.DefaultPrng.init(0xc01);
     const rng = prng.random();
     const top = 176;
-    const band = (swatch_h - top) / 4;
-    for (0..4) |t| {
+    const band = (swatch_h - top) / 8;
+    for (0..8) |t| {
         const col = traceRgb(s, t);
         const centre: f32 = @floatFromInt(top + t * band + band / 2);
         var prev: f32 = centre;
@@ -876,7 +898,7 @@ pub fn encodePng(gpa: std.mem.Allocator, pixels: []const u8, w: usize, h: usize)
 
 /// `dimna --print-scheme IMAGE [--swatch OUT.png]`: prints the scheme and the times, writes
 /// the swatch. The exit code.
-pub fn printCommand(io: Io, gpa: std.mem.Allocator, image_path: []const u8, swatch_path: []const u8) u8 {
+pub fn printCommand(io: Io, gpa: std.mem.Allocator, image_path: []const u8, swatch_path: []const u8, invent: bool) u8 {
     var diag: Diagnostics = .{};
     const t0 = dimna.clock.nowNs();
     const img = loadImage(io, gpa, image_path, &diag) orelse {
@@ -892,7 +914,7 @@ pub fn printCommand(io: Io, gpa: std.mem.Allocator, image_path: []const u8, swat
         return 1;
     }
     const t2 = dimna.clock.nowNs();
-    const r = deriveCells(&cells);
+    const r = deriveCells(&cells, invent);
     const t3 = dimna.clock.nowNs();
 
     var buf: [8192]u8 = undefined;
@@ -975,7 +997,7 @@ fn checkGuarantees(r: Result) !void {
     try testing.expect(contrast(es[15].rgb, bg) >= 10); // text_bright
     try testing.expect(contrast(es[18].rgb, bg) >= 4.5); // text_dim
     try testing.expect(contrast(es[20].rgb, bg) >= 6); // help_key
-    for (0..4) |i| try testing.expect(contrast(traceRgb(&r.scheme, i), bg) >= trace_contrast);
+    for (0..8) |i| try testing.expect(contrast(traceRgb(&r.scheme, i), bg) >= trace_contrast);
     const white = [3]u8{ 255, 255, 255 };
     try testing.expect(contrast(white, .{ r.scheme.alarm_bar[0], r.scheme.alarm_bar[1], r.scheme.alarm_bar[2] }) >= 4.5);
     try testing.expect(contrast(white, .{ r.scheme.warning_bar[0], r.scheme.warning_bar[1], r.scheme.warning_bar[2] }) >= 4.5);
@@ -1083,6 +1105,37 @@ test "a one-colour image keeps its colour first; the other three are neighbourin
         const t = traceLch(&r, i);
         try testing.expect(hueDistance(t.h, @mod(h0 + turn, 360)) < 12);
         try testing.expect(t.c >= invented_c_min - 0.01 and t.c <= invented_c_max + 0.01);
+    }
+}
+
+test "with inventing off, a one-colour image gives shades of its colour" {
+    const img = makeImage(120, 80, plain);
+    const r = derivePixels(&img, 120, 80, 3, false).?;
+    const h0 = labToLch(r.clusters[0].lab).h;
+    try testing.expectEqual([4]bool{ false, false, false, false }, r.invented);
+    var ls: [4]f32 = undefined;
+    for (0..4) |i| {
+        const t = traceLch(&r, i);
+        try testing.expect(hueDistance(t.h, h0) < 12);
+        ls[i] = t.l;
+    }
+    // Shades, not one colour four times.
+    try testing.expect(@abs(ls[0] - ls[1]) > 0.05);
+}
+
+test "the second four trace colours are the first four's hues at another lightness: lighter, or darker where the first is light" {
+    inline for (.{ rainbow, plain, twoHues, hazyWithRed }) |f| {
+        const img = makeImage(120, 80, f);
+        const r = derive(&img, 120, 80).?;
+        for (0..4) |i| {
+            const a = traceLch(&r, i);
+            const b = traceLch(&r, i + 4);
+            if (a.c > 0.04) try testing.expect(hueDistance(a.h, b.h) < 12);
+            // Told apart: 0.1 or more of lightness (the step is 0.16; the gamut and the
+            // contrast with the background may take some of it).
+            try testing.expect(@abs(a.l - b.l) >= 0.1);
+            try testing.expect((b.l < a.l) == (a.l >= second_turn));
+        }
     }
 }
 
@@ -1240,7 +1293,7 @@ test "resolvePath expands ~/ and a relative path" {
 
 test "a missing scheme image gives no scheme and a warning that names the file" {
     var diag: Diagnostics = .{};
-    const r = loadFile(testing.io, testing.allocator, "/nonexistent-dimna-test/none.png", &diag);
+    const r = loadFile(testing.io, testing.allocator, "/nonexistent-dimna-test/none.png", true, &diag);
     try testing.expect(r == null);
     try testing.expect(std.mem.indexOf(u8, diag.message(), "/nonexistent-dimna-test/none.png") != null);
     try testing.expect(std.mem.indexOf(u8, diag.message(), "no such file") != null);
@@ -1279,5 +1332,5 @@ test "transparent pixels are left out: an icon's clear corners do not make black
     for (cells.lab[0..cells.n]) |c| try testing.expect(c[0] > 0.5); // no black cell
     // Wholly transparent: no scheme.
     const clear: [16 * 4]u8 = @splat(0);
-    try testing.expect(derivePixels(&clear, 4, 4, 4) == null);
+    try testing.expect(derivePixels(&clear, 4, 4, 4, true) == null);
 }

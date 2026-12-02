@@ -42,6 +42,13 @@
 # All panels as "scroll" (the default), "sweep" or "triggered"; a panel's own mode wins.
 #mode = "scroll"
 
+# How far a trace may go from its own row before it is cut off, in rows as far apart as
+# they are drawn (Shift+wheel moves them apart): with 4, a trace
+# at a fine scale draws over the four rows above its own and the four below. 0.5 keeps
+# every trace inside its row. A trace that is wholly beyond this is shown as a dashed line
+# at its row's edge. From 0.5 to 64.
+#trace_reach = 4
+
 # The font (a family's name, or "sans-serif") and the text's size in pixels, 6 to 64.
 # font_px is for all three windows; a window's own size wins over it.
 #font = "sans-serif"
@@ -71,6 +78,12 @@
 # To see what a picture would give without opening a window: dimna --print-scheme PICTURE
 # More: docs/display.md, "Colour scheme from a picture".
 #scheme_image = "~/Pictures/lab.jpg"
+
+# A picture with fewer than four distinct colours (a brown one, say) has the missing trace
+# colours made up: hues near its own colour and opposite it, so that rows can still be
+# told apart. With false it gives lighter and darker shades of the colours it has, and
+# nothing that is not in the picture. This also holds for the icon's colours.
+#scheme_invent = true
 
 # ---- The other windows, and sound ----
 
@@ -135,6 +148,9 @@
 # Seconds across the panel, and µV per row (V per row for aux and adc).
 #span_s = 2.0
 #scale = 400
+# How far apart the rows are: 1, they all just fit the panel; 2, twice as far, with half of
+# them in sight and the rest scrolled to. From 1 to 16. (Shift+wheel on the display.)
+#spacing = 1
 # "scroll", "sweep" or "triggered". Triggered is on a TTL input line (trigger, 1 to 8) or
 # on the spikes of one row of the panel (trigger_channel); trigger_source says which of
 # the two when both are given ("ttl" or "spikes"). It may set the ms shown before and

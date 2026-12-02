@@ -145,6 +145,8 @@ pub const Input = struct {
     num_keys: usize = 0,
     /// The left mouse button is held down (for dragging).
     left_down: bool = false,
+    /// The middle mouse button is held down (for dragging the rows of a panel).
+    middle_down: bool = false,
     /// Presses of the left, right and middle mouse buttons.
     clicks: u32 = 0,
     right_clicks: u32 = 0,

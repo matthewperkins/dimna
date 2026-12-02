@@ -4,7 +4,8 @@
 //!
 //! `--script "SECONDS:STEP;SECONDS:STEP;..."`, where STEP is one of
 //!   wheel=N, hwheel=N, cwheel=N     wheel, sideways, Ctrl+wheel (axis units, 15 = one click)
-//!   swheel=N, awheel=N              Shift+wheel (back and forth in time), Alt+wheel (time base)
+//!   rwheel=N                        Ctrl+Shift+wheel (back and forth in time: review)
+//!   swheel=N, awheel=N              Shift+wheel, Alt+wheel (time base)
 //!   pinch=F                         a pinch by that scale factor
 //!   pointer=FX,FY, panel=N          put the pointer there (fractions of the display), or on
 //!                                   panel N (1-based)
@@ -44,6 +45,11 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             // Ctrl+wheel.
             in.scroll_y += std.fmt.parseFloat(f64, what[7..]) catch 0;
             in.ctrl = true;
+        } else if (std.mem.startsWith(u8, what, "rwheel=")) {
+            // Ctrl+Shift+wheel.
+            in.scroll_y += std.fmt.parseFloat(f64, what[7..]) catch 0;
+            in.ctrl = true;
+            in.shift = true;
         } else if (std.mem.startsWith(u8, what, "swheel=") or std.mem.startsWith(u8, what, "awheel=")) {
             // Shift+wheel, Alt+wheel.
             in.scroll_y += std.fmt.parseFloat(f64, what[7..]) catch 0;

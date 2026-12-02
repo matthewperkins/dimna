@@ -209,26 +209,42 @@ pub fn showsDetectorBand(p: *const Panel, row: usize) bool {
 /// The pixel row (its top edge) of a 1 px line at `value` (in the panel's unit) on panel
 /// row `row` of `p`, drawn in `r`; null if the row is hidden. The shader puts a sample of
 /// that value at y = r.y + (k + 0.5) * R - d * R, where k is the row's place among the rows
-/// drawn, R = r.h / rows drawn and d = value / p.rowScale(row) clamped to ±1.5 rows (the
+/// drawn, R = r.h / rows drawn and d = value / p.rowScale(row) clamped to ±`trace_reach` rows (the
 /// shader's NDC centre and gain, through the viewport). The trace is ±0.75 px about that
 /// y; the pixel whose centre is nearest it is floor(y).
 pub fn levelPixelY(p: *const Panel, r: panels_mod.Rect, row: usize, value: f64) ?f32 {
     const k = p.shownIndex(row) orelse return null;
     const row_h = @as(f64, @floatFromInt(r.h)) / @as(f64, @floatFromInt(@max(p.shownRows(), 1)));
-    const d = std.math.clamp(value / p.rowScale(row), -1.5, 1.5);
-    const y = @as(f64, @floatFromInt(r.y)) + (@as(f64, @floatFromInt(k)) + 0.5) * row_h - d * row_h;
+    // In rows as far apart as they are drawn: spread out, a trace reaches as many
+    // neighbours as before.
+    const reach: f64 = gpu_mod.trace_reach * p.spacing;
+    const d = std.math.clamp(value / p.rowScale(row), -reach, reach);
+    const y = @as(f64, @floatFromInt(r.y)) + p.rowCentre(k) * @as(f64, @floatFromInt(r.h)) - d * row_h;
     return @floatCast(@floor(y));
 }
 
+/// Whether a line at pixel row `y` of panel `p`, drawn in `r`, is to be drawn: not when the
+/// rows are further apart than fit and its row is scrolled out of the panel.
+fn inSight(p: *const Panel, r: panels_mod.Rect, y: f32) bool {
+    if (p.spacing <= 1) return true;
+    return y >= @as(f32, @floatFromInt(r.y)) and y < @as(f32, @floatFromInt(r.y + r.h));
+}
+
+/// How wide the bar is that shows where a panel's rows are scrolled to, in pixels.
+const scroll_bar_px = 4;
+
 /// The inverse of `levelPixelY`: the value (in the panel's unit) at the centre of pixel row
 /// `y` on panel row `row` of `p`, drawn in `r`, so that `levelPixelY` of it is `y` again;
-/// null if the row is hidden. Beyond ±1.5 rows from the row's centre, the value there (as
+/// null if the row is hidden. Beyond ±`trace_reach` rows from the row's centre, the value there (as
 /// `levelPixelY` clamps).
 pub fn levelAtPixelY(p: *const Panel, r: panels_mod.Rect, row: usize, y: f32) ?f64 {
     const k = p.shownIndex(row) orelse return null;
     const row_h = @as(f64, @floatFromInt(r.h)) / @as(f64, @floatFromInt(@max(p.shownRows(), 1)));
-    const centre = @as(f64, @floatFromInt(r.y)) + (@as(f64, @floatFromInt(k)) + 0.5) * row_h;
-    const d = std.math.clamp((centre - (@floor(@as(f64, y)) + 0.5)) / row_h, -1.5, 1.5);
+    const centre = @as(f64, @floatFromInt(r.y)) + p.rowCentre(k) * @as(f64, @floatFromInt(r.h));
+    // In rows as far apart as they are drawn: spread out, a trace reaches as many
+    // neighbours as before.
+    const reach: f64 = gpu_mod.trace_reach * p.spacing;
+    const d = std.math.clamp((centre - (@floor(@as(f64, y)) + 0.5)) / row_h, -reach, reach);
     return d * p.rowScale(row);
 }
 
@@ -276,8 +292,10 @@ pub const KeyHelp = struct { window: enum { display, tiles }, key: i18n.Id, what
 pub const key_help = [_]KeyHelp{
     .{ .window = .display, .key = .key_wheel, .what = .help_y_scale_uv },
     .{ .window = .display, .key = .key_ctrl_wheel, .what = .help_y_scale_row },
-    .{ .window = .display, .key = .key_shift_wheel, .what = .help_back_forward_review },
-    .{ .window = .display, .key = .key_sideways_scroll, .what = .help_same_as_shift_wheel },
+    .{ .window = .display, .key = .key_shift_wheel, .what = .help_row_spacing },
+    .{ .window = .display, .key = .key_middle_drag, .what = .help_scroll_rows },
+    .{ .window = .display, .key = .key_ctrl_shift_wheel, .what = .help_back_forward_review },
+    .{ .window = .display, .key = .key_sideways_scroll, .what = .help_same_as_ctrl_shift_wheel },
     .{ .window = .display, .key = .key_alt_wheel, .what = .help_time_base_window },
     .{ .window = .display, .key = .key_touchpad_pinch, .what = .help_time_base },
     .{ .window = .display, .key = .key_minus_equals, .what = .help_y_scale },
@@ -393,6 +411,9 @@ pub const Display = struct {
     cursor: Cursor = .default,
     /// A threshold line being dragged with the left button.
     drag: ?Drag = null,
+    /// A panel's rows being dragged up and down (rows further apart than fit the panel):
+    /// with the middle button, or the left with Shift.
+    pan: ?Pan = null,
     /// The key summary is shown over the display (`?`; `?` or Esc hides it).
     help: bool = false,
     /// Per panel: the channel it triggers on (in triggered mode, on a channel) as last
@@ -657,6 +678,15 @@ pub const Display = struct {
         }
     }
 
+    const Pan = struct {
+        /// With the middle button (else the left).
+        middle: bool,
+        /// Where the pointer was last turn (a fraction of the display's height).
+        last_fy: f64,
+        /// The pointer has moved since the press: it is a drag, not a click.
+        moved: bool = false,
+    };
+
     pub fn init(set: panels_mod.Set) Display {
         return .{ .set = set, .initial = set };
     }
@@ -668,7 +698,7 @@ pub const Display = struct {
             self.pointer_fx = fx;
         }
         // A drag keeps the panel it began in.
-        if (self.drag != null) return;
+        if (self.drag != null or self.pan != null) return;
         if (self.scripted_target) |t| {
             self.target = t;
         } else if (self.set.at(fx, fy)) |t| self.target = t;
@@ -804,7 +834,7 @@ pub const Display = struct {
 
     /// Applies what the user did to the target panel. True means quit.
     pub fn applyInput(self: *Display, in_given: Input) bool {
-        if (self.drag == null) {
+        if (self.drag == null and self.pan == null) {
             if (self.scripted_target) |t| self.target = t;
         }
         var quit = false;
@@ -819,7 +849,7 @@ pub const Display = struct {
         var in = in_given;
         // A press on a threshold line, and what follows it while the button is held, are
         // the line's: no focus, no trigger moved.
-        if (self.dragInput(in)) in.clicks = 0;
+        if (self.dragInput(in)) in.clicks = 0 else self.panInput(&in);
         const p = &self.set.items[self.target];
         self.wheel(p, in);
         for (in.keys[0..in.num_keys]) |k| self.key(p, k, in.shift);
@@ -843,10 +873,60 @@ pub const Display = struct {
         return quit;
     }
 
+    /// Dragging the target panel's rows up and down, when they are further apart than fit
+    /// it: the middle button held, or the left with Shift. The rows follow the pointer.
+    /// What the drag takes is removed from `in`: its press focuses nothing and moves no
+    /// trigger, and the wheel (which is the middle button on most mice) does nothing
+    /// while it is held. A middle press let go without moving is a middle click, which
+    /// clears the focus as before.
+    fn panInput(self: *Display, in: *Input) void {
+        if (self.pan) |*pan| {
+            const held = if (pan.middle) in.middle_down else in.left_down;
+            if (held) {
+                const p = &self.set.items[self.target];
+                const height: f64 = @floatFromInt(@max(self.size[1], 1));
+                const body = p.place.h - @as(f64, @floatFromInt(p.headerPx(self.line_h))) / height;
+                const dy = self.pointer_fy - pan.last_fy;
+                if (dy != 0 and body > 0) {
+                    p.scrollBy(-dy / body);
+                    pan.moved = true;
+                }
+                pan.last_fy = self.pointer_fy;
+                self.cursor = .grabbing;
+            } else {
+                if (pan.middle and !pan.moved) self.setFocus(null);
+                self.pan = null;
+            }
+            in.clicks = 0;
+            in.middle_clicks = 0;
+            in.scroll_x = 0;
+            in.scroll_y = 0;
+            return;
+        }
+        if (in.middle_clicks > 0 and in.middle_down) {
+            self.pan = .{ .middle = true, .last_fy = self.pointer_fy };
+            in.middle_clicks = 0;
+        } else if (in.clicks > 0 and in.left_down and in.shift and !in.ctrl and !in.alt) {
+            self.pan = .{ .middle = false, .last_fy = self.pointer_fy };
+            in.clicks = 0;
+        }
+        if (self.pan != null) self.cursor = .grabbing;
+    }
+
+    /// Where the pointer is on panel `p`'s rows: panel heights down from their top.
+    fn pointerOnRows(self: *const Display, p: *const Panel) f64 {
+        const height: f64 = @floatFromInt(@max(self.size[1], 1));
+        const header = @as(f64, @floatFromInt(p.headerPx(self.line_h))) / height;
+        const body = p.place.h - header;
+        if (body <= 0) return 0.5;
+        return std.math.clamp((self.pointer_fy - p.place.y - header) / body, 0, 1);
+    }
+
     /// The wheel, pinch and `[` `]` on panel `p` (the target): the wheel its scale (Ctrl: the
     /// row under the pointer alone), Alt+wheel its time base (in triggered mode, the window
-    /// around the trigger), as pinch and the keys do. Shift+wheel and a scroll that is
-    /// mostly sideways move through time instead (`reviewScroll`).
+    /// around the trigger), as pinch and the keys do. Ctrl+Shift+wheel and a scroll that is
+    /// mostly sideways move through time instead (`reviewScroll`); Shift+wheel moves the rows
+    /// apart (`Panel.spread`).
     fn wheel(self: *Display, p: *Panel, in: Input) void {
         // One wheel click (about 15 units) changes a scale by 15 %.
         const per_unit = 0.0093;
@@ -857,6 +937,9 @@ pub const Display = struct {
                 if (self.rowAtPointer(p)) |row| p.scaleRow(row, @exp(sy * per_unit));
             } else p.scale *= @exp(sy * per_unit);
         }
+        // Shift+wheel: the rows further apart or closer together, about the pointer, the
+        // way the plain wheel makes traces larger.
+        if (sy != 0 and in.shift and !in.ctrl and !in.alt) p.spread(@exp(-sy * per_unit), self.pointerOnRows(p));
         var zoom: f64 = 1;
         if (in.alt) zoom *= @exp((in.scroll_x + sy) * per_unit);
         // Fingers apart = zoom in = less time across the panel.
@@ -979,16 +1062,17 @@ pub const Display = struct {
         return out;
     }
 
-    /// Shift+wheel, or a scroll that is mostly sideways (without Alt): samples to move the
+    /// Ctrl+Shift+wheel, or a scroll that is mostly sideways (with no modifier): samples to move the
     /// review position by (negative: back), a tenth of the target panel's time base per
     /// wheel click of 15 axis units (proportionally for a touchpad). Wheel up and scrolling
     /// left go back. A triggered panel's step is that of the longest panel that is not
     /// triggered (as `ReviewSession.step` takes its keys' steps).
     pub fn reviewScroll(self: *const Display, in: *const Input, fs: f64) i64 {
         if (in.alt or self.set.len == 0) return 0;
-        const amount = if (in.shift)
+        // Shift alone is not review's (it was until 0.4.1).
+        const amount = if (in.shift and in.ctrl)
             in.scroll_x + in.scroll_y
-        else if (@abs(in.scroll_x) > @abs(in.scroll_y)) in.scroll_x else 0;
+        else if (!in.shift and !in.ctrl and @abs(in.scroll_x) > @abs(in.scroll_y)) in.scroll_x else 0;
         if (amount == 0) return 0;
         const tp = &self.set.items[@min(self.scripted_target orelse self.target, self.set.len - 1)];
         var window_s: f64 = if (tp.mode != .triggered) tp.span_s else 0;
@@ -1071,10 +1155,10 @@ pub const Display = struct {
     pub fn panelLines(self: *const Display, p: *const Panel, r: panels_mod.Rect) ThresholdLines {
         var out: ThresholdLines = .{};
         if (p.mode == .triggered) if (p.triggerChannel()) |ch| if (self.thresholdUv(ch)) |uv| {
-            if (levelPixelY(p, r, p.trigger.row, uv)) |y| {
+            if (levelPixelY(p, r, p.trigger.row, uv)) |y| if (inSight(p, r, y)) {
                 out.items[out.len] = .{ .ch = ch, .row = p.trigger.row, .y = y, .dashed = true };
                 out.len += 1;
-            }
+            };
         };
         const row = self.focusedRow(p) orelse return out;
         const ch = self.focus.?;
@@ -1082,6 +1166,7 @@ pub const Display = struct {
         const uv = self.thresholdUv(ch) orelse return out;
         if (!showsDetectorBand(p, row)) return out;
         const y = levelPixelY(p, r, row, uv) orelse return out;
+        if (!inSight(p, r, y)) return out;
         out.items[out.len] = .{ .ch = ch, .row = row, .y = y, .dashed = false };
         out.len += 1;
         return out;
@@ -1169,6 +1254,20 @@ pub const Display = struct {
         }
         if (p.mode == .triggered) timeAxis(o, p, r);
         self.rowLabels(o, p, body, scene.layout);
+        scrollBar(o, p, body);
+    }
+
+    /// Rows further apart than fit the panel: a bar down its right edge, as long as the
+    /// part of the rows in sight and placed where that part is.
+    fn scrollBar(o: *Output, p: *const Panel, r: panels_mod.Rect) void {
+        if (p.spacing <= 1) return;
+        const h: f32 = @floatFromInt(r.h);
+        const x = @as(f32, @floatFromInt(r.x + r.w)) - scroll_bar_px;
+        const y: f32 = @floatFromInt(r.y);
+        o.batch.rect(x, y, scroll_bar_px, h, theme.rule);
+        const len = @max(@round(h / @as(f32, @floatCast(p.spacing))), 4);
+        const at = @round(@as(f32, @floatCast(p.scroll / p.spacing)) * h);
+        o.batch.rect(x, y + @min(at, h - len), scroll_bar_px, len, theme.text_dim);
     }
 
     /// One draw per sweep of a triggered panel, oldest first and dimmest, the newest on
@@ -1286,7 +1385,7 @@ pub const Display = struct {
         const clear_of_title: f32 = if (p.mode == .triggered) py - 1e6 else py + 6 + line_h + 3;
         const shown = p.shownRows();
         if (shown == 0) return;
-        const row_h = @as(f32, @floatFromInt(r.h)) / @as(f32, @floatFromInt(shown));
+        const row_h = @as(f32, @floatFromInt(r.h)) / @as(f32, @floatFromInt(shown)) * @as(f32, @floatCast(p.spacing));
         const step: u32 = @max(1, @as(u32, @intFromFloat(@ceil((line_h + 3) / row_h))));
         var k: u32 = 0;
         while (k < shown) : (k += 1) {
@@ -1304,8 +1403,11 @@ pub const Display = struct {
                 } else false;
                 if (crowded) continue;
             }
-            const y = py + (@as(f32, @floatFromInt(k)) + 0.5) * row_h - 0.5 * line_h;
+            const y = py + @as(f32, @floatCast(p.rowCentre(k))) * @as(f32, @floatFromInt(r.h)) - 0.5 * line_h;
             if (p.kind != .ttl and y < clear_of_title) continue;
+            // Scrolled out of the panel (rows further apart than fit): not labelled.
+            const mid = y + 0.5 * line_h;
+            if (mid < py or mid > py + @as(f32, @floatFromInt(r.h))) continue;
             var name_buf: [16]u8 = undefined;
             var label_buf: [24]u8 = undefined;
             // The focused row is amber; a row listened to has a note before its label.
@@ -1447,6 +1549,9 @@ fn traceParams(p: *const Panel, i: usize, r: panels_mod.Rect, t: PanelTime, surf
         .half_px = 1.5 / @as(f32, @floatFromInt(r.h)),
         .phase = @floatCast(t.phase),
         .gain_base = @intCast(i * gpu_mod.max_rows),
+        .reach = gpu_mod.trace_reach,
+        .pitch = @floatCast(p.spacing),
+        .scroll = @floatCast(p.scroll),
     };
 }
 
@@ -2169,10 +2274,11 @@ const frame_states = [_][]const u8{
     "thinned labels: the focused row and the rows listened to are labelled all the same",
     "dragging the focused row's line: drawn at the value dragged to",
     "the trigger row in focus: one line, dashed, in the threshold's colour",
-    "review entered by Shift+wheel: three clicks back over Port A (5 s): 1.5 s behind",
+    "review entered by Ctrl+Shift+wheel: three clicks back over Port A (5 s): 1.5 s behind",
     "the key summary (?), in the fixed-width font",
     "the key summary (?), without a fixed-width font",
     "review from the file: Port A from the overview's pixel columns, Port B's not there yet",
+    "rows three times as far apart, scrolled to the middle: labels and the line of rows in sight, the bar",
 };
 
 /// Puts state `k` of `frame_states` into `st`.
@@ -2203,6 +2309,14 @@ fn frameState(st: *FrameState, k: usize) void {
             reviewState(st, 5);
             st.review.?.columns = 0b11;
             st.review.?.columns_ready = 0b01;
+        },
+        31 => {
+            // As state 15 (the focused row 5's line), with the rows three times as far
+            // apart and scrolled one panel height down: the rows labelled 13 to 22 in
+            // sight, so row 5's label and line are not drawn.
+            focusLineState(st, 15);
+            st.display.set.items[0].spread(3, 0);
+            st.display.set.items[0].scrollBy(1);
         },
         else => unreachable,
     }
@@ -2404,10 +2518,10 @@ fn focusPanel() Panel {
 fn focusLineState(st: *FrameState, k: usize) void {
     var a = focusPanel();
     if (k == 23) {
-        // 50 µV/row, -120 µV: 2.4 rows below the centre, clamped to 1.5. Rows of
-        // R = 700 / 32 = 21.875 px; row 5's centre at 5.5 R = 120.3125; the line at
-        // 120.3125 + 1.5 R = 153.125, the pixel row 153.
-        a.scale = 50;
+        // 20 µV/row, -120 µV: 6 rows below the centre, clamped to 4 (`trace_reach`).
+        // Rows of R = 700 / 32 = 21.875 px; row 5's centre at 5.5 R = 120.3125; the line
+        // at 120.3125 + 4 R = 207.8125, the pixel row 207.
+        a.scale = 20;
     } else {
         // Row 2 hidden: 31 rows of R = 700 / 31 = 22.5806 px, row 5 the 5th drawn (k = 4),
         // its centre at 4.5 R = 101.6129. Its own scale 2 x 400 = 800 µV/row; -50 µV is
@@ -2521,7 +2635,7 @@ fn triggerFocusState(st: *FrameState) void {
     st.feed(2, true);
 }
 
-/// The panels of the review states, live, and then three clicks of Shift+wheel up over Port
+/// The panels of the review states, live, and then three clicks of Ctrl+Shift+wheel up over Port
 /// A (time base 5 s: 0.5 s a click) through `reviewActions` and `ReviewSession` (frozen:
 /// no recording): 45000 samples behind the newest.
 fn scrolledReviewState(st: *FrameState) void {
@@ -2531,7 +2645,7 @@ fn scrolledReviewState(st: *FrameState) void {
     gpu.hist_cap = st.hist_cap;
     const layout = frameLayout();
     var review: session.ReviewSession = .{};
-    review.queueInput(st.display.reviewActions(&.{ .scroll_y = -45, .shift = true }, frame_fs));
+    review.queueInput(st.display.reviewActions(&.{ .scroll_y = -45, .ctrl = true, .shift = true }, frame_fs));
     _ = review.step(.{
         .gpa = testing.allocator,
         .gpu = &gpu,
@@ -2668,9 +2782,10 @@ fn shaderPixelY(p: *const Panel, r: panels_mod.Rect, row: usize, value: f64) f32
     const k: f32 = @floatFromInt(p.shownIndex(row).?);
     const lsb: f32 = @floatCast(value / p.unitsPerLsb());
     const row_h = 2.0 / @as(f32, @floatFromInt(params.rows));
-    const centre = -1.0 + (k + 0.5) * row_h;
+    const centre = -1.0 + (k + 0.5) * row_h * params.pitch - 2.0 * params.scroll;
     const per_row = params.lsb_per_row * gains[@intFromFloat(k)];
-    const y = centre - std.math.clamp(lsb / per_row, -1.5, 1.5) * row_h;
+    const reach = params.reach * params.pitch;
+    const y = centre - std.math.clamp(lsb / per_row, -reach, reach) * row_h;
     return @as(f32, @floatFromInt(r.y)) + (y + 1) / 2 * @as(f32, @floatFromInt(r.h));
 }
 
@@ -2684,7 +2799,7 @@ test "the threshold line is on the pixel row where the shader draws a sample of 
         .{ .state = 20, .panel = 1, .row = 2, .uv = -80, .want = 476 },
         .{ .state = 22, .panel = 0, .row = 5, .uv = -50, .want = 144 },
         .{ .state = 22, .panel = 1, .row = 5, .uv = -50, .want = 123 },
-        .{ .state = 23, .panel = 0, .row = 5, .uv = -120, .want = 153 },
+        .{ .state = 23, .panel = 0, .row = 5, .uv = -120, .want = 207 },
     };
     const st = try testing.allocator.create(FrameState);
     defer testing.allocator.destroy(st);
@@ -2833,14 +2948,20 @@ test "the key summary agrees with the usage text on the display's keys" {
     }
 }
 
-test "script steps: swheel, awheel and l" {
+test "script steps: rwheel, swheel, awheel and l" {
     const runScript = @import("script.zig").runScript;
     var d = clickDisplay(5);
     var pos: usize = 0;
     var in: Input = .{};
-    runScript("0:swheel=-15", &pos, 0, &in, &d);
-    try testing.expect(in.shift and !in.alt and in.scroll_y == -15);
+    runScript("0:rwheel=-15", &pos, 0, &in, &d);
+    try testing.expect(in.shift and in.ctrl and !in.alt and in.scroll_y == -15);
     try testing.expectEqual(-6000, d.reviewActions(&in, frame_fs).scroll);
+    // Shift alone is not review's.
+    pos = 0;
+    in = .{};
+    runScript("0:swheel=-15", &pos, 0, &in, &d);
+    try testing.expect(in.shift and !in.ctrl and !in.alt and in.scroll_y == -15);
+    try testing.expectEqual(0, d.reviewActions(&in, frame_fs).scroll);
     pos = 0;
     in = .{};
     runScript("0:awheel=30;0:l", &pos, 0, &in, &d);
@@ -3225,9 +3346,10 @@ test "the value at a pixel row and the pixel row of a value round-trip" {
     for ([_][2]u32{ .{ 1000, 700 }, .{ 320, 180 }, .{ 1920, 1080 }, .{ 777, 333 } }) |size| {
         const r = a.pixelRect(size[0], size[1]);
         for ([_]usize{ 0, 5, 6, 31 }) |row| {
-            const top = levelPixelY(&a, r, row, a.rowScale(row) * 1.5).?;
-            const bottom = levelPixelY(&a, r, row, -a.rowScale(row) * 1.5).?;
-            // Every pixel row within ±1.5 rows: its value is drawn on that row again.
+            const reach: f64 = gpu_mod.trace_reach;
+            const top = levelPixelY(&a, r, row, a.rowScale(row) * reach).?;
+            const bottom = levelPixelY(&a, r, row, -a.rowScale(row) * reach).?;
+            // Every pixel row within the reach: its value is drawn on that row again.
             var y = top;
             while (y <= bottom) : (y += 1) {
                 const v = levelAtPixelY(&a, r, row, y).?;
@@ -3240,8 +3362,8 @@ test "the value at a pixel row and the pixel row of a value round-trip" {
                 const half_px = 0.5 * a.rowScale(row) / (@as(f64, @floatFromInt(r.h)) / 31.0);
                 try testing.expect(@abs(back - v) <= half_px + 1e-9);
             }
-            // Beyond ±1.5 rows: the value at the clamp.
-            try testing.expectEqual(1.5 * a.rowScale(row), levelAtPixelY(&a, r, row, top - 30).?);
+            // Beyond the reach: the value at the clamp.
+            try testing.expectEqual(reach * a.rowScale(row), levelAtPixelY(&a, r, row, top - 30).?);
         }
         // A hidden row has neither.
         try testing.expectEqual(null, levelAtPixelY(&a, r, 2, 100));
@@ -3339,18 +3461,19 @@ test "dragging a threshold line: fixed at the value under the pointer, the sign 
     try testing.expect(d.thresholds.fixed_uv[9] > 0);
     try testing.expectEqual(205, levelPixelY(p, r, 9, d.thresholds.fixed_uv[9]).?);
     // Through the focused row's line and beyond the panel's other rows: still channel 9's
-    // drag, clamped at 1.5 rows.
-    pointerAt(&d, 600, 120);
+    // drag, clamped at 4 rows (`trace_reach`): 4 x 400 µV.
+    pointerAt(&d, 600, 60);
     _ = d.applyInput(.{ .left_down = true, .clicks = 1 });
-    try testing.expectEqual(600, d.thresholds.fixed_uv[9]);
+    try testing.expectEqual(1600, d.thresholds.fixed_uv[9]);
     try testing.expectEqual(0, d.target);
     try testing.expect(d.focus.? == 5 and p.trigger.row == 9);
-    // Released: the drag ends, the threshold stays; the line is at the clamp (175), and the
-    // pointer over it is a hand.
+    // Released: the drag ends, the threshold stays; the line is at the clamp (4 rows up
+    // from row 9's centre at 207.8: 120), and the pointer over it is a hand.
     _ = d.applyInput(.{});
     try testing.expectEqual(null, d.drag);
-    try testing.expectEqual(600, d.thresholds.fixed_uv[9]);
-    pointerAt(&d, 250, 175);
+    try testing.expectEqual(1600, d.thresholds.fixed_uv[9]);
+    try testing.expectEqual(120, levelPixelY(p, r, 9, d.thresholds.fixed_uv[9]).?);
+    pointerAt(&d, 250, 120);
     _ = d.applyInput(.{});
     try testing.expectEqual(Cursor.grab, d.cursor);
     // The focused row's line: a press there does not move the trigger to row 5.
@@ -3472,14 +3595,14 @@ test "the wheel: plain the Y scale, Alt the time base, Shift and sideways move t
     _ = d.applyInput(.{ .scroll_y = -15, .alt = true });
     try testing.expectApproxEqRel(pre / grow, p.trigger.pre_ms, 1e-9);
     p.mode = .scroll;
-    // Shift: neither the scale nor the time base, but a tenth of the 2 s time base per
+    // Ctrl+Shift: neither the scale nor the time base, but a tenth of the 2 s time base per
     // click: 6000 samples, back for wheel up; proportionally for less.
-    _ = d.applyInput(.{ .scroll_y = -15, .shift = true });
+    _ = d.applyInput(.{ .scroll_y = -15, .ctrl = true, .shift = true });
     try testing.expectApproxEqRel(400 * grow, p.scale, 1e-9);
     try testing.expectApproxEqRel(2, p.span_s, 1e-9);
-    try testing.expectEqual(-6000, d.reviewScroll(&.{ .scroll_y = -15, .shift = true }, frame_fs));
-    try testing.expectEqual(12000, d.reviewScroll(&.{ .scroll_y = 30, .shift = true }, frame_fs));
-    try testing.expectEqual(-1000, d.reviewScroll(&.{ .scroll_x = -2.5, .shift = true }, frame_fs));
+    try testing.expectEqual(-6000, d.reviewScroll(&.{ .scroll_y = -15, .ctrl = true, .shift = true }, frame_fs));
+    try testing.expectEqual(12000, d.reviewScroll(&.{ .scroll_y = 30, .ctrl = true, .shift = true }, frame_fs));
+    try testing.expectEqual(-1000, d.reviewScroll(&.{ .scroll_x = -2.5, .ctrl = true, .shift = true }, frame_fs));
     // Sideways, mostly: the same, and no scale; mostly vertical: the scale, no review.
     try testing.expectEqual(-3000, d.reviewScroll(&.{ .scroll_x = -7.5, .scroll_y = 1 }, frame_fs));
     _ = d.applyInput(.{ .scroll_x = -7.5, .scroll_y = 1 });
@@ -3489,7 +3612,7 @@ test "the wheel: plain the Y scale, Alt the time base, Shift and sideways move t
     // lengthened to 5 s).
     p.mode = .triggered;
     d.set.items[1].span_s = 5;
-    try testing.expectEqual(-15000, d.reviewScroll(&.{ .scroll_y = -15, .shift = true }, frame_fs));
+    try testing.expectEqual(-15000, d.reviewScroll(&.{ .scroll_y = -15, .ctrl = true, .shift = true }, frame_fs));
 }
 
 test "review by the wheel: back from live enters, forward to the live edge leaves; l and the keys" {
@@ -3518,11 +3641,11 @@ test "review by the wheel: back from live enters, forward to the live edge leave
     };
     // Forward while live: nothing; not even entering and leaving again (which, while
     // recording, would open the review reader on the file): the position is untouched.
-    Step.run(&review, &d, .{ .scroll_y = 15, .shift = true }, &gpu, &layout, newest);
+    Step.run(&review, &d, .{ .scroll_y = 15, .ctrl = true, .shift = true }, &gpu, &layout, newest);
     try testing.expect(!review.active);
     try testing.expectEqual(0, review.view_end);
     // Back two clicks: in review, 12000 samples (0.4 s) behind.
-    Step.run(&review, &d, .{ .scroll_y = -30, .shift = true }, &gpu, &layout, newest);
+    Step.run(&review, &d, .{ .scroll_y = -30, .ctrl = true, .shift = true }, &gpu, &layout, newest);
     try testing.expect(review.active);
     try testing.expectEqual(newest - 12000, review.view(newest, frame_fs).?.end);
     // Sideways forward one click: 6000 behind; still in review.
@@ -3531,15 +3654,15 @@ test "review by the wheel: back from live enters, forward to the live edge leave
     // Time passes (a frozen view stays where it is), forward a click: 3000 behind the
     // newest sample now, not yet live.
     newest += 3000;
-    Step.run(&review, &d, .{ .scroll_y = 15, .shift = true }, &gpu, &layout, newest);
+    Step.run(&review, &d, .{ .scroll_y = 15, .ctrl = true, .shift = true }, &gpu, &layout, newest);
     try testing.expect(review.active);
     try testing.expectEqual(newest - 3000, review.view(newest, frame_fs).?.end);
     // Forward to the live edge (past it, here): out of review.
-    Step.run(&review, &d, .{ .scroll_y = 15, .shift = true }, &gpu, &layout, newest);
+    Step.run(&review, &d, .{ .scroll_y = 15, .ctrl = true, .shift = true }, &gpu, &layout, newest);
     try testing.expect(!review.active);
     try testing.expectEqual(null, review.view(newest, frame_fs));
     // In again, then l: live.
-    Step.run(&review, &d, .{ .scroll_y = -15, .shift = true }, &gpu, &layout, newest);
+    Step.run(&review, &d, .{ .scroll_y = -15, .ctrl = true, .shift = true }, &gpu, &layout, newest);
     try testing.expect(review.active);
     Step.run(&review, &d, keyInput('l'), &gpu, &layout, newest);
     try testing.expect(!review.active);
@@ -3896,4 +4019,125 @@ test "over the warning-coloured filter text, a tip says why; not when the pointe
     const beside = try frameText(testing.allocator, st);
     defer testing.allocator.free(beside);
     try testing.expect(std.mem.indexOf(u8, beside, tip) == null);
+}
+
+test "Shift+wheel moves the rows apart about the pointer; the traces are no larger" {
+    var d = clickDisplay(16);
+    d.size = .{ 1000, 640 };
+    const p = &d.set.items[0];
+    // The pointer on row 16's centre, 16.5 / 32 down the panel.
+    const scale = p.scale;
+    const r = p.pixelRect(1000, 640);
+    try testing.expectEqual(330, levelPixelY(p, r, 16, 0).?);
+    // Wheel up (negative), as the plain wheel makes traces larger: further apart, by 15 %
+    // a click; row 16 stays under the pointer, and the scale is as it was.
+    _ = d.applyInput(.{ .scroll_y = -15, .shift = true });
+    try testing.expectApproxEqRel(@exp(15.0 * 0.0093), p.spacing, 1e-9);
+    try testing.expectEqual(scale, p.scale);
+    try testing.expectEqual(330, levelPixelY(p, r, 16, 0).?);
+    try testing.expectEqual(16, d.rowAtPointer(p).?);
+    // A value one row's worth up is as many pixels up as before: 20 px (640 / 32).
+    try testing.expectEqual(310, levelPixelY(p, r, 16, p.scale).?);
+    // Neighbouring rows are further off: 20 px x 1.1497 = 22.99, the pixel row 352.
+    try testing.expectEqual(352, levelPixelY(p, r, 17, 0).?);
+    // A trace may go four rows from its own as the rows are now: 4 x 22.99 px = 91.97 up
+    // from 330, the pixel row 238; beyond that it is clamped there. (At the spacing the
+    // rows began with it would have stopped 80 px up.)
+    try testing.expectEqual(250, levelPixelY(p, r, 16, 4 * p.scale).?);
+    try testing.expectEqual(238, levelPixelY(p, r, 16, 4.6 * p.scale).?);
+    try testing.expectEqual(238, levelPixelY(p, r, 16, 9 * p.scale).?);
+    try testing.expectEqual(@as(f32, 238), @floor(shaderPixelY(p, r, 16, 9 * p.scale)));
+    // And the shader draws them there, scrolled or not.
+    for ([_]f64{ 0, 0.05 }) |by| {
+        p.scrollBy(by);
+        for ([_]usize{ 3, 16, 17, 30 }) |row| {
+            try testing.expectEqual(levelPixelY(p, r, row, 0.3 * p.scale).?, @floor(shaderPixelY(p, r, row, 0.3 * p.scale)));
+        }
+    }
+    p.scrollBy(-0.05);
+    // The other way: back together, no closer than they all fit.
+    _ = d.applyInput(.{ .scroll_y = 150, .shift = true });
+    try testing.expectEqual(1, p.spacing);
+    try testing.expectEqual(0, p.scroll);
+    // Not review's, nor the scale's or the time base's.
+    try testing.expectEqual(0, d.reviewScroll(&.{ .scroll_y = -15, .shift = true }, frame_fs));
+    try testing.expectEqual(scale, p.scale);
+    // `r` puts the rows back as the config has them.
+    _ = d.applyInput(.{ .scroll_y = -150, .shift = true });
+    try testing.expect(p.spacing > 3);
+    _ = d.applyInput(typedInput("r", "r", false));
+    try testing.expectEqual(1, p.spacing);
+}
+
+test "the rows are dragged with the middle button or Shift and the left; a middle click still clears the focus" {
+    var d = clickDisplay(16);
+    d.size = .{ 1000, 640 };
+    const p = &d.set.items[0];
+    p.spread(2, 0);
+    d.focus = 3;
+    // Middle pressed on row 8 (of the 16 in sight) and held: nothing yet, the focus stays.
+    d.pointAt(0.25, 0.5);
+    try testing.expectEqual(8, d.rowAtPointer(p).?);
+    _ = d.applyInput(.{ .middle_clicks = 1, .middle_down = true });
+    try testing.expectEqual(3, d.focus.?);
+    try testing.expectEqual(Cursor.grabbing, d.cursor);
+    // Dragged up a quarter of the panel: the rows follow, row 8 still under the pointer.
+    d.pointAt(0.25, 0.25);
+    _ = d.applyInput(.{ .middle_down = true });
+    try testing.expectApproxEqAbs(0.25, p.scroll, 1e-12);
+    try testing.expectEqual(8, d.rowAtPointer(p).?);
+    // The wheel does nothing while the button is held (it is the wheel that is pressed).
+    const scale = p.scale;
+    _ = d.applyInput(.{ .middle_down = true, .scroll_y = -30 });
+    try testing.expectEqual(scale, p.scale);
+    // Over the other panel: still this panel's drag.
+    d.pointAt(0.75, 0.125);
+    _ = d.applyInput(.{ .middle_down = true });
+    try testing.expectEqual(0, d.target);
+    try testing.expectApproxEqAbs(0.375, p.scroll, 1e-12);
+    // Let go: it was a drag, so the focus is not cleared.
+    _ = d.applyInput(.{});
+    try testing.expectEqual(null, d.pan);
+    try testing.expectEqual(3, d.focus.?);
+    // Shift and the left button: the same, and the press focuses no channel.
+    d.pointAt(0.25, 0.5);
+    _ = d.applyInput(.{ .clicks = 1, .left_down = true, .shift = true });
+    try testing.expectEqual(3, d.focus.?);
+    d.pointAt(0.25, 0.75);
+    _ = d.applyInput(.{ .left_down = true, .shift = true });
+    try testing.expectApproxEqAbs(0.125, p.scroll, 1e-12);
+    // No further than the first row at the top.
+    d.pointAt(0.25, 1.0);
+    _ = d.applyInput(.{ .left_down = true, .shift = true });
+    try testing.expectEqual(0, p.scroll);
+    _ = d.applyInput(.{});
+    try testing.expectEqual(3, d.focus.?);
+    // The left button without Shift is a click on a row, as ever.
+    d.pointAt(0.25, 0.5);
+    _ = d.applyInput(.{ .clicks = 1, .left_down = true });
+    try testing.expectEqual(8, d.focus.?);
+    _ = d.applyInput(.{});
+    // Middle pressed and let go where it was, over two turns or within one: a click.
+    _ = d.applyInput(.{ .middle_clicks = 1, .middle_down = true });
+    try testing.expectEqual(8, d.focus.?);
+    _ = d.applyInput(.{});
+    try testing.expectEqual(null, d.focus);
+    d.focus = 4;
+    _ = d.applyInput(.{ .middle_clicks = 1 });
+    try testing.expectEqual(null, d.focus);
+}
+
+test "rows further apart than fit: a row scrolled out of the panel has no threshold line; the bar shows the part in sight" {
+    var d = lineDisplay();
+    const p = &d.set.items[0];
+    const r = p.pixelRect(1000, 700);
+    try testing.expectEqual(2, d.panelLines(p, r).len);
+    // Four times as far apart, from the top: rows 0 to 7 in sight; the trigger's row 9 is not.
+    p.spread(4, 0);
+    const lines = d.panelLines(p, r);
+    try testing.expectEqual(1, lines.len);
+    try testing.expectEqual(5, lines.items[0].ch);
+    // Scrolled to the end: neither row 5 nor row 9.
+    p.scrollBy(3);
+    try testing.expectEqual(0, d.panelLines(p, r).len);
 }

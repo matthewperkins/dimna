@@ -124,6 +124,7 @@ pub fn run(comptime body: anytype, args: anytype) @TypeOf(@call(.auto, body, arg
 /// What is not an event but a state: as of the newest event.
 pub const State = struct {
     left_down: bool = false,
+    middle_down: bool = false,
     shift: bool = false,
     ctrl: bool = false,
     alt: bool = false,
@@ -250,11 +251,16 @@ pub fn merge(p: *Pending, s: *State, ev: *const c.DimnaAwEvent) void {
                 s.left_down = true;
             },
             1 => p.right_clicks += 1,
-            2 => p.middle_clicks += 1,
+            2 => {
+                p.middle_clicks += 1;
+                s.middle_down = true;
+            },
             else => {},
         },
-        c.DIMNA_AW_BUTTON_UP => if (ev.code == 0) {
-            s.left_down = false;
+        c.DIMNA_AW_BUTTON_UP => switch (ev.code) {
+            0 => s.left_down = false,
+            2 => s.middle_down = false,
+            else => {},
         },
         c.DIMNA_AW_MOTION, c.DIMNA_AW_ENTER => {
             const px = toPixels(ev.x, ev.y, ev.height_pt, ev.scale);
@@ -265,6 +271,7 @@ pub fn merge(p: *Pending, s: *State, ev: *const c.DimnaAwEvent) void {
         c.DIMNA_AW_LEAVE => {
             s.pointer_inside = false;
             s.left_down = false;
+            s.middle_down = false;
         },
         c.DIMNA_AW_SCROLL => if (ev.flags & c.DIMNA_AW_MOMENTUM == 0) {
             const precise = ev.flags & c.DIMNA_AW_PRECISE != 0;
@@ -532,6 +539,7 @@ pub const Window = struct {
         }
         if (p.has_state) {
             in.left_down = p.state.left_down;
+            in.middle_down = p.state.middle_down;
             in.shift = p.state.shift;
             in.ctrl = p.state.ctrl;
             in.alt = p.state.alt;

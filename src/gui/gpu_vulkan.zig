@@ -193,14 +193,29 @@ pub const Target = if (windows)
 else
     struct { display: *anyopaque, surface: *anyopaque };
 
-/// The trace colours (`theme.trace`, 12 floats) follow `TraceParams` in the push constants.
+/// The trace colours (`theme.trace`) follow `TraceParams` in the push constants, a word
+/// each (red in the low byte, then green, then blue): as floats the eight would not fit
+/// in the 128 bytes every Vulkan device allows.
 const Palette = extern struct {
-    trace: [4][3]f32,
+    trace: [8]u32,
 
     fn now() Palette {
-        return .{ .trace = theme.trace };
+        var p: Palette = undefined;
+        for (theme.trace, 0..) |c, i| p.trace[i] = packRgb(c);
+        return p;
     }
 };
+
+fn packRgb(c: [3]f32) u32 {
+    var v: u32 = 0;
+    for (c, 0..) |x, k| v |= @as(u32, @intFromFloat(@round(std.math.clamp(x, 0, 1) * 255))) << @intCast(8 * k);
+    return v;
+}
+
+test "packRgb: red in the low byte, each channel rounded to a byte" {
+    try std.testing.expectEqual(0x00ff8000, packRgb(.{ 0, 0.5, 1 }));
+    try std.testing.expectEqual(0x000000ff, packRgb(.{ 1.2, -1, 0 }));
+}
 const palette_bytes = @sizeOf(Palette);
 comptime {
     std.debug.assert(@sizeOf(TraceParams) + palette_bytes <= 128);

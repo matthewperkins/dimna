@@ -34,7 +34,10 @@ struct TraceParams {
     uint gain_base;    // where the panel's row factors start in `gains`
     uint dec_mask;     // buckets in `dec` - 1; 0: draw from samples whatever the time base;
                        // all ones: `dec` holds one word per pixel column, from `newest` on
-    float pal[12];     // the four trace colours (rgb each), by channel & 3: `theme.trace`
+    float reach;       // rows from its centre a trace may reach before it is cut off
+    float pitch;       // how far apart the rows are: 1, they all just fit the panel
+    float scroll;      // how far down the rows the panel is scrolled, in panel heights
+    float pal[24];     // the eight trace colours (rgb each), by channel & 7: `theme.trace`
 };
 
 // Pixel columns that hold this many samples or more are drawn from buckets: 4 to some
@@ -134,17 +137,21 @@ vertex TraceOut trace_vertex(
     }
 
     float row_h = 2.0 / float(p.rows);
-    float centre = -1.0 + (float(row) + 0.5) * row_h;
-    // Positive is up; a trace may reach 1.5 rows from its centre before it is clipped.
+    // A row is `row_h` high whatever the pitch: traces are no larger for being further apart.
+    float centre = -1.0 + (float(row) + 0.5) * row_h * p.pitch - 2.0 * p.scroll;
+    // Positive is up; a trace may reach `reach` rows from its centre before it is clipped:
+    // rows as far apart as they are drawn, so with rows spread out it reaches as many
+    // neighbours as before.
     float per_row = p.lsb_per_row * gains[p.gain_base + min(row, 255u)];
-    float lo = clamp(mn / per_row, -1.5, 1.5);
-    float hi = clamp(mx / per_row, -1.5, 1.5);
+    float reach = p.reach * p.pitch;
+    float lo = clamp(mn / per_row, -reach, reach);
+    float hi = clamp(mx / per_row, -reach, reach);
     float y = top ? centre - hi * row_h - p.half_px : centre - lo * row_h + p.half_px;
-    // Off scale: the whole column lies beyond what is drawn (1.5 rows from the centre).
+    // Off scale: the whole column lies beyond what is drawn (`reach` rows from the centre).
     // Instead of a flat line far from its row, a dashed line near the row's own upper or
     // lower edge says which way the signal has gone.
-    bool above = mn / per_row > 1.5;
-    bool below = mx / per_row < -1.5;
+    bool above = mn / per_row > reach;
+    bool below = mx / per_row < -reach;
     bool off_scale = above || below;
     if (off_scale) {
         float edge = centre + (above ? -0.42 : 0.42) * row_h;
@@ -156,7 +163,7 @@ vertex TraceOut trace_vertex(
     TraceOut out;
     // Vulkan's y down turned into Metal's y up.
     out.position = float4(x, -y, 0.0, 1.0);
-    uint pi = (ch & 3u) * 3u;
+    uint pi = (ch & 7u) * 3u;
     out.colour = float3(p.pal[pi], p.pal[pi + 1u], p.pal[pi + 2u]) * p.gain;
     return out;
 }
