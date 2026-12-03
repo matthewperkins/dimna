@@ -1006,6 +1006,41 @@ fn blocks(s: i64, _: usize) i16 {
     return @intCast((@mod(b * 37, 11) - 5) * 60);
 }
 
+/// Different at every sample, with spikes at odd places: a sample left out or taken twice
+/// from a neighbouring column changes a column's minimum or maximum.
+fn rough(s: i64, _: usize) i16 {
+    const h: u32 = @truncate(@as(u64, @bitCast(s)) *% 2654435761);
+    if (h >> 27 == 3) return if (h & 1 == 0) 900 else -900;
+    return @intCast(@as(i32, @intCast((h >> 8) % 401)) - 200);
+}
+
+test "metal: whole buckets with the samples at a column's ends light the same pixels as every sample" {
+    var p = try Probe.init(64, 100);
+    defer p.deinit();
+    // Bucket boundaries at the newest sample, 7 past one, and 1 before one; 40 and 61.5
+    // samples a column (under `bucket_cols`: read by buckets inside and samples outside).
+    inline for (.{ 65536, 65543, 70015 }) |newest| {
+        try p.gpu.createHistory(1, 8192, 8192, 1 << 16);
+        try writeAll(&p.gpu, newest - 8192, 8192, rough);
+        inline for (.{ 64 * 40, 64 * 61.5 }) |span| {
+            var d = panelOf(&p, 1, newest, span);
+            d.params.lsb_per_row = 2000;
+            // Every sample.
+            try p.render(&.{d}, &.{}, &.{});
+            const every = try testing.allocator.dupe(u8, p.px);
+            defer testing.allocator.free(every);
+            // Buckets offered.
+            d.params.dec_mask = @intCast(p.gpu.dec.cap - 1);
+            try p.render(&.{d}, &.{}, &.{});
+            try testing.expectEqualSlices(u8, every, p.px);
+            // And something was drawn.
+            var drawn = false;
+            for (every) |b| drawn = drawn or b != every[0];
+            try testing.expect(drawn);
+        }
+    }
+}
+
 test "metal: samples, buckets and review columns of the same data light the same pixels" {
     var p = try Probe.init(64, 100);
     defer p.deinit();

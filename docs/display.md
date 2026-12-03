@@ -358,7 +358,12 @@ origin.
 The time base goes up to 30 s in both modes. A panel whose pixel columns hold 64 samples or
 more (about 4 s across the full width of a 1920-pixel monitor) is drawn from a second,
 decimated history: the minimum and maximum of every 16 samples (`src/decimate.zig`), so a
-long time base costs the graphics card no more than a short one. Changing a display filter
+long time base costs the graphics card no more than a short one. Columns that hold 32 to
+64 samples take the whole buckets inside them from that history too and only the samples
+before the first and after the last one by one: the same picture, in about a quarter of
+the reads (128 rows across 1920 pixels at 2 s: 0.60 ms a frame on the rig's card against
+1.36 ms, and 1.08 ms against 4.12 ms with the samples in host memory; measured off-screen
+on 2026-12-02). Changing a display filter
 at a long time base makes the whole stretch again; at a 30 s sweep (a minute of signal) the
 picture stands still for most of a second while it does. Recording is not affected.
 
