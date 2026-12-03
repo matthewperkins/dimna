@@ -94,7 +94,7 @@ When `settings_changed` is true, `[settings]` does not hold for the whole record
 the counts against `events.tsv`. An interrupted recording has no `[final]`; the reader still
 warns from `events.tsv`.
 
-What wrote the recording: `software = "dimna 0.5.2"`, the version in `build.zig.zon`,
+What wrote the recording: `software = "dimna 0.5.3"`, the version in `build.zig.zon`,
 and beside it `software_commit`: the git commit the program was built from, 40 hex
 digits, with `-dirty` after them when a tracked file differed from that commit at build
 time. The key is left out, never guessed, when the build could not know the commit (no
