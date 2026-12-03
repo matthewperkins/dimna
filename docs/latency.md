@@ -31,6 +31,39 @@ Wayland's presentation feedback.
   with one frame a refresh the bottom of the screen is a refresh staler than the top. It
   may tear.
 
+## Why a frame tears, and what it costs not to
+
+At 60 Hz one refresh is 16.67 ms. The card's output sends the picture to the monitor one
+line at a time, top to bottom, and then pauses before the first line of the next refresh
+(vertical blanking: 0.67 ms with the standard timing for 1080p at 60 Hz, where 1125
+line-times are sent and 1080 carry picture; the rig's monitor's own timing was not read).
+
+A frame is never partly drawn. The card finishes each one off-screen, and showing it
+means switching which finished picture the output reads from. A tear is that switch
+made while the output is part of the way down the screen: the lines above it came from
+the frame before, the lines below from the new one, and where the traces have moved
+between the two there is a step.
+
+- **Held for the pause.** Ordinarily a finished frame is held and the switch is made in
+  the pause, so it never tears. The pause is then a deadline and not a target: a frame
+  that is late waits a whole refresh. A compositor adds its own refresh to that (20.2 ms
+  on the rig).
+- **Switched at once.** The switch lands wherever the output is. With a new frame every
+  3 ms (`--tearing`) there are several lines and they move; with one frame a refresh
+  (the `immediate` rule, below) the switch lands at the same height every time and one
+  line stands there.
+- **Aimed at the pause.** A program that knew when the pause is could hand its frame
+  over so that the switch falls inside it, and show at once without a visible line.
+  dimna cannot on the rig: the times the compositor reports for frames shown at once are
+  those of dimna's own switches, and the kernel's two requests for a refresh's time are
+  refused by NVIDIA's driver (open module 620.70.06). The card's time for a frame also
+  varies by about as much as the pause is long.
+
+Even a frame that does not tear takes 16 ms to send, so its last line is on screen 16 ms
+after its first. At 60 Hz it is one or the other: no tear and a refresh or more of
+latency, or a few ms and a line. A quicker monitor makes both smaller (a refresh is
+4.2 ms at 240 Hz).
+
 ## What the compositor must allow (Hyprland)
 
 Hyprland shows frames at once only when all of these hold (`hyprctl monitors` shows
