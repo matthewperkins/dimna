@@ -17,22 +17,21 @@ const mac_control_font_px = 24;
 /// macOS waits for the refresh by default (the owner's choice by eye, 2026-11-16: about 20
 /// ms behind, but the scroll is even on a 60 Hz screen); `--tearing` is the quick mode.
 ///
-/// Windows has two ways and no others (`windowsModes`), the owner's choice by eye on the
-/// tower, 2026-11-30:
+/// Windows has two ways and no others (`windowsModes`):
 ///
-/// - by default each frame is shown at once and drawn as samples arrive (`tearing`, as
-///   `--tearing` gives elsewhere): the quick one, and even there, in a window and
-///   fullscreen, also with the machine busy;
-/// - `--no-tearing` (`tearing = false`, or `--present fifo`) queues one frame a refresh
-///   (present mode `fifo`): the smoothest, later by a refresh or two (not measured).
+/// - by default one frame a refresh is queued (present mode `fifo`), with the steady
+///   scroll: the smoothest, later by a refresh or two (not measured). The owner's choice
+///   by eye on the tower, 2026-12-03; until then the other was the default;
+/// - `--tearing` (`tearing = true`, or `--present immediate`) shows each frame at once,
+///   drawn as samples arrive: the quick one, and even there, in a window and fullscreen,
+///   also with the machine busy.
 ///
 /// Frames aimed at the refresh and shown as soon as they can be (`mailbox`, Linux's way)
 /// were uneven there whatever the refresh times were taken from: Windows tells a Vulkan
 /// swapchain nothing of when a frame was shown, so the pacer cannot correct itself.
-const tearing_default = builtin.os.tag == .windows;
 const present_default: gpu_mod.PresentMode = switch (builtin.os.tag) {
     .macos => .fifo,
-    .windows => .immediate,
+    .windows => .fifo,
     else => .auto,
 };
 
@@ -61,7 +60,7 @@ pub const Args = struct {
     margin_ms: f64 = -1,
     script: []const u8 = "",
     monitor: []const u8 = "",
-    tearing: bool = tearing_default,
+    tearing: bool = false,
     /// An image the GUI's colours are taken from (`scheme_image` in the config; "" = the
     /// built-in colours). Not resolved: see `scheme.resolvePath`.
     scheme_image: []const u8 = "",
@@ -157,8 +156,8 @@ pub const usage =
     \\                      config, scheme_invent)
     \\  --tearing           show each frame at once, mid-scan (lowest latency; implies
     \\                      --present immediate and --free 2; see docs/latency.md)
-    \\  --no-tearing        Windows, where showing frames at once is the default: queue
-    \\                      one frame a refresh instead (smoothest, a refresh or two later)
+    \\  --no-tearing        one frame a refresh (the default; it undoes tearing = true
+    \\                      in the config)
     \\  --free MS           draw whenever new samples have arrived, at most every MS ms
     \\  --steady-scroll     scroll evenly: the right edge follows the clock, about 2 ms
     \\                      behind the newest sample, not each block's arrival (the
@@ -290,8 +289,8 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.scheme_invent = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "tearing") and e.value == .boolean) {
             a.tearing = e.value.boolean;
-            // Off where it is the default (Windows): the present mode that goes with it too.
-            if (a.tearing) a.present = .immediate else if (tearing_default) a.present = .fifo;
+            // Windows has one present mode for each (`windowsModes`).
+            if (a.tearing) a.present = .immediate else if (builtin.os.tag == .windows) a.present = .fifo;
         } else log.warn("config line {d}: unknown key '{s}' or wrong type", .{ e.line, e.key });
     }
 }
@@ -339,7 +338,7 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
         } else if (std.mem.eql(u8, arg, "--no-invent")) {
             a.scheme_invent = false;
         } else if (std.mem.eql(u8, arg, "--no-tearing")) {
-            // Where tearing is the default (Windows): frames aimed at the refresh instead.
+            // The default everywhere; it undoes `tearing = true` in the config.
             a.tearing = false;
             if (a.present == .immediate) a.present = if (builtin.os.tag == .windows) .fifo else .auto;
         } else if (std.mem.eql(u8, arg, "--tearing")) {
@@ -431,24 +430,25 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     return a;
 }
 
-/// The two ways Windows has (see `tearing_default`), from what was asked for: `fifo` asked
-/// for is the smooth one whatever `tearing` says; otherwise `tearing` decides, and the
-/// present mode follows it.
+/// The two ways Windows has (see `present_default`), from what was asked for: `fifo` asked
+/// for is the smooth one whatever `tearing` says, and `immediate` asked for the quick one;
+/// otherwise `tearing` decides, and the present mode follows it.
 fn windowsModes(tearing: bool, present: gpu_mod.PresentMode) struct { tearing: bool, present: gpu_mod.PresentMode } {
-    if (present == .fifo or !tearing) return .{ .tearing = false, .present = .fifo };
-    return .{ .tearing = true, .present = .immediate };
+    if (present != .fifo and (tearing or present == .immediate)) return .{ .tearing = true, .present = .immediate };
+    return .{ .tearing = false, .present = .fifo };
 }
 
 test "Windows' two ways of showing frames: at once, or queued one a refresh" {
     const T = @TypeOf(windowsModes(true, .auto));
     const at_once: T = .{ .tearing = true, .present = .immediate };
     const queued: T = .{ .tearing = false, .present = .fifo };
-    // The default, and --tearing.
-    try std.testing.expectEqual(at_once, windowsModes(true, .immediate));
-    // --no-tearing, tearing = false in the config.
+    // The default, --no-tearing, tearing = false in the config.
     try std.testing.expectEqual(queued, windowsModes(false, .fifo));
-    try std.testing.expectEqual(queued, windowsModes(false, .immediate));
-    // --present fifo alone.
+    // --tearing, tearing = true in the config.
+    try std.testing.expectEqual(at_once, windowsModes(true, .immediate));
+    // --present immediate alone.
+    try std.testing.expectEqual(at_once, windowsModes(false, .immediate));
+    // --present fifo after tearing was asked for.
     try std.testing.expectEqual(queued, windowsModes(true, .fifo));
     // The modes not offered fall to one of the two, by `tearing`.
     try std.testing.expectEqual(at_once, windowsModes(true, .mailbox));
@@ -555,10 +555,11 @@ test "steady_scroll: what the config or the command line says wins over the defa
     defer arena.deinit();
     var diag: dimna.toml.Diagnostics = .{};
     const none: dimna.toml.Document = .{ .entries = &.{} };
-    // Nothing said: on where frames come one a refresh by default (Linux, macOS), off where
-    // they are shown at once (Windows). Never with --free or --tearing.
+    // Nothing said: frames come one a refresh on every system, with the steady scroll.
+    // Never with --free or --tearing.
     try std.testing.expectEqual(null, (try parseArgs(&.{"dimna"}, none)).steady_asked);
-    try std.testing.expectEqual(builtin.os.tag != .windows, (try parseArgs(&.{"dimna"}, none)).steady_scroll);
+    try std.testing.expect((try parseArgs(&.{"dimna"}, none)).steady_scroll);
+    try std.testing.expect(!(try parseArgs(&.{"dimna"}, none)).tearing);
     try std.testing.expect(!(try parseArgs(&.{ "dimna", "--no-tearing", "--free", "2" }, none)).steady_scroll);
     try std.testing.expect(!(try parseArgs(&.{ "dimna", "--tearing" }, none)).steady_scroll);
     try std.testing.expect((try parseArgs(&.{ "dimna", "--no-tearing" }, none)).steady_scroll);

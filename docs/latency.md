@@ -20,12 +20,12 @@ Wayland's presentation feedback.
 
 ## Two ways of showing frames
 
-- **One a refresh** (the default on Linux and macOS; `--no-tearing` on Windows). Each
+- **One a refresh** (the default). Each
   frame is drawn a margin before the next refresh, predicted from the times earlier
   frames were shown. With the steady scroll (the default in this mode) the right edge
   follows the clock, about 2 ms behind the newest sample, so the traces move by the same
   amount every frame.
-- **At once** (`--tearing`, `tearing = true`; the default on Windows). A frame is drawn
+- **At once** (`--tearing`, `tearing = true`). A frame is drawn
   whenever new samples have arrived, at most every 2 ms (`--free MS`), and shown mid-scan.
   A new frame is on screen about every 3 ms, so every scan line is at most a few ms old;
   with one frame a refresh the bottom of the screen is a refresh staler than the top. It

@@ -13,8 +13,8 @@ three. What differs is what draws, sounds and talks to the board:
 | the board's USB | WinUSB with dimna's own USB code where FTDI's D3XX driver is 1.4 or newer (the Open Ephys GUI 1.1.0 installs it); FTDI's library with the older driver | IOKit; no driver, no rule, no permission asked | the kernel's usbfs; a udev rule gives access |
 | text | DirectWrite | Core Text | fontconfig and FreeType; HarfBuzz and FriBidi, if installed, for Persian |
 | how to get it | a zip | `dimna.app` (ad-hoc signed, not notarized) | `.deb`, `.rpm`, tarballs |
-| frames, by default | shown at once, drawn as samples arrive; `--no-tearing` queues one a refresh, with an even scroll | one a refresh, an even scroll; `--tearing` shows them at once | one a refresh, an even scroll; `--tearing` shows them at once |
-| sample to screen | 3.6 ms shown at once, 5.2 ms with `--no-tearing`: the program's own estimates, not measurements | about 20 ms by default; 6 to 7 ms with `--tearing`, fullscreen, on a 60 Hz screen | 1.6 to 2.6 ms with `--tearing`, fullscreen under Hyprland; 3 to 5 ms one frame a refresh where the compositor shows a fullscreen window's frames at once; about 20 ms in a composited window |
+| frames, by default | one a refresh, queued, an even scroll; `--tearing` shows them at once, drawn as samples arrive | one a refresh, an even scroll; `--tearing` shows them at once | one a refresh, an even scroll; `--tearing` shows them at once |
+| sample to screen | not measured. By default a frame is handed over about 5 ms after its samples and shown a refresh or two after that; with `--tearing` the program's estimate is 3.6 ms | about 20 ms by default; 6 to 7 ms with `--tearing`, fullscreen, on a 60 Hz screen | 1.6 to 2.6 ms with `--tearing`, fullscreen under Hyprland; 3 to 5 ms one frame a refresh where the compositor shows a fullscreen window's frames at once; about 20 ms in a composited window |
 | a block's delivery from the board | 0.70 ms on average | 0.73 ms on average | 0.76 ms on average |
 
 Every system is quickest fullscreen on a monitor of its own (`monitor` in the config, or

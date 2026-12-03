@@ -517,6 +517,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             newest = blk.first_sample + @as(i64, @intCast(blk.len));
             newest_acquired_ns = blk.acquired_ns;
         }
+        // When the ring was last emptied: the board's silence is judged at this moment
+        // (`session.Alarms.stalledSeconds`), not after whatever this turn does next.
+        const drained_ns = nowNs();
 
         var input = win.takeInput();
         if (args.script.len > 0) runScript(args.script, &script_pos, @as(f64, @floatFromInt(nowNs() - t_start)) / 1e9, &input, display);
@@ -850,7 +853,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // The board: how long since the newest block came in (blocks drained above), and
         // whether acquisition has ended on an error.
         const ended: ?anyerror = if (acq.done.load(.acquire)) reopen.read_error orelse (acq.failure orelse error.AcquisitionEnded) else null;
-        const stalled_s: f64 = if (ended != null) 0 else @as(f64, @floatFromInt(nowNs() - @max(newest_acquired_ns, acq_since_ns))) / 1e9;
+        const stalled_s: f64 = if (ended != null) 0 else session.Alarms.stalledSeconds(drained_ns, newest_acquired_ns, acq_since_ns);
         if (stalled_s >= session.Alarms.stall_s and !quiet) {
             quiet = true;
             quiet_spells += 1;

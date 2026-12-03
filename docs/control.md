@@ -154,7 +154,9 @@ own rate, or the rate the layout writes at, whichever is fastest (so there is a 
 the first look), counting the last 10 GB as full (btrfs can refuse writes for want of
 metadata space before its free space reaches 0). Under 2 hours an amber bar says how long
 and how many GB are left; a red alarm, until acknowledged, under 2 hours, and again under
-1 hour, 30 minutes, 5 minutes and 1 minute. On btrfs the free space moves only when a
+1 hour, 30 minutes, 5 minutes and 1 minute. Acknowledging puts the amber bar away too,
+until the next of those is passed or the next recording starts; the line under Record
+goes on showing the time left. On btrfs the free space moves only when a
 transaction commits (every 120 s with `commit=120`), which is why the window is 5 minutes
 and the recorder's rate is the floor.
 

@@ -39,8 +39,9 @@ start):
 - **Config and recordings.** The config file is `%APPDATA%\dimna\config.toml` (dimna
   writes one with every setting commented out the first time), and recordings go to
   `dimna-recordings` in your user folder unless it says otherwise.
-- **Frames.** By default frames are shown at once (the quickest; it may tear);
-  `--no-tearing` queues one frame a refresh and scrolls evenly.
+- **Frames.** By default one frame a refresh is queued and the traces scroll evenly, a
+  refresh or two behind the signal (not measured). `--tearing`, or `tearing = true` in
+  the config, shows each frame at once: the quickest, and it may tear.
 
 How far Windows has been tried, and the record of the port, are in
 [plans/windows-port.md](plans/windows-port.md).

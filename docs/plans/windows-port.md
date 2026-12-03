@@ -833,3 +833,9 @@ recording and put back about 25 s later.
 
 Not tried: the board's power switched off with the cable in; the cable pulled with
 nothing recording; a second pull within the minute.
+
+**The default on Windows is the queued mode (2026-12-03, the owner's choice by eye at the
+tower):** one frame a refresh (`fifo`) with the steady scroll, as `--no-tearing` gave.
+Showing frames at once, the default since 2026-11-30, is `--tearing` (or `tearing = true`,
+or `--present immediate`). The latency read-out in the default is still the time of
+handing over, a refresh or two short of the screen.

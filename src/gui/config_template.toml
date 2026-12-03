@@ -24,7 +24,7 @@
 
 # How frames reach the screen. true: each frame at once, drawn as samples arrive (the
 # quickest; it may tear). false: frames wait for the screen's refresh (smoother, later).
-# The default is false on Linux and macOS and true on Windows.
+# The default is false.
 #tearing = false
 
 # How long before each refresh a frame is drawn, in ms. Not set: dimna finds it.

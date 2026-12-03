@@ -341,6 +341,9 @@ pub const Alarms = struct {
     /// The disk filling: the lowest threshold (`disk_alarm_s`) already raised as an alarm
     /// and acknowledged; it is raised again only below the next.
     disk_seen: usize = 0,
+    /// The warning that the disk is filling was put away by an acknowledgement; it is
+    /// shown again when the next threshold is passed, and in the next recording.
+    disk_warning_hidden: bool = false,
 
     /// Time left on the disk below which there is an alarm (each once, until acknowledged);
     /// below `disk_warn_s` a warning.
@@ -399,6 +402,16 @@ pub const Alarms = struct {
     /// raises no error of its own).
     pub const stall_s = 0.5;
 
+    /// How long the board had sent nothing when the display last emptied the ring
+    /// (`drained_ns`): since the newest block's arrival, or since acquisition (re)started
+    /// if that is later. It is counted to that moment and not to the present, because the
+    /// display's thread may be held up after it (making a recording's folder on a disk
+    /// that has to spin up took 0.47 s on Windows), and blocks that came in meanwhile are
+    /// in the ring, unseen until the next turn: that is not the board's silence.
+    pub fn stalledSeconds(drained_ns: i128, newest_block_ns: i128, since_ns: i128) f64 {
+        return @as(f64, @floatFromInt(drained_ns - @max(newest_block_ns, since_ns))) / 1e9;
+    }
+
     /// Writes the alarm and warning texts into `status`. `behind_s`: how far the recorder
     /// is behind acquisition, if recording. `acknowledged` is cleared when it was set.
     /// True if either text's presence changed.
@@ -416,7 +429,11 @@ pub const Alarms = struct {
             self.setting_failed = null;
             self.disk_seen = disk_level;
             self.ended_seen = board.ended != null;
+            self.disk_warning_hidden = true;
         }
+        // The warning is back with each threshold passed, with room made, and when no
+        // recording runs (so that the next one shows it).
+        if (disk_level > self.disk_seen or disk_level == 0) self.disk_warning_hidden = false;
         // Running again: the next time it ends is a new alarm.
         if (board.ended == null) self.ended_seen = false;
         // The disk got more room (files deleted, cameras stopped): alarm again next time.
@@ -491,7 +508,7 @@ pub const Alarms = struct {
                 i18n.print(&ww, .warn_disk_behind, .{ .behind = behind }) catch {};
             }
         }
-        if (disk) |d| if (d.seconds < disk_warn_s) {
+        if (disk) |d| if (d.seconds < disk_warn_s and !self.disk_warning_hidden) {
             ww.writeAll(if (ww.buffered().len > 0) "   |   " else "") catch {};
             i18n.print(&ww, .warn_disk_full_in, .{
                 .left = fmtLeft(d.seconds),
@@ -1032,7 +1049,7 @@ pub fn carryOver(new: *panels_mod.Set, old: *const panels_mod.Set) void {
     }
 }
 
-test "disk alarms: a warning under 2 h; an alarm under 2 h, 1 h, 30 min, 5 min and 1 min, each until acknowledged" {
+test "disk alarms: a warning under 2 h; an alarm under 2 h, 1 h, 30 min, 5 min and 1 min; both until acknowledged, and back at the next" {
     var a: Alarms = .{};
     var st: display_mod.Status = .{};
     var ack = false;
@@ -1043,19 +1060,20 @@ test "disk alarms: a warning under 2 h; an alarm under 2 h, 1 h, 30 min, 5 min a
     }.f;
     _ = a.update(&st, .{}, .{}, null, at(3 * 3600), &ack);
     try std.testing.expectEqual(@as(usize, 0), st.alarm_len + st.warning_len);
-    // Under 2 h: the alarm and the warning; acknowledged, the warning stays.
+    // Under 2 h: the alarm and the warning; acknowledged, both go.
     _ = a.update(&st, .{}, .{}, null, at(110 * 60), &ack);
     try std.testing.expectEqualStrings("THE DISK IS FULL IN about 1 h 50 min", st.alarm());
     try std.testing.expectEqualStrings("the disk is full in about 1 h 50 min (20.0 GB left)", st.warning());
     ack = true;
     _ = a.update(&st, .{}, .{}, null, at(110 * 60), &ack);
-    try std.testing.expectEqual(@as(usize, 0), st.alarm_len);
-    try std.testing.expect(st.warning_len > 0);
-    // Raised again only below the next: 1 h, then 30 min, 5 min, 1 min.
+    try std.testing.expectEqual(@as(usize, 0), st.alarm_len + st.warning_len);
+    // Raised again only below the next: 1 h, then 30 min, 5 min, 1 min; and the warning
+    // stays away until then.
     _ = a.update(&st, .{}, .{}, null, at(61 * 60), &ack);
-    try std.testing.expectEqual(@as(usize, 0), st.alarm_len);
+    try std.testing.expectEqual(@as(usize, 0), st.alarm_len + st.warning_len);
     _ = a.update(&st, .{}, .{}, null, at(50 * 60), &ack);
     try std.testing.expectEqualStrings("THE DISK IS FULL IN about 50 min", st.alarm());
+    try std.testing.expectEqualStrings("the disk is full in about 50 min (20.0 GB left)", st.warning());
     ack = true;
     _ = a.update(&st, .{}, .{}, null, at(50 * 60), &ack);
     _ = a.update(&st, .{}, .{}, null, at(20 * 60), &ack);
@@ -1069,8 +1087,7 @@ test "disk alarms: a warning under 2 h; an alarm under 2 h, 1 h, 30 min, 5 min a
     try std.testing.expectEqualStrings("THE DISK IS FULL IN about 4 min", st.alarm());
     ack = true;
     _ = a.update(&st, .{}, .{}, null, at(4 * 60), &ack);
-    try std.testing.expectEqual(@as(usize, 0), st.alarm_len);
-    try std.testing.expect(st.warning_len > 0);
+    try std.testing.expectEqual(@as(usize, 0), st.alarm_len + st.warning_len);
     _ = a.update(&st, .{}, .{}, null, at(50), &ack);
     try std.testing.expectEqualStrings("THE DISK IS FULL IN about 50 s", st.alarm());
     // Room made (back over 2 h): nothing; and the next fall alarms again.
@@ -1086,6 +1103,15 @@ test "disk alarms: a warning under 2 h; an alarm under 2 h, 1 h, 30 min, 5 min a
     ack = true;
     _ = a.update(&st, .{}, .{}, null, null, &ack);
     try std.testing.expectEqual(@as(usize, 0), st.alarm_len + st.warning_len);
+    // The next recording, still short of room: the warning is there again although it
+    // was put away in the last.
+    _ = a.update(&st, .{}, .{}, null, at(110 * 60), &ack);
+    ack = true;
+    _ = a.update(&st, .{}, .{}, null, at(110 * 60), &ack);
+    try std.testing.expectEqual(@as(usize, 0), st.warning_len);
+    _ = a.update(&st, .{}, .{}, null, null, &ack);
+    _ = a.update(&st, .{}, .{}, null, at(100 * 60), &ack);
+    try std.testing.expect(st.warning_len > 0);
 }
 
 test "Record with less free space than the reserve is refused before anything is made, and says why" {
@@ -1103,6 +1129,18 @@ test "Record with less free space than the reserve is refused before anything is
     try std.testing.expect(s.roomToStart(0));
     try std.testing.expectEqual(control.RecStatus.State.idle, s.status.state);
     try std.testing.expectEqual(@as(usize, 0), s.status.note_len);
+}
+
+test "the board's silence is counted to when the ring was emptied, not to the present" {
+    const ms = std.time.ns_per_ms;
+    // A block 3 ms before the ring was emptied: not quiet, however long the turn then takes.
+    try std.testing.expect(Alarms.stalledSeconds(1000 * ms, 997 * ms, 0) < Alarms.stall_s);
+    // Nothing for 0.6 s when it was emptied: quiet.
+    try std.testing.expect(Alarms.stalledSeconds(1000 * ms, 400 * ms, 0) >= Alarms.stall_s);
+    // Acquisition restarted 0.1 s before: the time before that does not count.
+    try std.testing.expect(Alarms.stalledSeconds(1000 * ms, 0, 900 * ms) < Alarms.stall_s);
+    // Restarted after the ring was emptied, in the same turn: not quiet.
+    try std.testing.expect(Alarms.stalledSeconds(1000 * ms, 0, 1200 * ms) < Alarms.stall_s);
 }
 
 test "board alarms: quiet now, quiet before (until acknowledged), and acquisition ended (then a warning)" {
