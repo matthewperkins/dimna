@@ -34,22 +34,20 @@ sample, while showing the signals with as little delay as the screen allows.
   TTL line, overlaid.
 - **Spike tiles and spike audio** for judging and hearing units, with one detection
   threshold per channel that can follow the noise or be dragged to a value.
-- **Talks to the board** beside the Open Ephys GUI's own setup, through its own USB code
-  on all three systems (on Windows with the driver the GUI installs from version 1.1.0;
-  FTDI's library with the older one). It writes only volatile registers.
+- **Talks to the board** with its own open-source USB code on all three systems, beside
+  the Open Ephys GUI's own setup: no FTDI library in the program. It writes only volatile
+  registers.
 - **Seven languages** for the windows: English, German, French, Brazilian Portuguese,
   Polish, Simplified Chinese and Persian.
 
 <table>
   <tr>
-    <td width="33%" valign="top"><a href="docs/images/tiles.png"><img src="docs/images/tiles.png" alt="The spike tiles"></a><br><sub><b>Spike tiles.</b> The last waveforms of each electrode, its threshold, noise and rate; A1-4 in focus (amber) and listened to (♪).</sub></td>
-    <td width="33%" valign="top"><a href="docs/images/control.png"><img src="docs/images/control.png" alt="The control window"></a><br><sub><b>The control window.</b> One summary line per section; Notes and Port A open.</sub></td>
-    <td width="33%" valign="top"><a href="docs/images/tiles-fixed.png"><img src="docs/images/tiles-fixed.png" alt="The spike tiles with some thresholds fixed"></a><br><sub><b>Thresholds.</b> Those set by hand show their value in red (A1-4 at −85 µV); the others follow the noise.</sub></td>
+    <td width="50%" valign="top"><a href="docs/images/tiles.png"><img src="docs/images/tiles.png" alt="The spike tiles"></a><br><sub><b>Spike tiles with easily settable thresholds.</b> The last waveforms of each electrode, its threshold, noise and rate; A1-4 in focus (amber) and listened to (♪). Thresholds are easily settable by clicking and dragging the line with the mouse.</sub></td>
+    <td width="50%" valign="top"><a href="docs/images/control.png"><img src="docs/images/control.png" alt="The control window"></a><br><sub><b>The control window.</b> One summary line per section; Notes and Port A open.</sub></td>
   </tr>
   <tr>
-    <td width="33%" valign="top"><a href="docs/images/triggered.png"><img src="docs/images/triggered.png" alt="Port A triggered on spikes on row 4"></a><br><sub><b>Triggered on spikes.</b> Sweeps around each crossing of row 4's threshold (the dashed red line, which can be dragged), 3.5 ms before to 7 ms after, the last 20 overlaid: the unit on row 4, and what the other electrodes see at the same moment.</sub></td>
-    <td width="33%" valign="top"><a href="docs/images/laser.png"><img src="docs/images/laser.png" alt="Port A triggered on the laser"></a><br><sub><b>Triggered on the laser.</b> TTL line 2, 10 ms before to 40 ms after each pulse, the pulse shaded. Rows 10 and 11 respond at a fixed latency after the light comes on: the kind of response opto-tagging looks for.</sub></td>
-    <td width="33%" valign="top"></td>
+    <td width="50%" valign="top"><a href="docs/images/triggered.png"><img src="docs/images/triggered.png" alt="Port A triggered on spikes on row 4"></a><br><sub><b>Scope-like triggering on level.</b> Sweeps around each crossing of row 4's threshold (the dashed red line, which can be dragged), 3.5 ms before to 7 ms after, the last 20 overlaid: the unit on row 4, and what the other electrodes see at the same moment.</sub></td>
+    <td width="50%" valign="top"><a href="docs/images/laser.png"><img src="docs/images/laser.png" alt="Port A triggered on the laser"></a><br><sub><b>Scope-like triggering on EXT input.</b> TTL line 2, 10 ms before to 40 ms after each pulse, the pulse shaded. Rows 10 and 11 respond at a fixed latency after the light comes on: the kind of response opto-tagging looks for.</sub></td>
   </tr>
 </table>
 
@@ -64,27 +62,10 @@ options. What each window does is in the [documentation](#documentation).
 [Linux](docs/install.md#linux) (a `.deb`, an `.rpm` or a tarball).
 No board is needed to try it: every download can start on simulated headstages.
 
-## Windows, macOS and Linux
-
-| | Windows | macOS | Linux |
-|---|---|---|---|
-| machines | 10 or 11, x86_64 | Apple silicon | x86_64, glibc 2.34+ or musl, a Wayland session |
-| windows, graphics, sound | Win32, Vulkan, WASAPI | AppKit, Metal, Core Audio | Wayland, Vulkan, ALSA |
-| the board's USB | the driver the Open Ephys GUI's installer sets up, so the two programs can be used on one machine, one at a time; with its current version dimna uses its own USB code | no driver and nothing to install | a udev rule, which the packages set up |
-| how far it has been tried | minutes recorded from the board without losing a sample; no soak of hours yet; its latency figures are the program's own estimates, not measurements | ten minutes recorded and verified with nothing lost; no soak of hours yet | used on one rig for recordings from animals |
-
-Linux is where dimna has been used for recordings from animals so far; Windows and macOS
-are newer and less tried, and reports from other rigs are welcome.
-[docs/platforms.md](docs/platforms.md) has the figures of all three side by side.
-
-Its sibling is kalila (formerly oers), the same instrument in Rust; dimna began as a port
-of its driver. The two are named after the jackals of the Tales of Bidpai.
-
 ## Languages
 
-The windows can be shown in English, German, French, Brazilian Portuguese, Polish,
-Simplified Chinese or Persian (mirrored, read from the right), so that someone new to a
-rig can work in the language they read most easily. Put `language = "de"` (or `fr`, `pt`,
+Window text can be shown in English, German, French, Brazilian Portuguese, Polish,
+Simplified Chinese or Persian (mirrored, read from the right). Put `language = "de"` (or `fr`, `pt`,
 `pl`, `zh`, `fa`) in `~/.config/dimna/config.toml` (`%APPDATA%\dimna\config.toml` on
 Windows), or leave it out to follow the system's `LANG`. The translations are drafts that native speakers have not yet reviewed, and
 corrections are welcome: [docs/getting-started.md](docs/getting-started.md), "Languages".
@@ -101,14 +82,14 @@ Ephys product.
 
 | | |
 |---|---|
-| [docs/install.md](docs/install.md) | installing on Windows, macOS and Linux; the two ways to reach the board on Linux; the headless program |
+| [docs/install.md](docs/install.md) | installing on Windows, macOS and Linux; what the board needs on each; the headless program |
 | [docs/getting-started.md](docs/getting-started.md) | running, the three windows, a first config, languages, where recordings go |
 | [docs/platforms.md](docs/platforms.md) | Windows, macOS and Linux: what each uses, the figures on each, how far each has been tried |
 | [docs/display.md](docs/display.md) | panels and their config, filters, reference, triggered sweeps, TTL, review, notes, languages |
 | [docs/tiles-and-audio.md](docs/tiles-and-audio.md) | spike tiles, focus and listening, thresholds, the audio chain |
 | [docs/control.md](docs/control.md) | the control window, recording, board settings, alarms, saving the view |
 | [docs/recording.md](docs/recording.md) | the session layout, the recording format, how the recorder is tested |
-| [docs/hardware.md](docs/hardware.md) | what is written to the board, changing settings while acquiring |
+| [docs/hardware.md](docs/hardware.md) | how dimna reaches the board (its own USB code, FTDI's library as the fallback), what is written to the board, changing settings while acquiring |
 | [docs/latency.md](docs/latency.md) | what display latency was measured, and how frames are paced |
 | [docs/OPEN.md](docs/OPEN.md) | known faults, unexplained observations, what was never tested |
 | [docs/building.md](docs/building.md) | building from source on each system, the tests, how releases are made |
@@ -125,8 +106,8 @@ The ONI protocol in dimna is spoken entirely by [liboni](https://github.com/open
 contributors, and called directly from Zig. Its driver interface is what let dimna replace
 FTDI's closed USB library with its own driver without touching the protocol code. Its
 FT600 driver, largely Aarón Cuevas López's work, was both the template for that driver
-and the reference it was tested against; it still runs in dimna on Linux as
-`--driver d3xx`, and on Windows it is the driver.
+and the reference it was tested against; it still runs in dimna as `--driver d3xx`, the
+fallback on Linux and Windows.
 
 The board code (`src/board.zig`, `src/registers.zig`) is a port of the Open Ephys
 [acquisition-board plugin](https://github.com/open-ephys-plugins/rhythm-oni-plugin): every
@@ -150,7 +131,8 @@ README of each folder.
 
 Not under dimna's licence: `vendor/ftd3xx` holds FTDI's D3XX library for Windows (a
 header, an import library and `FTD3XX.dll`), unchanged and under FTDI's own terms, which
-its README quotes. Only the Windows build uses it, and a Windows release carries the DLL.
+its README quotes. Only the Windows build's fallback transport uses it, and a Windows
+release carries the DLL.
 
 ## Icon
 

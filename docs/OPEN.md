@@ -109,6 +109,11 @@ seen, so it can be told apart from a guess. Remove an entry when it is fixed or 
   program's own report ([platforms.md](platforms.md)). On Windows also: the board from a
   downloaded zip (it ran from a build made on the machine), and Ctrl-C or Ctrl+Q while
   recording.
+- **Windows' two transports** ([hardware.md](hardware.md)). Through WinUSB: 30 s recorded
+  and the cable pulled once, on one machine; not the board's power switched off, nor
+  dimna started while the Open Ephys GUI holds the board. Through FTDI's library: not
+  run since the choice between the two was added, because the one machine at hand no
+  longer has the older driver. A board bound to WinUSB by Zadig is not found.
 - **What 0.5 added, by a person on macOS or Windows:** rows moved apart and scrolled
   (Shift+wheel, the middle button), the eight trace colours, the review keys. The Mac's
   drawing tests pass in the release workflow; nobody has looked.

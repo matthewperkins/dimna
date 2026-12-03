@@ -132,18 +132,21 @@ dimna $version for Windows (x86_64, baseline CPU, ReleaseSafe), commit $(git des
 
 dimna.exe               the display, the control window and the tiles (needs a Vulkan driver)
 dimna-headless.exe      acquisition and recording without windows
-libonidriver_ft600.dll  the board's driver (liboni's), which the programs load
-FTD3XX.dll              FTDI's D3XX library, which the driver needs: FTDI's, not dimna's,
-                        and under FTDI's terms (licenses/FTDI-D3XX.txt)
+libonidriver_ft600.dll  the fallback for a board on FTDI's older driver (see below):
+                        liboni's FT600 driver, which the programs then load
+FTD3XX.dll              FTDI's D3XX library, which that fallback needs: FTDI's, not
+                        dimna's, and under FTDI's terms (licenses/FTDI-D3XX.txt)
 tools/dimna_read.py     the reference reader for recordings (Python 3.11+, numpy)
 
 Keep the four files of this folder together.
 
 Without a board:   dimna.exe --sim 32,16
 With the board:    dimna.exe
-The board needs FTDI's D3XX kernel driver, 1.3.0.10 or newer (Device Manager shows the
-board under "Universal Serial Bus controllers" as an FTDI FT60x device when it is there;
-Windows Update or the Open Ephys GUI's installer brings it).
+The board needs the "FTDI D3XX driver" that the Open Ephys GUI's installer sets up.
+With the one from GUI 1.1.0 or newer (D3XX 1.4; Device Manager shows "Open Ephys FT600
+USB board") dimna reaches the board with its own code and uses neither DLL. With the
+older one (1.3.0.10; "FTDI FT600 USB 3.0 Bridge Device") it uses the two DLLs. It finds
+out which by itself; --driver usb or --driver d3xx asks for one.
 
 Licences of the code in these programs are in licenses/.
 TXT

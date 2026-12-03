@@ -10,7 +10,7 @@ three. What differs is what draws, sounds and talks to the board:
 | machines | 10 or 11, x86_64 (tried on one tower, Windows 11) | Apple silicon (tried on macOS 27, a MacBook Air M4) | x86_64, any distribution with glibc 2.34+ or musl |
 | windows and graphics | Win32, Vulkan | AppKit, Metal | Wayland directly, Vulkan |
 | sound | WASAPI | Core Audio | ALSA (PipeWire behind it on most desktops) |
-| the board's USB | WinUSB with dimna's own USB code where FTDI's D3XX driver is 1.4 or newer (the Open Ephys GUI 1.1.0 installs it); FTDI's library with the older driver | IOKit; no driver, no rule, no permission asked | the kernel's usbfs; a udev rule gives access |
+| the board's USB | dimna's own code through WinUSB, with the driver the Open Ephys GUI 1.1.0 installs ([hardware.md](hardware.md)) | IOKit; no driver, no rule, no permission asked | the kernel's usbfs; a udev rule gives access |
 | text | DirectWrite | Core Text | fontconfig and FreeType; HarfBuzz and FriBidi, if installed, for Persian |
 | how to get it | a zip | `dimna.app` (ad-hoc signed, not notarized) | `.deb`, `.rpm`, tarballs |
 | frames, by default | one a refresh, queued, an even scroll; `--tearing` shows them at once, drawn as samples arrive | one a refresh, an even scroll; `--tearing` shows them at once | one a refresh, an even scroll; `--tearing` shows them at once |

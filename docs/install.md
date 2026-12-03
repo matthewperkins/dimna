@@ -25,16 +25,11 @@ start):
 
 - **Graphics.** It needs a graphics driver with Vulkan (NVIDIA's, AMD's and Intel's have
   it).
-- **The board.** Windows must have FTDI's D3XX driver, which the Open Ephys GUI's
-  installer brings; dimna and the GUI can be used on one machine, one at a time. Either
-  generation of the driver works, and dimna finds out which by itself:
-  - 1.4 and newer (GUI 1.1.0 installs 1.4.0.1) binds the board to WinUSB, and dimna
-    reaches it with its own USB code, as on Linux and macOS: nothing of FTDI's is in the
-    program then. Device Manager lists the board as "Open Ephys FT600 USB board".
-  - 1.3.0.10 holds the board for FTDI's library alone, and dimna uses the copy in its
-    folder. Device Manager lists an "FTDI FT600 USB 3.0 Bridge Device".
-
-  `--driver usb` or `--driver d3xx` asks for one of the two.
+- **The board.** Install the Open Ephys GUI (1.1.0 or newer) and let its installer set
+  up the "FTDI D3XX driver": that is all dimna needs, and the two programs can then be
+  used on one machine, one at a time. Device Manager lists the board as "Open Ephys FT600
+  USB board". A machine still on the older driver from GUI 0.6 works too
+  ("[Reaching the board](#reaching-the-board)").
 - **The folder.** Keep its files together; `WINDOWS.txt` in it says what each is.
 - **Config and recordings.** The config file is `%APPDATA%\dimna\config.toml` (dimna
   writes one with every setting commented out the first time), and recordings go to
@@ -209,64 +204,21 @@ groups, the udev rule into `/etc/udev/rules.d/`, the limits file into
   and HarfBuzz and FriBidi, only for Persian;
 - a Wayland session (the windows need one; `dimna-headless` does not).
 
-## Two ways to reach the board on Linux
+## Reaching the board
 
-On macOS the board is always reached through dimna's own USB code; Windows chooses by
-the driver installed ("Windows", above); Linux has both:
+On every system dimna reaches the board's USB chip with its own code, and nothing of
+FTDI's runs in the program. What each system needs for that:
 
-    dimna-headless ...                # --driver usb, the default: no FTDI code in the process
-    dimna-headless --driver d3xx ...  # fallback: liboni's ft600 driver on FTDI's closed D3XX
-
-**`usb`** needs nothing installed beyond read/write access to the device node (the udev rule,
-`packaging/60-dimna-ft60x.rules`; "The .deb or .rpm" above). Three layers, all in this repo:
-
-- `src/usb_linux.zig`: USB through the kernel's usbdevfs, in Zig, without libusb. Bulk transfers
-  are asynchronous URBs, so a read that times out still reports the bytes that arrived.
-- `src/ft600.zig`: the FT600 wire protocol (documented at the top of the file). It was learned
-  by logging the usbdevfs requests D3XX 1.0.14 makes for the ONI driver's calls on this board.
-  Nothing is sent that D3XX does not send on every open, and the chip configuration is only
-  ever read.
-- `src/oni_usb.zig`: a port of liboni's `drivers/ft600/onidriver_ft600.c` onto that.
-
-`DIMNA_USB_TRACE=1` logs every command and control-channel transfer to stderr.
-
-Measured on the rig against `d3xx` (46 channels, 30 kHz):
-
-| | usb | d3xx |
+| | needs | set up by |
 |---|---|---|
-| CPU for a 20 s recording run (user + sys) | 2.2 s | 8.7 s |
-| open + port scan | about 2.5 s | about 8.6 s |
-| delivery delay, avg / worst (8 KB USB blocks) | 0.76 / 2.45 ms | 0.73 / 4.58 ms |
+| Windows | FTDI's D3XX driver, 1.4 or newer | the Open Ephys GUI's installer, from GUI 1.1.0 |
+| macOS | nothing | |
+| Linux | a udev rule | the `.deb` or `.rpm`; a tarball's `install-user.sh` prints it |
 
-Recordings made back to back agree: electrode noise profile r = 0.9999, AUX within 0.3 mV,
-ADC within 0.03 mV. Two things make the difference:
-
-- **Paced reads.** The chip ends a transfer whenever its FIFO runs empty, so reading as fast
-  as possible (as D3XX does) fetches each block in dozens of one-sample pieces: about 12,400
-  transfers a second, each with its announcement. liboni needs the whole block before it hands
-  anything on, so after a read that emptied the FIFO the driver sleeps until the rest of the
-  block should have been produced and fetches it in one transfer. `DIMNA_USB_PACE=0` turns that
-  off.
-- **No idle waits.** D3XX waits 200 ms on every pipe abort; that is skipped when no transfer
-  is announced (the chip then has nothing it may send).
-
-`--usb-block BYTES` (`Settings.usb_block_bytes`) sets how much liboni fetches at a time.
-Nothing reaches the pipeline before a block is complete, so it sets the delivery delay:
-
-| usb block | delivery delay avg / worst | CPU per 10 s | transfers per s |
-|---|---|---|---|
-| 24576 | 2.05 / 4.21 ms | 0.40 s | 495 |
-| 8192 (default) | 0.70 / 1.92 ms | 0.60 s | 1,498 |
-| 4096 | 0.38 / 1.34 ms | 0.89 s | 3,531 |
-| 2048 | 0.23 / 2.10 ms | 1.37 s | 8,263 |
-
-(Delivery delay: how much later than the quickest block of the same second a block's newest
-sample reached the ring; `dimna-headless` prints it.) The FT600's stream mode was also tried and
-is not used: see the notes at the top of `src/ft600.zig`.
-
-**`d3xx`** needs `libonidriver_ft600.so`, built by `../oers/scripts/build-ft600-driver.sh`
-(D3XX **1.0.x** only) into `~/.local/lib`. It is found via `$ONI_DRIVER_PATH`, next to the
-executable, `../lib`, `~/.local/lib` or `/usr/local/lib`.
+FTDI's own library is the fallback (`--driver d3xx`): on Windows dimna takes it by
+itself for a board still on FTDI's older driver, and on Linux it can be asked for.
+[hardware.md](hardware.md) has the whole of it: what is open and what is not, both
+Windows drivers, the fallback, and what was measured.
 
 ## Run: the headless program
 

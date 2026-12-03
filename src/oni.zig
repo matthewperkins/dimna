@@ -197,7 +197,7 @@ pub fn driverNotFoundText(buf: []u8, found: ?[]const u8, os_tag: std.Target.Os.T
     else
         std.fmt.bufPrint(buf, "the board's driver, {s}, was not found beside the program or in ONI_DRIVER_PATH{s}", .{
             file,
-            if (windows) ". The files of dimna's folder belong together (WINDOWS.txt in it says what each is); --sim 32,16 runs without a board" else " (docs/install.md)",
+            if (windows) ". The files of dimna's folder belong together (WINDOWS.txt in it says what each is); --sim 32,16 runs without a board" else " (docs/hardware.md)",
         });
     return text catch "the board's driver was not found";
 }
