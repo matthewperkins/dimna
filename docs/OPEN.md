@@ -101,8 +101,9 @@ seen, so it can be told apart from a guess. Remove an entry when it is fixed or 
 - More history columns than fit in the card's memory that the CPU can write (246 MB on
   the rig's card, the buckets in it too): the history is then in host memory with a copy
   in the card's other memory, which each frame brings up to date (`Gpu.mirror_buf`,
-  `gpu_vulkan.zig`). Written 2026-12-02 and its arithmetic tested; not yet run on a card,
-  nor under the validation layer. Before it the ring was made shorter, or left in host
+  `gpu_vulkan.zig`). Run on the rig with the simulator at 64,64 under the validation
+  layer (no messages, 2026-12-03); not with the board, and nothing has been triggered,
+  frozen or reviewed there. Before it the ring was made shorter, or left in host
   memory, where the card took 4.3 ms a frame for 128 rows at full width (measured on the
   rig) against 0.23 ms from buckets. The review history is still wherever it fits.
 - The Vulkan validation layer was asked for in one board run with the bucket ring and
