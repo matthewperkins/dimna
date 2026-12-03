@@ -12,6 +12,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const oni = @import("oni.zig");
 const oni_usb = @import("oni_usb.zig");
+const usb = @import("usb.zig");
+const ft600 = @import("ft600.zig");
 const types = @import("types.zig");
 const parser_mod = @import("parser.zig");
 const registers = @import("registers.zig");
@@ -162,10 +164,32 @@ pub const Driver = enum {
     /// liboni's ft600 driver on FTDI's closed D3XX library (libonidriver_ft600.so): a fallback.
     d3xx,
 
-    /// `usb`, except on Windows: the board's FT600 belongs to FTDI's driver there, which
-    /// only FTDI's library speaks to (docs/plans/windows-port.md).
+    /// What a `Board` not yet opened says it has; `pick` is what one is opened with.
     pub const default: Driver = if (@import("builtin").os.tag == .windows) .d3xx else .usb;
+
+    /// The transport when none was asked for: `usb`, except on Windows for a board that is
+    /// not bound to WinUSB. FTDI's kernel driver up to 1.3.0.10 holds the board for FTDI's
+    /// library alone (`d3xx`); from 1.4, which the Open Ephys GUI 1.1.0 installs, the
+    /// board is bound to WinUSB, where dimna's own code reaches it and FTDI's older
+    /// library, the one dimna carries, does not ("Invalid device ID", seen 2026-12-03).
+    pub fn pick() Driver {
+        const tag = @import("builtin").os.tag;
+        if (tag != .windows) return .usb;
+        var locs: [1]usb.Location = undefined;
+        return choose(tag, usb.find(ft600.vendor_id, &ft600.product_ids, oni_usb.usb_description, &locs));
+    }
+
+    pub fn choose(os_tag: std.Target.Os.Tag, winusb_boards: usize) Driver {
+        return if (os_tag == .windows and winusb_boards == 0) .d3xx else .usb;
+    }
 };
+
+test "the transport when none is asked for: FTDI's library only on Windows with no board on WinUSB" {
+    try std.testing.expectEqual(Driver.usb, Driver.choose(.linux, 0));
+    try std.testing.expectEqual(Driver.usb, Driver.choose(.macos, 0));
+    try std.testing.expectEqual(Driver.d3xx, Driver.choose(.windows, 0));
+    try std.testing.expectEqual(Driver.usb, Driver.choose(.windows, 1));
+}
 
 pub const Board = struct {
     io: Io,

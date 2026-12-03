@@ -75,7 +75,8 @@ const Args = struct {
     seconds: f64 = 10.0,
     record_root: ?[]const u8 = null,
     live_test: bool = false,
-    driver: dimna.board.Driver = .default,
+    /// Null: not asked for (`Driver.pick` chooses).
+    driver: ?dimna.board.Driver = null,
     settings: dimna.types.Settings = .{},
     /// `--probe`: what is plugged into the headstages, for meta.toml.
     probes: dimna.probe.Probes = .{},
@@ -280,7 +281,8 @@ fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.s
     }
     var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
     var driver_dir: ?[]const u8 = null;
-    if (args.driver == .d3xx) {
+    const driver = args.driver orelse dimna.board.Driver.pick();
+    if (driver == .d3xx) {
         driver_dir = dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf);
         if (driver_dir) |d| {
             log.info("using {s} from {s}", .{ dimna.oni.driver_file, d });
@@ -288,10 +290,10 @@ fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.s
     }
     // Windows has no such call: the ring is locked by itself there, and says so if it cannot.
     if (!dimna.acquisition.lockMemory() and @import("builtin").os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
-    board.* = Board.open(io, args.driver) catch |e| {
+    board.* = Board.open(io, driver) catch |e| {
         log.err("could not open the board: {t} (liboni: {s})", .{ e, dimna.oni.errorStr(dimna.oni.lastError()) });
         var hint: [1024]u8 = undefined;
-        if (e == error.DriverNotFound and args.driver == .d3xx) log.err("{s}", .{dimna.oni.driverNotFoundText(&hint, driver_dir, @import("builtin").os.tag)});
+        if (e == error.DriverNotFound and driver == .d3xx) log.err("{s}", .{dimna.oni.driverNotFoundText(&hint, driver_dir, @import("builtin").os.tag)});
         return error.BoardOpenFailed;
     };
     try board.*.?.applySettings(args.settings);

@@ -50,7 +50,8 @@ fn parseHum(text: []const u8) ?Hum {
 pub const Args = struct {
     seconds: f64 = 0,
     settings: dimna.types.Settings = .{},
-    driver: dimna.board.Driver = .default,
+    /// Null: not asked for (`Driver.pick` chooses).
+    driver: ?dimna.board.Driver = null,
     sim: [8]usize = @splat(0),
     num_sim: usize = 0,
     /// `--sim-hum HZ,UV`: the simulator's mains hum (null: its own, 50 Hz at 4 uV).

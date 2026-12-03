@@ -34,9 +34,9 @@ sample, while showing the signals with as little delay as the screen allows.
   TTL line, overlaid.
 - **Spike tiles and spike audio** for judging and hearing units, with one detection
   threshold per channel that can follow the noise or be dragged to a value.
-- **Talks to the board** beside the Open Ephys GUI's own setup: through FTDI's driver on
-  Windows (the one the GUI's installer brings), and through its own USB code on macOS and
-  Linux (no FTDI library or driver needed). It writes only volatile registers.
+- **Talks to the board** beside the Open Ephys GUI's own setup, through its own USB code
+  on all three systems (on Windows with the driver the GUI installs from version 1.1.0;
+  FTDI's library with the older one). It writes only volatile registers.
 - **Seven languages** for the windows: English, German, French, Brazilian Portuguese,
   Polish, Simplified Chinese and Persian.
 
@@ -70,7 +70,7 @@ No board is needed to try it: every download can start on simulated headstages.
 |---|---|---|---|
 | machines | 10 or 11, x86_64 | Apple silicon | x86_64, glibc 2.34+ or musl, a Wayland session |
 | windows, graphics, sound | Win32, Vulkan, WASAPI | AppKit, Metal, Core Audio | Wayland, Vulkan, ALSA |
-| the board's USB | FTDI's D3XX driver, which the Open Ephys GUI's installer sets up: the two programs can be used on one machine, one at a time | no driver and nothing to install | a udev rule, which the packages set up |
+| the board's USB | the driver the Open Ephys GUI's installer sets up, so the two programs can be used on one machine, one at a time; with its current version dimna uses its own USB code | no driver and nothing to install | a udev rule, which the packages set up |
 | how far it has been tried | minutes recorded from the board without losing a sample; no soak of hours yet; its latency figures are the program's own estimates, not measurements | ten minutes recorded and verified with nothing lost; no soak of hours yet | used on one rig for recordings from animals |
 
 Linux is where dimna has been used for recordings from animals so far; Windows and macOS

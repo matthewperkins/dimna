@@ -114,6 +114,19 @@ pub fn build(b: *std.Build) void {
     } else if (target.result.os.tag == .windows and target.result.cpu.arch == .x86_64) {
         addFt600Driver(b, target, optimize, b.path("vendor/ftd3xx"));
     }
+    // Windows: what the WinUSB backend finds (tools/winusb_probe.zig; it sends the board
+    // nothing but requests for its descriptors).
+    if (target.result.os.tag == .windows) {
+        b.installArtifact(b.addExecutable(.{
+            .name = "winusb-probe",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/winusb_probe.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "dimna", .module = core.dimna }},
+            }),
+        }));
+    }
 
     const run = b.addRunArtifact(core.headless);
     run.step.dependOn(b.getInstallStep());

@@ -13,7 +13,7 @@ const Ft600 = ft600.Ft600;
 const log = std.log.scoped(.oni_usb);
 
 pub const driver_name = "dimnausb";
-const usb_description = "Open Ephys FT600 USB board";
+pub const usb_description = "Open Ephys FT600 USB board";
 
 const cmd_writereg: u8 = 0x01;
 const cmd_readreg: u8 = 0x02;

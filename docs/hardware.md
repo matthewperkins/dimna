@@ -6,15 +6,17 @@
 
 Only volatile FPGA and Intan-chip registers are written (same sequence as oers and stock).
 There are no flash, EEPROM or FTDI chip-configuration writes. Worst case: power-cycle the board.
-The `usb` transport (dimna's own USB code, on Linux and macOS) sends the FT600 only what D3XX sends on every open: GPIO requests (GPIO 0
+The `usb` transport (dimna's own USB code: on Linux, on macOS, and on Windows for a board
+bound to WinUSB) sends the FT600 only what D3XX sends on every open: GPIO requests (GPIO 0
 is the board's FIFO reset), transfer announcements, aborts, and two read-only requests
 (firmware version, chip configuration). The request that writes the chip configuration is not
 implemented. `src/ft600.zig` enforces this: every control transfer goes through one function
 that refuses any request outside a fixed list (in particular 0x40 0xcf) before it reaches the
 kernel, and its tests fail if the list or that rule is broken.
 
-With `--driver d3xx`, and always on Windows (where the board's FT600 belongs to FTDI's driver
-and `d3xx` is the only transport), the requests are made by FTDI's closed library, not by
+With `--driver d3xx`, which on Windows is what dimna uses for a board held by FTDI's older
+kernel driver (up to 1.3.0.10; one bound to WinUSB by FTDI's 1.4 package gets the `usb`
+transport and its guard), the requests are made by FTDI's closed library, not by
 `src/ft600.zig`, so its guard does not stand in the way. That library has a function that
 writes the chip configuration (`FT_Set` + `ChipConfiguration`). What holds there is weaker: a
 promise that nothing dimna builds calls it. liboni's FT600 driver calls only the function that

@@ -25,10 +25,16 @@ start):
 
 - **Graphics.** It needs a graphics driver with Vulkan (NVIDIA's, AMD's and Intel's have
   it).
-- **The board.** Windows must have FTDI's D3XX kernel driver, version 1.3.0.10 or newer:
-  the Open Ephys GUI's installer brings it, and Device Manager then lists the board as an
-  FTDI FT60x device. dimna and the Open Ephys GUI can be used on one machine, one at a
-  time.
+- **The board.** Windows must have FTDI's D3XX driver, which the Open Ephys GUI's
+  installer brings; dimna and the GUI can be used on one machine, one at a time. Either
+  generation of the driver works, and dimna finds out which by itself:
+  - 1.4 and newer (GUI 1.1.0 installs 1.4.0.1) binds the board to WinUSB, and dimna
+    reaches it with its own USB code, as on Linux and macOS: nothing of FTDI's is in the
+    program then. Device Manager lists the board as "Open Ephys FT600 USB board".
+  - 1.3.0.10 holds the board for FTDI's library alone, and dimna uses the copy in its
+    folder. Device Manager lists an "FTDI FT600 USB 3.0 Bridge Device".
+
+  `--driver usb` or `--driver d3xx` asks for one of the two.
 - **The folder.** Keep its files together; `WINDOWS.txt` in it says what each is.
 - **Config and recordings.** The config file is `%APPDATA%\dimna\config.toml` (dimna
   writes one with every setting commented out the first time), and recordings go to
@@ -204,8 +210,8 @@ groups, the udev rule into `/etc/udev/rules.d/`, the limits file into
 
 ## Two ways to reach the board on Linux
 
-On Windows the board is always reached through FTDI's driver, and on macOS always
-through dimna's own USB code; Linux has both:
+On macOS the board is always reached through dimna's own USB code; Windows chooses by
+the driver installed ("Windows", above); Linux has both:
 
     dimna-headless ...                # --driver usb, the default: no FTDI code in the process
     dimna-headless --driver d3xx ...  # fallback: liboni's ft600 driver on FTDI's closed D3XX

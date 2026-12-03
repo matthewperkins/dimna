@@ -793,3 +793,27 @@ Read from the Windows partition mounted read-only in Linux, 2026-11-28. Nothing 
 The version numbers of FTDI's WinUSB package (1.4.x) come from driver-listing sites, not
 from FTDI's own release notes, and should be read from ftdichip.com before they are
 relied on.
+
+## WinUSB, with dimna's own FT600 code (2026-12-03, branch `winusb`, the board on the tower)
+
+Route A of "The USB decision", which was not planned, is built: `src/usb_windows.zig`.
+What changed is the Open Ephys GUI: the installer of 1.1.0 brings FTDI's D3XX 1.4.0.1
+(`ftd3xxwu.inf`), which binds the board to `winusb.sys` under the device interface
+{2AFDD907-DFA5-4D07-BA68-FC608637F28A}. Seen on the tower after that install:
+
+- FTDI's 1.3.0.10 library, the one dimna carries, no longer opens the board ("Invalid
+  device ID"). dimna 0.5.2 cannot reach the board on such a machine.
+- `tools/winusb_probe.zig` (descriptors only): one board, both interfaces through one
+  WinUSB function (`WinUsb_GetAssociatedInterface` gives the second), endpoints 0x01,
+  0x81 on the first and 0x02, 0x82, 0x03, 0x83 on the second.
+- `dimna-headless --driver usb --seconds 10` at 480 Mbit/s (the port it was on): CLEAN.
+- A release build with no `--driver`, at 5000 Mbit/s: it chose `usb` (`Driver.pick`),
+  30 s of 96 channels recorded, CLEAN, and `dimna_read.py` says OK and complete. Block
+  delivery 0.74 ms on average, 2.18 ms worst; longest sync 146 ms (C:).
+- The display, tiles and sound from the board, by the owner.
+
+So an aborted `WinUsb_ReadPipe` does report the bytes that arrived, as far as 40 s of
+acquisition show: the driver counts on it for every block. Not done: a soak, the board
+unplugged, the GUI holding the board while dimna asks (`Busy`), a board bound to WinUSB
+by Zadig (another interface identifier: not found), and the backend's tests on Windows
+(the workflow runs them).
