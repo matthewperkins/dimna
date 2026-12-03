@@ -54,6 +54,23 @@ pub const vendor_id: u16 = 0x0403;
 /// FT600 (16-bit FIFO) and FT601 (32-bit FIFO).
 pub const product_ids = [_]u16{ 0x601e, 0x601f };
 
+/// The chip firmware versions this code has acquired from a board with, as the chip
+/// reports them (major in the second byte, minor in the first: 1.09 is 0x0109). The
+/// protocol here was learned from such a chip and FTDI publishes none, so another
+/// version is opened all the same, with a warning.
+pub const tried_firmware = [_]u32{0x0109};
+
+pub fn firmwareTried(version: u32) bool {
+    return std.mem.indexOfScalar(u32, &tried_firmware, version & 0xffff) != null and version != 0;
+}
+
+test "chip firmware: 1.09 has been run, anything else is warned about" {
+    try std.testing.expect(firmwareTried(0x0109));
+    try std.testing.expect(!firmwareTried(0x010a));
+    try std.testing.expect(!firmwareTried(0x0209));
+    try std.testing.expect(!firmwareTried(0));
+}
+
 const ep_command: u8 = 0x01;
 const cmd_transfer: u8 = 1;
 const cmd_abort: u8 = 3;
@@ -153,6 +170,12 @@ pub const Ft600 = struct {
             "FT60x at bus {d} device {d} ({d} Mbit/s), firmware {x}.{x:0>2}, opened without D3XX",
             .{ locs[want].bus, locs[want].dev, locs[want].speed, (ft.firmware >> 8) & 0xff, ft.firmware & 0xff },
         );
+        if (!firmwareTried(ft.firmware)) {
+            if (ft.firmware == 0)
+                log.warn("the FT60x did not give its firmware version: this code has run on firmware 1.09 only; if the board misbehaves, try --driver d3xx (FTDI's own library)", .{})
+            else
+                log.warn("FT60x firmware {x}.{x:0>2}: this code has run on firmware 1.09 only, and its protocol was learned from that chip; if the board misbehaves, try --driver d3xx (FTDI's own library)", .{ (ft.firmware >> 8) & 0xff, ft.firmware & 0xff });
+        }
         // As D3XX does on open: both IN pipes start from a known state.
         try ft.command(Channel.data.in(), cmd_abort, 0);
         try ft.command(Channel.control.in(), cmd_abort, 0);

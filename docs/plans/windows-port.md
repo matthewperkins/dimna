@@ -817,3 +817,19 @@ acquisition show: the driver counts on it for every block. Not done: a soak, the
 unplugged, the GUI holding the board while dimna asks (`Busy`), a board bound to WinUSB
 by Zadig (another interface identifier: not found), and the backend's tests on Windows
 (the workflow runs them).
+
+**The cable pulled (2026-12-03, the same day, the owner at the tower).** `dimna.exe` from
+the board through WinUSB, recording 96 channels; the USB cable pulled 21.6 s into the
+recording and put back about 25 s later.
+
+- The read in flight came back as `Stall` (WinUSB's ERROR_GEN_FAILURE), in the same
+  second: no hang. The recording was closed at once (647,904 samples, `[final]` with the
+  reason), the alarm shown, and the board looked for every second ("the board is gone").
+- With the cable back it was found (5000 Mbit/s), set up, both headstages found, and the
+  recording went on in `ephys_2` (847,680 samples). `dimna_read.py`: both OK and
+  complete, no gaps, and `ephys_2` says what it continues and about 25.6 s not acquired.
+- The sample history was in host memory with its copy on the card (402.7 MB for 192
+  columns): the first run of that with the board.
+
+Not tried: the board's power switched off with the cable in; the cable pulled with
+nothing recording; a second pull within the minute.

@@ -141,8 +141,8 @@ when the monitor is muted or off:
   folder of the same session (`ephys_2/`, ...), and the bar says acquisition was restarted
   and how long was not acquired, until acknowledged. The attempts come back after a run of
   60 s. When every attempt has failed the bar says so; once acknowledged, an amber bar
-  stays, since nothing is being read until dimna is restarted. (Simulator only so far:
-  `docs/plans/reopen-after-read-error.md`.)
+  stays, since nothing is being read until dimna is restarted. (With the cable pulled
+  from a real board: done on macOS and on Windows, each once; not yet on Linux.)
 
 An amber bar warns earlier, while the disk is more than 5 s behind, and goes when it has
 caught up.

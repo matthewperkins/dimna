@@ -130,7 +130,8 @@ its own. A Myomatrix array of 4 threads with 4 bipolar signals each is `group = 
 
 ### After a read error
 
-(Simulator only so far; `docs/plans/reopen-after-read-error.md`.) The recording is closed
+(With a real board's cable pulled: done once each on macOS and Windows, not yet on
+Linux; `docs/plans/reopen-after-read-error.md`.) The recording is closed
 at once, and the board is opened again. Once it runs, the recording goes on in a new folder
 of the same session, `SESSION/ephys_2/` (then `ephys_3/`, ...; dimna-headless, which has no
 sessions, makes a new `ROOT/YYYY-MM-DD_HH-MM-SS/`). Each folder is a complete v1 recording,
