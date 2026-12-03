@@ -98,10 +98,13 @@ seen, so it can be told apart from a guess. Remove an entry when it is fixed or 
 
 ## Never tested
 
-- More history columns than fit on the card beside the buckets (for example 64 + 16
-  channels with two panels): the sample ring is then made shorter (seen on the simulator:
-  176 columns, 262144 samples), but the frame rate in that state has not been measured,
-  and nothing has been triggered or frozen there.
+- More history columns than fit in the card's memory that the CPU can write (246 MB on
+  the rig's card, the buckets in it too): the history is then in host memory with a copy
+  in the card's other memory, which each frame brings up to date (`Gpu.mirror_buf`,
+  `gpu_vulkan.zig`). Written 2026-12-02 and its arithmetic tested; not yet run on a card,
+  nor under the validation layer. Before it the ring was made shorter, or left in host
+  memory, where the card took 4.3 ms a frame for 128 rows at full width (measured on the
+  rig) against 0.23 ms from buckets. The review history is still wherever it fits.
 - The Vulkan validation layer was asked for in one board run with the bucket ring and
   printed nothing; whether it was loaded was not checked.
 

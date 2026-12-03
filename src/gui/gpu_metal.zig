@@ -381,6 +381,12 @@ pub const Gpu = struct {
         self.rev_cols = &.{};
     }
 
+    /// The caller wrote the history's rows `first` .. `first + count` into `hist`. Nothing
+    /// to do: the GPU reads the memory the CPU writes (the Vulkan backend may keep a copy).
+    pub fn histChanged(self: *Gpu, first: i64, count: usize) void {
+        _ = .{ self, first, count };
+    }
+
     /// Writes `count` samples (interleaved, `nch` each) at absolute sample number `first`,
     /// into the sample ring and the buckets.
     pub fn writeSamples(self: *Gpu, first: i64, samples: []const i16) void {

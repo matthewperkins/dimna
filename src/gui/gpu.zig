@@ -33,9 +33,12 @@
 //!   changes; `createReview()`: the review history, made once, when review is first used.
 //! - `writeSamples(first, samples)`: a block of interleaved rows into the history and the
 //!   buckets.
+//! - `histChanged(first, count)`: the caller wrote those rows of `hist` itself (the feed,
+//!   filtering a panel's past again), for a backend that shows a copy of it.
 //!
 //! Fields the callers read or write. The slices are mapped memory: written by the CPU,
-//! never read back by it from the GPU, and visible to the next frame without a flush.
+//! never read back by it from the GPU, and visible to the next frame without a flush
+//! (`hist` after `histChanged`, where the caller wrote it).
 //!
 //! - `hist` (`[]i16`), `hist_cap`, `nch`: the live history, `hist_cap` samples (a power of
 //!   two, 0 before `createHistory`) of `nch` interleaved columns, a ring indexed by absolute

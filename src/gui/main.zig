@@ -919,7 +919,12 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             });
         }
         // A panel's corners changed: filter its recent past again.
-        if (gpu.hist_cap > 0) _ = try feed.sync(gpa, &display.set, refilterSamples(&display.set, pl.fs), gpu.hist, gpu.hist_cap);
+        if (gpu.hist_cap > 0) {
+            const recent = refilterSamples(&display.set, pl.fs);
+            // The rows it wrote, for a copy of the history the GPU keeps (Vulkan, where
+            // the history is too large for the memory it shares with the CPU).
+            if (try feed.sync(gpa, &display.set, recent, gpu.hist, gpu.hist_cap)) gpu.histChanged(newest - @as(i64, @intCast(recent)), recent);
+        }
 
         for (win.takePresented()) |p| pacer.presented(p, nowNs(), win.presentsOnNowClock(), win.presentation_clock);
 

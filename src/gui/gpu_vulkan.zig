@@ -212,6 +212,97 @@ fn packRgb(c: [3]f32) u32 {
     return v;
 }
 
+/// The rows of a history ring (by sample number) written since they were last copied to
+/// the card: one stretch, which takes in whatever lies between two that were added.
+const Stale = struct {
+    first: i64 = 0,
+    end: i64 = 0,
+    all: bool = false,
+
+    fn add(self: *Stale, first: i64, count: usize) void {
+        if (count == 0) return;
+        const end = first + @as(i64, @intCast(count));
+        if (self.end == self.first) {
+            self.first = first;
+            self.end = end;
+        } else {
+            self.first = @min(self.first, first);
+            self.end = @max(self.end, end);
+        }
+    }
+
+    /// What to copy for a ring of `cap` rows (a power of two) of `row_bytes` each: no
+    /// region, one, or two where the stretch passes the ring's end; the whole ring when
+    /// the stretch is as long as it.
+    fn regions(self: Stale, cap: usize, row_bytes: usize) struct { n: usize, r: [2]vk.BufferCopy } {
+        const none: vk.BufferCopy = .{ .src_offset = 0, .dst_offset = 0, .size = 0 };
+        const count: usize = @intCast(self.end - self.first);
+        if (cap == 0 or (count == 0 and !self.all)) return .{ .n = 0, .r = .{ none, none } };
+        if (self.all or count >= cap) {
+            const whole = cap * row_bytes;
+            return .{ .n = 1, .r = .{ .{ .src_offset = 0, .dst_offset = 0, .size = whole }, none } };
+        }
+        const pos: usize = @intCast(@mod(self.first, @as(i64, @intCast(cap))));
+        const n = @min(count, cap - pos);
+        const a: vk.BufferCopy = .{ .src_offset = pos * row_bytes, .dst_offset = pos * row_bytes, .size = n * row_bytes };
+        if (n == count) return .{ .n = 1, .r = .{ a, none } };
+        return .{ .n = 2, .r = .{ a, .{ .src_offset = 0, .dst_offset = 0, .size = (count - n) * row_bytes } } };
+    }
+};
+
+test "stale rows of the history: what is copied to the card" {
+    const t = std.testing;
+    // Nothing written, nothing copied.
+    try t.expectEqual(0, (Stale{}).regions(1024, 8).n);
+    // A new history: all of it.
+    var s: Stale = .{ .all = true };
+    var r = s.regions(1024, 8);
+    try t.expectEqual(1, r.n);
+    try t.expectEqual(1024 * 8, r.r[0].size);
+    // Two blocks one after the other: one stretch, at its place in the ring.
+    s = .{};
+    s.add(5200, 100);
+    s.add(5300, 50);
+    r = s.regions(1024, 8);
+    try t.expectEqual(1, r.n);
+    try t.expectEqual((5200 % 1024) * 8, r.r[0].src_offset);
+    try t.expectEqual(r.r[0].src_offset, r.r[0].dst_offset);
+    try t.expectEqual(150 * 8, r.r[0].size);
+    // Past the ring's end: the rest from its start.
+    s = .{};
+    s.add(2040, 20);
+    r = s.regions(1024, 8);
+    try t.expectEqual(2, r.n);
+    try t.expectEqual(1016 * 8, r.r[0].src_offset);
+    try t.expectEqual(8 * 8, r.r[0].size);
+    try t.expectEqual(0, r.r[1].dst_offset);
+    try t.expectEqual(12 * 8, r.r[1].size);
+    // An older stretch filtered again and the newest block: everything between goes too.
+    s = .{};
+    s.add(3000, 10);
+    s.add(2900, 20);
+    r = s.regions(1024, 8);
+    try t.expectEqual(1, r.n);
+    try t.expectEqual((2900 % 1024) * 8, r.r[0].src_offset);
+    try t.expectEqual(110 * 8, r.r[0].size);
+    // As long as the ring, or longer: the whole ring once.
+    s = .{};
+    s.add(100, 5000);
+    r = s.regions(1024, 8);
+    try t.expectEqual(1, r.n);
+    try t.expectEqual(0, r.r[0].src_offset);
+    try t.expectEqual(1024 * 8, r.r[0].size);
+    // Before sample 0 (the feed starts there): still inside the ring.
+    s = .{};
+    s.add(-10, 4);
+    r = s.regions(1024, 8);
+    try t.expectEqual(1014 * 8, r.r[0].src_offset);
+    // An empty block changes nothing.
+    s = .{};
+    s.add(77, 0);
+    try t.expectEqual(0, s.regions(1024, 8).n);
+}
+
 test "packRgb: red in the low byte, each channel rounded to a byte" {
     try std.testing.expectEqual(0x00ff8000, packRgb(.{ 0, 0.5, 1 }));
     try std.testing.expectEqual(0x000000ff, packRgb(.{ 1.2, -1, 0 }));
@@ -308,6 +399,13 @@ pub const Gpu = struct {
     hist_cap: usize = 0,
     nch: usize = 0,
     hist_device_local: bool = false,
+    /// Where the card's memory that the CPU can write is too small for the history (it is
+    /// 246 MB on the rig's card): the copy of it in the card's other memory, which the
+    /// shader reads, and `hist` is then host memory. `draw` copies up the samples written
+    /// since the last frame (`stale`). Null: the shader reads `hist_buf` itself.
+    mirror_buf: vk.Buffer = .null,
+    mirror_mem: vk.DeviceMemory = .null,
+    stale: Stale = .{},
     /// The decimated history beside it (`decimate.zig`): the minimum and maximum of every
     /// 16 samples, reaching further back than the samples. `writeSamples` fills both.
     dec_buf: vk.Buffer = .null,
@@ -596,6 +694,7 @@ pub const Gpu = struct {
             dev.destroyBuffer(self.hist_buf, null);
             dev.freeMemory(self.hist_mem, null);
         }
+        self.destroyMirror();
         self.destroyDecimated();
         self.destroyReview();
         if (self.gain_buf != .null) {
@@ -1080,6 +1179,7 @@ pub const Gpu = struct {
             dev.unmapMemory(self.hist_mem);
             dev.destroyBuffer(self.hist_buf, null);
             dev.freeMemory(self.hist_mem, null);
+            self.destroyMirror();
             self.hist_buf = .null;
             self.hist = &.{};
             self.hist_cap = 0;
@@ -1102,6 +1202,13 @@ pub const Gpu = struct {
             const bytes: vk.DeviceSize = std.mem.alignForward(u64, cap * nch * 2, 4);
             if (self.createHistoryBuffer(bytes, cap * nch, .card)) |on_card| break on_card else |err| {
                 if (err != error.NotOnTheCard) return err;
+                // All of it does not fit where the CPU can write: all of it in host
+                // memory, with a copy in the card's other memory, rather than less of it.
+                if (cap == full) {
+                    if (self.createMirrored(bytes, cap * nch)) |mirrored| break mirrored else |e| {
+                        log.warn("no copy of the sample history on the card ({t})", .{e});
+                    }
+                }
                 if (cap > least) continue;
                 cap = full;
                 break try self.createHistoryBuffer(std.mem.alignForward(u64, cap * nch * 2, 4), cap * nch, .anywhere);
@@ -1115,14 +1222,14 @@ pub const Gpu = struct {
         self.rev_cap = full;
         self.nch = nch;
         dev.updateDescriptorSets(&[_]vk.WriteDescriptorSet{
-            storageWrite(self.desc_set, 0, &.{ .buffer = self.hist_buf, .offset = 0, .range = vk.WHOLE_SIZE }),
+            storageWrite(self.desc_set, 0, &.{ .buffer = if (self.mirror_buf != .null) self.mirror_buf else self.hist_buf, .offset = 0, .range = vk.WHOLE_SIZE }),
             storageWrite(self.desc_set, 2, &.{ .buffer = self.dec_buf, .offset = 0, .range = vk.WHOLE_SIZE }),
         }, null);
         log.info("sample history: {d} samples x {d} channels ({d:.1} MB, {s}); buckets of {d}: {d} ({d:.1} MB, {s})", .{
             cap,
             nch,
             @as(f64, @floatFromInt(cap * nch * 2)) / 1e6,
-            if (self.hist_device_local) "on the card" else "host memory",
+            if (self.mirror_buf != .null) "host memory, copied to the card as it is written" else if (self.hist_device_local) "on the card" else "host memory",
             decimate.bucket,
             dec_cap,
             @as(f64, @floatFromInt(dec_bytes)) / 1e6,
@@ -1142,6 +1249,69 @@ pub const Gpu = struct {
             .p_buffer_info = @ptrCast(info),
             .p_texel_buffer_view = undefined,
         };
+    }
+
+    /// The history in host memory and a buffer for its copy on the card (`mirror_buf`),
+    /// all of it stale. On failure nothing is left.
+    fn createMirrored(self: *Gpu, bytes: vk.DeviceSize, len: usize) !HistoryBuffer {
+        const dev = self.dev;
+        const buf = try dev.createBuffer(&.{ .size = bytes, .usage = .{ .storage_buffer = true, .transfer_dst = true }, .sharing_mode = .exclusive }, null);
+        errdefer dev.destroyBuffer(buf, null);
+        const req = dev.getBufferMemoryRequirements(buf);
+        // Memory on the card that the CPU need not see: the first such type is the card's
+        // main memory.
+        const mem = try dev.allocateMemory(&.{
+            .allocation_size = req.size,
+            .memory_type_index = self.findMemoryType(req.memory_type_bits, .{ .device_local = true }) orelse return error.NoMemoryOnTheCard,
+        }, null);
+        errdefer dev.freeMemory(mem, null);
+        try dev.bindBufferMemory(buf, mem, 0);
+        const h = try self.createHistoryBuffer(bytes, len, .host);
+        self.mirror_buf = buf;
+        self.mirror_mem = mem;
+        self.stale = .{ .all = true };
+        return h;
+    }
+
+    fn destroyMirror(self: *Gpu) void {
+        if (self.mirror_buf == .null) return;
+        self.dev.destroyBuffer(self.mirror_buf, null);
+        self.dev.freeMemory(self.mirror_mem, null);
+        self.mirror_buf = .null;
+        self.mirror_mem = .null;
+        self.stale = .{};
+    }
+
+    /// The history's rows `first` .. `first + count` (sample numbers) were written into
+    /// `hist` by the caller (the feed, filtering a panel's past again): the card's copy,
+    /// if there is one, takes them at the next frame. `writeSamples` says so itself.
+    pub fn histChanged(self: *Gpu, first: i64, count: usize) void {
+        if (self.mirror_buf != .null) self.stale.add(first, count);
+    }
+
+    /// Records the copy of the stale rows to the card's buffer, before the render pass.
+    fn recordMirror(self: *Gpu, cmd: vk.CommandBuffer) void {
+        if (self.mirror_buf == .null) return;
+        const regions = self.stale.regions(self.hist_cap, self.nch * 2);
+        self.stale = .{};
+        if (regions.n == 0) return;
+        const dev = self.dev;
+        const barrier: vk.BufferMemoryBarrier = .{
+            .src_access_mask = .{ .shader_read = true },
+            .dst_access_mask = .{ .transfer_write = true },
+            .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
+            .buffer = self.mirror_buf,
+            .offset = 0,
+            .size = vk.WHOLE_SIZE,
+        };
+        // After the last frame's vertex shader read it; and before this frame's does.
+        dev.cmdPipelineBarrier(cmd, .{ .vertex_shader = true }, .{ .transfer = true }, .{}, null, &[_]vk.BufferMemoryBarrier{barrier}, null);
+        dev.cmdCopyBuffer(cmd, self.hist_buf, self.mirror_buf, regions.r[0..regions.n]);
+        var after = barrier;
+        after.src_access_mask = .{ .transfer_write = true };
+        after.dst_access_mask = .{ .shader_read = true };
+        dev.cmdPipelineBarrier(cmd, .{ .transfer = true }, .{ .vertex_shader = true }, .{}, null, &[_]vk.BufferMemoryBarrier{after}, null);
     }
 
     fn destroyDecimated(self: *Gpu) void {
@@ -1192,16 +1362,22 @@ pub const Gpu = struct {
 
     /// A storage buffer of `bytes` for a sample history (live or review), bound to memory
     /// that stays mapped, with its first `len` int16 zeroed. On failure nothing is left.
-    /// `.card`: only in memory on the card (else `error.NotOnTheCard`).
-    fn createHistoryBuffer(self: *const Gpu, bytes: vk.DeviceSize, len: usize, where: enum { card, anywhere }) !HistoryBuffer {
+    /// `.card`: only in memory on the card (else `error.NotOnTheCard`); `.host`: in host
+    /// memory, for a history that is copied to the card (`createMirrored`).
+    fn createHistoryBuffer(self: *const Gpu, bytes: vk.DeviceSize, len: usize, where: enum { card, anywhere, host }) !HistoryBuffer {
         const dev = self.dev;
-        const buf = try dev.createBuffer(&.{ .size = bytes, .usage = .{ .storage_buffer = true }, .sharing_mode = .exclusive }, null);
+        const buf = try dev.createBuffer(&.{ .size = bytes, .usage = .{ .storage_buffer = true, .transfer_src = true }, .sharing_mode = .exclusive }, null);
         errdefer dev.destroyBuffer(buf, null);
         const req = dev.getBufferMemoryRequirements(buf);
         // Prefer memory on the card that the CPU can also write (the GPU then reads it
         // locally); else ordinary host memory, which the GPU reads over the bus.
         const host: vk.MemoryPropertyFlags = .{ .host_visible = true, .host_coherent = true };
-        var mem_type = self.findMemoryType(req.memory_type_bits, host.merge(.{ .device_local = true }));
+        var mem_type = if (where == .host) null else self.findMemoryType(req.memory_type_bits, host.merge(.{ .device_local = true }));
+        // More than that memory's whole heap is not asked for: it cannot be had, and the
+        // validation layer calls the asking an error.
+        if (mem_type) |t| {
+            if (req.size > self.mem_props.memory_heaps[self.mem_props.memory_types[t].heap_index].size) mem_type = null;
+        }
         var device_local = mem_type != null;
         if (mem_type == null) {
             if (where == .card) return error.NotOnTheCard;
@@ -1256,6 +1432,7 @@ pub const Gpu = struct {
             @memcpy(self.hist[pos * nch ..][0 .. n * nch], samples[done * nch ..][0 .. n * nch]);
             done += n;
         }
+        self.histChanged(first, count);
         self.dec.add(first, samples);
     }
 
@@ -1416,6 +1593,7 @@ pub const Gpu = struct {
             };
         };
         self.atlas_pending = null;
+        self.recordMirror(cmd);
         const area: vk.Rect2D = .{ .offset = .{ .x = 0, .y = 0 }, .extent = self.extent };
         dev.cmdBeginRenderPass(cmd, &.{
             .render_pass = self.render_pass,

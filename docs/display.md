@@ -339,6 +339,12 @@ trace changes at once. Latency is unchanged (board,
 tearing: 2.6 ms). The sample history is wider for it: 218 MB of GPU memory for 56 channels
 with 48 filtered, and a 117 MB copy of the raw samples in RAM for refiltering.
 
+On Linux and Windows the history is in memory on the card that the program writes
+directly, where all of it fits there (the rig's card has 246 MB of that, which the buckets
+share). Where it does not, the history is in the computer's memory and the card keeps a
+copy in its own, to which each frame adds the samples written since the last (a few
+hundred kilobytes); the log's `sample history` line says which.
+
 ## Sweep mode
 
 By default traces scroll, with the newest sample at the right edge. In
