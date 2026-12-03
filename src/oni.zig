@@ -197,7 +197,7 @@ pub fn driverNotFoundText(buf: []u8, found: ?[]const u8, os_tag: std.Target.Os.T
     else
         std.fmt.bufPrint(buf, "the board's driver, {s}, was not found beside the program or in ONI_DRIVER_PATH{s}", .{
             file,
-            if (windows) ". A downloaded dimna has none: it is built with -Dftd3xx against FTDI's D3XX library (docs/hardware.md); --sim 32,16 runs without a board" else " (docs/install.md)",
+            if (windows) ". The files of dimna's folder belong together (WINDOWS.txt in it says what each is); --sim 32,16 runs without a board" else " (docs/install.md)",
         });
     return text catch "the board's driver was not found";
 }
@@ -206,7 +206,7 @@ test "what is said when the driver is missing names the file, and FTDI's when it
     var buf: [512]u8 = undefined;
     const missing = driverNotFoundText(&buf, null, .windows);
     try std.testing.expect(std.mem.indexOf(u8, missing, "libonidriver_ft600.dll, was not found") != null);
-    try std.testing.expect(std.mem.indexOf(u8, missing, "-Dftd3xx") != null);
+    try std.testing.expect(std.mem.indexOf(u8, missing, "WINDOWS.txt") != null);
     var buf2: [512]u8 = undefined;
     const unloadable = driverNotFoundText(&buf2, "C:\\dimna", .windows);
     try std.testing.expect(std.mem.indexOf(u8, unloadable, "is in C:\\dimna but could not be loaded") != null);

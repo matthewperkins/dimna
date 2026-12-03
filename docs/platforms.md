@@ -1,34 +1,44 @@
-# Linux and macOS: what each uses, and how far each has been tried
+# Windows, macOS and Linux: what each uses, and how far each has been tried
 
-The programs, the config file, the keys and the recording format are the same on both.
-What differs is what draws, sounds and talks to the board:
+[Back to the README](../README.md)
 
-| | Linux | macOS |
-|---|---|---|
-| machines | x86_64, any distribution with glibc 2.34+ or musl | Apple silicon (tried on macOS 27, a MacBook Air M4) |
-| windows and graphics | Wayland directly, Vulkan | AppKit, Metal |
-| sound | ALSA (PipeWire behind it on most desktops) | Core Audio |
-| the board's USB | the kernel's usbfs; a udev rule gives access | IOKit; no driver, no rule, no permission asked |
-| text | fontconfig finds fonts, FreeType draws them; HarfBuzz and FriBidi, if installed, for Persian | Core Text for all of it; nothing to install for any language |
-| how to get it | `.deb`, `.rpm`, tarballs, or from source | `dimna.app` (ad-hoc signed, not notarized), or from source |
-| sample to screen | 1.6 to 2.6 ms, fullscreen with tearing | about 20 ms by default (waits for the refresh, an even scroll); 6 to 7 ms with `--tearing`, fullscreen, on a 60 Hz screen with little else running (about 16 ms with many other applications open), as macOS reports it |
-| a block's delivery from the board | 0.76 ms on average | 0.73 ms on average |
+The programs, the config file, the keys and the recording format are the same on all
+three. What differs is what draws, sounds and talks to the board:
 
-On a Mac the display is quickest fullscreen (`--monitor "Built-in Retina Display"`, or
-another screen's name as macOS shows it); Cmd-Tab, Cmd-H and Cmd-M work from there. With
-no `scheme_image` in the config, the Mac and Windows take their colours from dimna's icon.
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| machines | 10 or 11, x86_64 (tried on one tower, Windows 11) | Apple silicon (tried on macOS 27, a MacBook Air M4) | x86_64, any distribution with glibc 2.34+ or musl |
+| windows and graphics | Win32, Vulkan | AppKit, Metal | Wayland directly, Vulkan |
+| sound | WASAPI | Core Audio | ALSA (PipeWire behind it on most desktops) |
+| the board's USB | FTDI's D3XX driver (the Open Ephys GUI's installer brings it) | IOKit; no driver, no rule, no permission asked | the kernel's usbfs; a udev rule gives access |
+| text | DirectWrite | Core Text | fontconfig and FreeType; HarfBuzz and FriBidi, if installed, for Persian |
+| how to get it | a zip | `dimna.app` (ad-hoc signed, not notarized) | `.deb`, `.rpm`, tarballs |
+| frames, by default | shown at once, drawn as samples arrive; `--no-tearing` queues one a refresh, with an even scroll | one a refresh, an even scroll; `--tearing` shows them at once | one a refresh, an even scroll; `--tearing` shows them at once |
+| sample to screen | 3.6 ms shown at once, 5.2 ms with `--no-tearing`: the program's own estimates, not measurements | about 20 ms by default; 6 to 7 ms with `--tearing`, fullscreen, on a 60 Hz screen | 1.6 to 2.6 ms with `--tearing`, fullscreen under Hyprland; 3 to 5 ms one frame a refresh where the compositor shows a fullscreen window's frames at once; about 20 ms in a composited window |
+| a block's delivery from the board | 0.70 ms on average | 0.73 ms on average | 0.76 ms on average |
+
+Every system is quickest fullscreen on a monitor of its own (`monitor` in the config, or
+`--monitor`). How frames are paced, and what was measured, is in [latency.md](latency.md).
+With no `scheme_image` in the config, Windows and the Mac take their colours from dimna's
+icon.
 
 ## How far each has been tried
 
-Linux: used on one rig (RHD2132 and RHD2216 headstages, 30 kHz), for recordings from
-animals. macOS: newer and less tried. The same board and headstages ran on a MacBook Air
-through Apple's USB-C Digital AV Multiport Adapter at 5 Gb/s: ten minutes recorded and
-verified with nothing lost, and the display, tiles and sound from the board. Not yet done
-there: a soak of hours, a recording compared against the rig's, a latency measurement that
-is not macOS's own report, and a build for a macOS older than the one the app was made
-on. Until the first three are done, record animals on Linux.
+- **Linux:** used on one rig (RHD2132 and RHD2216 headstages, 30 kHz), for recordings
+  from animals.
+- **macOS:** the same board and headstages ran on a MacBook Air through Apple's USB-C
+  Digital AV Multiport Adapter at 5 Gb/s: ten minutes recorded and verified with nothing
+  lost, and the display, tiles and sound from the board.
+- **Windows:** the same board on the rig's tower: a minute recorded on each of two disks
+  and verified with nothing lost, from the headless program and from the control window,
+  and the display, tiles and sound from the board.
 
-The Mac port's record, step by step with what was measured, is
-[plans/macos-port.md](plans/macos-port.md); the board's first sessions on a Mac are in
-[plans/macos-step8-usb.md](plans/macos-step8-usb.md). Building on each system is in
-[install.md](install.md).
+Not yet done on macOS or Windows: a soak of hours, a recording compared against the
+Linux rig's, and a latency measurement that is not the system's or the program's own
+report. Until those are done, treat a first recording from an animal on either as a
+trial, and check it with `tools/dimna_read.py`.
+
+The records of the two ports, step by step with what was measured, are
+[plans/macos-port.md](plans/macos-port.md) and
+[plans/windows-port.md](plans/windows-port.md); the board's first sessions on a Mac are
+in [plans/macos-step8-usb.md](plans/macos-step8-usb.md).

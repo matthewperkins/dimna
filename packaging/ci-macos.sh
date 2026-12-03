@@ -5,7 +5,7 @@
 #   ZIG_VERSION=... ZIG_MACOS_SHA256=... packaging/ci-macos.sh [OUT_DIR]
 #
 # Needs nothing from Homebrew (text is Core Text's). Downloads Zig and
-# checks it against the sha256 given, then builds and tests as docs/install.md's macOS
+# checks it against the sha256 given, then builds and tests as docs/building.md's macOS
 # section says: `zig build test` (the core's tests and the GUI's; no window is opened and
 # nothing is played; the drawing tests need a Metal device and skip without one),
 # `zig build --release=safe`, `dimna --help`, and `dimna-headless --sim` recording for 5 s.

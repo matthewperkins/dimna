@@ -75,9 +75,7 @@ No board is needed to try it: every download can start on simulated headstages.
 
 Linux is where dimna has been used for recordings from animals so far; Windows and macOS
 are newer and less tried, and reports from other rigs are welcome.
-[docs/platforms.md](docs/platforms.md) has the figures for macOS and Linux side by side,
-and [docs/plans/windows-port.md](docs/plans/windows-port.md) is the record of the Windows
-port.
+[docs/platforms.md](docs/platforms.md) has the figures of all three side by side.
 
 Its sibling is kalila (formerly oers), the same instrument in Rust; dimna began as a port
 of its driver. The two are named after the jackals of the Tales of Bidpai.
@@ -103,9 +101,9 @@ Ephys product.
 
 | | |
 |---|---|
-| [docs/install.md](docs/install.md) | installing on Windows, macOS and Linux; building from source; the two ways to reach the FT600; the headless tool |
+| [docs/install.md](docs/install.md) | installing on Windows, macOS and Linux; the two ways to reach the board on Linux; the headless program |
 | [docs/getting-started.md](docs/getting-started.md) | running, the three windows, a first config, languages, where recordings go |
-| [docs/platforms.md](docs/platforms.md) | macOS and Linux: what each uses, the figures on each, how far each has been tried |
+| [docs/platforms.md](docs/platforms.md) | Windows, macOS and Linux: what each uses, the figures on each, how far each has been tried |
 | [docs/display.md](docs/display.md) | panels and their config, filters, reference, triggered sweeps, TTL, review, notes, languages |
 | [docs/tiles-and-audio.md](docs/tiles-and-audio.md) | spike tiles, focus and listening, thresholds, the audio chain |
 | [docs/control.md](docs/control.md) | the control window, recording, board settings, alarms, saving the view |
@@ -113,6 +111,7 @@ Ephys product.
 | [docs/hardware.md](docs/hardware.md) | what is written to the board, changing settings while acquiring |
 | [docs/latency.md](docs/latency.md) | what display latency was measured, and how frames are paced |
 | [docs/OPEN.md](docs/OPEN.md) | known faults, unexplained observations, what was never tested |
+| [docs/building.md](docs/building.md) | building from source on each system, the tests, how releases are made |
 | [docs/plans/](docs/plans/) | the plans the work was delegated from, and their rules of evidence; `macos-port.md` and `windows-port.md` are the records of those ports |
 | [docs/readability-review.md](docs/readability-review.md), [docs/review-as-claude.md](docs/review-as-claude.md) | two code reviews, and what was done about them |
 

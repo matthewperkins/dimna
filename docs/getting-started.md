@@ -1,32 +1,23 @@
-# Getting started: building, the three windows, a first config
+# Getting started: a first run, the three windows, a first config
 
-Installing a release on Linux is in [install.md](install.md); what differs between Linux
-and macOS is in [platforms.md](platforms.md).
+[Back to the README](../README.md)
 
-## Building and running
+dimna installed? If not: [install.md](install.md) (Windows, macOS, Linux).
 
-**Building from source**, on either system:
+## A first run
 
-    zig build --release=safe                 # Zig 0.17.1
-                                             # Linux: needs Wayland, Vulkan loader, FreeType, fontconfig, ALSA,
-                                             # xkbcommon (development files); no glslc: shaders are checked in
-                                             # optional at run time: harfbuzz and fribidi (Persian),
-                                             # Noto Sans CJK SC (Chinese), Noto Sans Arabic or Vazirmatn
-                                             # macOS: needs Apple's Command Line Tools only
-    zig build test                           # about 280 tests, none needs a display or the board
-    zig build -Dgui=false --release=safe     # dimna-headless only: no GUI libraries, no pkg-config
+No board is needed: `--sim` starts dimna on simulated headstages (here 32 and 16 channels).
 
-    zig-out/bin/dimna --sim 32,16            # simulated headstages, in a window
-    zig-out/bin/dimna                        # the board; ~/.config/dimna/config.toml decides the rest
-    zig-out/bin/dimna-headless --seconds 600 --record ~/somewhere    # soak test, no windows
+| | the simulator | the board |
+|---|---|---|
+| Windows (PowerShell, in the unzipped folder) | `.\dimna.exe --sim 32,16` | `.\dimna.exe` |
+| macOS | `open -a dimna --args --sim 32,16` | open dimna like any app |
+| Linux | `dimna --sim 32,16` | `dimna` |
 
-    packaging/install-desktop.sh             # Linux: a launcher entry and icon for this checkout
-
-    zig build release                        # Linux: tarballs for other distributions (glibc 2.34+, musl),
-                                             # in zig-out/release; see docs/install.md, "Release build"
-
-Press **`?`** on the display for every key and mouse action. `dimna --help` lists the
-options. Only one program can hold the board at a time.
+Three windows open. Press **`?`** on the display for every key and mouse action;
+`dimna --help` lists the options. Only one program can hold the board at a time, so close
+the Open Ephys GUI first. `dimna-headless` acquires and records with no windows at all
+([install.md](install.md), "Run: the headless program").
 
 ## The three windows
 
@@ -36,15 +27,23 @@ options. Only one program can hold the board at a time.
 | the control window | Record, notes, audio, board settings and each panel's settings, in sections that open on a click |
 | the spike tiles | one tile per electrode with its last spike waveforms, threshold, noise and rate |
 
-Left click focuses a channel (amber, in both the tiles and the display); right click
-listens to it (♪). PgUp or Ctrl+Shift+wheel goes back in time, `l` returns to live.
+The mouse and keys you will use first:
+
+- **Left click** focuses a channel (amber, in the tiles and on the display); **right
+  click** listens to it (♪).
+- **Wheel** changes a panel's scale (µV per row; **Ctrl+wheel** one row's alone);
+  **Alt+wheel** the time base.
+- **Shift+wheel** moves a panel's rows apart; drag with the middle button to scroll them.
+- **PgUp** or **Ctrl+Shift+wheel** goes back in time; **`l`** returns to live.
 
 ## A minimal config
 
-`~/.config/dimna/config.toml` (the same path on macOS):
+`~/.config/dimna/config.toml` on Linux and macOS, `%APPDATA%\dimna\config.toml` on
+Windows. dimna writes one the first time it starts, with every setting commented out and
+explained; this is what a small one looks like:
 
-    monitor = "DP-2"          # the display goes fullscreen there (macOS: "Built-in Retina Display")
-    tearing = true            # lowest latency; on Linux it needs the compositor's cooperation
+    monitor = "DP-2"          # the display goes fullscreen there (Windows: "DISPLAY1",
+                              # macOS: "Built-in Retina Display"; --monitor x lists them)
     scheme_image = "~/Pictures/lab.jpg"   # optional: take the GUI's colours from this picture
     language = "en"           # optional: en, de, fr, pt, pl, zh or fa (see Languages)
 
@@ -64,6 +63,16 @@ for its `[board]` table, by "Save as default".
 
 Panels, filters, triggered sweeps and the rest of the config are in
 [display.md](display.md); the control window and saving in [control.md](control.md).
+
+## Recordings
+
+One session per press of Record, under `~/dimna-recordings/<date_time>/ephys/`
+(`dimna-recordings` in your user folder on Windows; `record_dir` in the config moves it),
+with `~/dimna-recordings/current` pointing at the newest so other programs (a camera recorder)
+can write beside it. Raw int16 samples, TTL edges, typed notes and a text `meta.toml`.
+`tools/dimna_read.py` is the reference reader and verifies every chunk.
+
+The layout and the format are in [recording.md](recording.md).
 
 ## Languages
 
@@ -85,12 +94,3 @@ config keys and recordings stay in English.
   messages are in `src/gui/lang/<code>.zig`.
 
 More in [display.md](display.md), "Language".
-
-## Recordings
-
-One session per press of Record, under `~/dimna-recordings/<date_time>/ephys/`, with
-`~/dimna-recordings/current` pointing at the newest so other programs (a camera recorder)
-can write beside it. Raw int16 samples, TTL edges, typed notes and a text `meta.toml`.
-`tools/dimna_read.py` is the reference reader and verifies every chunk.
-
-The layout and the format are in [recording.md](recording.md).

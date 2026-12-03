@@ -4,7 +4,7 @@
 
 ## Spike tiles
 
-A third window (class `dimna-tiles`) with one tile per electrode: the
+A third window with one tile per electrode: the
 channel's last spike waveforms on top of each other (the newest brightest), its threshold
 as a red line, its noise sigma in µV and its firing rate.
 
@@ -68,7 +68,8 @@ panels' common average references. A large spike can make the band-pass ring
 across the threshold once more; such small waveforms are kept too. The tile window is a
 thread of its own with its own reader on the acquisition ring (`src/gui/tiles.zig`), so
 it never holds the display or acquisition back. `--no-tiles` or `tiles = false` leaves it
-out. A Hyprland rule keeps it off the neural display's monitor:
+out. On Linux under Hyprland, a rule keeps it off the neural display's monitor (its class
+is `dimna-tiles`):
 
     hl.window_rule({ name = "dimna-tiles", match = { class = "^dimna-tiles$" },
                      workspace = "1", float = true, move = "966 624", size = "938 560" })
@@ -99,7 +100,8 @@ ratios kept, loudness independent of firing rate, hash not gated away, the limit
 where spikes are, the resampler flat to 10 kHz.
 
 Sound runs on two threads of its own (`src/gui/audio_out.zig`) with their own reader on
-the acquisition ring, so it does not depend on the display. On the board: about 16 ms as
+the acquisition ring, so it does not depend on the display. It goes out through ALSA on
+Linux, Core Audio on macOS and WASAPI on Windows. On the Linux rig: about 16 ms as
 reported, of which about 5 ms waits in dimna's queue and about 10 ms is what the device
 (PipeWire at a 128-frame quantum, and the sound card) says is still to be played; a few
 gaps in the first seconds while the clock servo settles, then about one in 10 s.
@@ -118,7 +120,7 @@ default stays). The device's buffer is two periods. A device may not take what i
 the start-up line in the log (`audio output: 48000 Hz, 64 frames per period, device
 buffer 128`) says what it gave, and that is what is used.
 
-Through PipeWire (ALSA's `default` on most desktops) the device's side of the latency is
+On Linux through PipeWire (ALSA's `default` on most desktops) the device's side of the latency is
 that buffer plus two of PipeWire's quanta, and the quantum follows what dimna asks for only
 down to PipeWire's own period. So with a period other than 128, and the environment
 variable `PIPEWIRE_LATENCY` not set already, dimna sets it to `<period>/48000` at start-up

@@ -4,7 +4,8 @@
 
 ## Sessions
 
-Sessions go under `record_dir` (config; default `~/dimna-recordings`):
+Sessions go under `record_dir` (config; default `~/dimna-recordings`, which on Windows
+is `dimna-recordings` in your user folder):
 
     ~/dimna-recordings/
       2026-11-12_14-03-22/        one session = one press of Record
@@ -12,7 +13,7 @@ Sessions go under `record_dir` (config; default `~/dimna-recordings`):
         video/                    by convention: what the camera recorder writes
       current -> 2026-11-12_14-03-22    link to the newest session
 
-`current` is repointed (atomically) whenever a recording starts, so other programs can
+`current` (a link; on Windows a junction) is repointed whenever a recording starts, so other programs can
 write beside the ephys data without being told the folder's name:
 
     ./record.sh --out-root "$(realpath ~/dimna-recordings/current)/video"
@@ -93,17 +94,12 @@ When `settings_changed` is true, `[settings]` does not hold for the whole record
 the counts against `events.tsv`. An interrupted recording has no `[final]`; the reader still
 warns from `events.tsv`.
 
-What wrote the recording: `software = "dimna 0.2.1"`, the version in `build.zig.zon` (the
-build passes it in; it is typed nowhere else), and, beside it, `software_commit`: the git
-commit the program was built from, 40 hex digits, with `-dirty` after them when a tracked
-file differed from that commit at build time (untracked files do not count). The key is
-left out, never guessed, when the build could not know the commit: no git, a source tree
-that is not a git checkout of its own (a release tarball unpacked, a copy), a checkout git
-refuses (owned by another user, without `safe.directory`), or `zig build -Dgit=false`.
-`software_commit` was added within version 1 (recordings from before it lack it); a reader
-that ignores keys it does not know is unaffected, so `format_version` stays 1.
-`tools/version-test.sh` builds dimna-headless with git, with `-Dgit=false` and with git
-not on `PATH`, records a second from the simulator with each, and checks both keys.
+What wrote the recording: `software = "dimna 0.5.2"`, the version in `build.zig.zon`,
+and beside it `software_commit`: the git commit the program was built from, 40 hex
+digits, with `-dirty` after them when a tracked file differed from that commit at build
+time. The key is left out, never guessed, when the build could not know the commit (no
+git, a source tree that is not a git checkout of its own, `zig build -Dgit=false`). It
+was added within version 1. `tools/version-test.sh` checks both keys.
 
 ### Which channels belong together: groups
 
@@ -127,13 +123,10 @@ absent from recordings made before them and from recordings with no probe named:
 must then decide for itself (the owner's pipeline gave every wire its own place 1 mm from
 the next, which is `group = "each"`).
 
-How others do it, for comparison: EMUsort (Kilosort 4 for Myomatrix EMG arrays, Sober lab)
-uses no real geometry either. Its `Group: emg_chan_list` is a list of channel lists, one
-per separately implanted thread or muscle, each sorted on its own; within a group it lays
-the channels on a made-up line at a small pitch, so that templates span all of them. A
-Myomatrix array of 4 threads with 4 bipolar signals each is `group = 4` here, and each
-group's channels are one row of `emg_chan_list`. (Read from EMUsort's config template and
-`create_probe` in November 2026; not run.)
+For comparison: EMUsort (Kilosort 4 for Myomatrix EMG arrays, Sober lab) uses no real
+geometry either, only a list of channel lists, one per implanted thread, each sorted on
+its own. A Myomatrix array of 4 threads with 4 bipolar signals each is `group = 4` here.
+(Read from EMUsort's config template in November 2026; not run.)
 
 ### After a read error
 
@@ -167,15 +160,16 @@ Crash safety: once a second `samples.i16` is synced, then the index records for 
 and synced, so every index record points at data already on disk. After a crash the indexed
 data is CRC-verifiable and any tail beyond it is kept but unverified.
 
-`tools/dimna_compare.py A B` compares two recordings of the same headstages (layout, noise
-profile, AUX and ADC levels). `tools/usbshim/usbshim.c` is the LD_PRELOAD logger used to learn
-the FT600 protocol from D3XX.
+### Reading a recording
 
-`tools/dimna_read.py` is a reference reader (numpy + standard library) and verifier:
+`tools/dimna_read.py` is the reference reader (Python 3.11+, numpy) and verifier; every
+download carries it:
 
-    python3 tools/dimna_read.py ~/oez-test/2026-11-11_11-53-24
+    python3 tools/dimna_read.py ~/dimna-recordings/2026-11-11_11-53-24/ephys
 
 Use explicit little-endian dtypes (`'<i2'`, `'<i8'`, `'<u2'`) in other readers.
+`tools/dimna_compare.py A B` compares two recordings of the same headstages (layout,
+noise profile, AUX and ADC levels).
 
 Display features (filters, reference, hidden rows, spike detection, slope trigger, audio) never
 change what is recorded. `src/independence_test.zig` (in `zig build test`) records one
@@ -188,8 +182,8 @@ the same through the GUI on the simulator; it opens windows, so never run it dur
 `zig build test` includes `src/record_test.zig`: a producer thread feeds the ring blocks whose
 every value is a function of (sample number, channel), and each recording is read back and
 checked (every sample, every TTL change, index offsets, CRCs and gap flags, `events.tsv`,
-`[final]`, its counts of settings changes against `events.tsv`). It covers a whole stream, attaching to a running stream, stopping while the
-producer carries on (and the ring being let go), lost blocks, an injected write failure, and
+`[final]`, its counts of settings changes against `events.tsv`). It covers a whole
+stream, attaching to a running stream, stopping while the producer carries on (and the ring being let go), lost blocks, an injected write failure, and
 events from both queues. `tools/crash-test.sh [SECONDS]` records from the simulator, kills
 `dimna-headless` with `kill -9` after that many seconds, and checks with `dimna_read.py` that the
 indexed part verifies, that the recording is marked interrupted, and that the unverified tail

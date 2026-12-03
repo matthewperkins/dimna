@@ -1,5 +1,7 @@
 # Open: known faults and unexplained observations
 
+[Back to the README](../README.md)
+
 Things that are known and not fixed, or seen and not understood. Each says how it was
 seen, so it can be told apart from a guess. Remove an entry when it is fixed or explained
 (the commit says how).
@@ -46,7 +48,6 @@ seen, so it can be told apart from a guess. Remove an entry when it is fixed or 
   changed), and the quit prompt lists "panel views". Seen on the simulator.
 - **There is no cap on a recording session's RAM for review** beyond the ring; long
   sessions were not measured.
-
 - **A slope trigger on a hidden row draws no level line**, and **more sweeps than the
   display can draw at once** are not covered by the stored display test.
 - **`Display.frame` never reads `Display.acknowledged`**: acknowledging works because the
@@ -84,6 +85,11 @@ seen, so it can be told apart from a guess. Remove an entry when it is fixed or 
 
 ## Seen, not explained
 
+- **A standing tear line with one frame a refresh on the rig** is explained, and stays:
+  Hyprland's `immediate` rule shows those frames at once ([latency.md](latency.md)). The
+  kernel gives no refresh times on that driver (NVIDIA's open module 620.70.06), so
+  dimna cannot move the line off the screen.
+
 - **The latency read-out shows about 8 ms while in review** (2.2 ms live), on the board.
   Harmless for a frozen picture.
 - **One 81 ms frame** during a board run; not reproduced.
@@ -98,35 +104,33 @@ seen, so it can be told apart from a guess. Remove an entry when it is fixed or 
 
 ## Never tested
 
-- More history columns than fit in the card's memory that the CPU can write (246 MB on
-  the rig's card, the buckets in it too): the history is then in host memory with a copy
-  in the card's other memory, which each frame brings up to date (`Gpu.mirror_buf`,
+- **Windows and macOS for hours.** Neither has had a soak of hours, a recording compared
+  against the Linux rig's, or a latency measurement that is not the system's or the
+  program's own report ([platforms.md](platforms.md)). On Windows also: the board from a
+  downloaded zip (it ran from a build made on the machine), and Ctrl-C or Ctrl+Q while
+  recording.
+- **What 0.5 added, by a person on macOS or Windows:** rows moved apart and scrolled
+  (Shift+wheel, the middle button), the eight trace colours, the review keys. The Mac's
+  drawing tests pass in the release workflow; nobody has looked.
+
+- **The history's copy on the card with the board.** Where the sample history does not
+  fit the card's memory that the CPU can write (246 MB on the rig's card), it is in host
+  memory with a copy on the card that each frame brings up to date (`Gpu.mirror_buf`,
   `gpu_vulkan.zig`). Run on the rig with the simulator at 64,64 under the validation
   layer (no messages, 2026-12-03); not with the board, and nothing has been triggered,
-  frozen or reviewed there. Before it the ring was made shorter, or left in host
-  memory, where the card took 4.3 ms a frame for 128 rows at full width (measured on the
-  rig) against 0.23 ms from buckets. The review history is still wherever it fits.
+  frozen or reviewed there. The review history is still wherever it fits.
 - The Vulkan validation layer was asked for in one board run with the bucket ring and
   printed nothing; whether it was loaded was not checked.
-
 - Real mouse clicks and wheel on the display by anyone but the owner; the scripted input
   goes in above the compositor's seat.
 - The audio by ear, by the author of the code.
 - CAR and the spike tiles on real spikes (the owner has looked; no measurement).
 - Cameras and triggers running beside a recording made with dimna.
 - **DAC and TTL outputs: ported, but nothing can ask for them.** The board side is ported
-  from the plugin with the same writes (`board.zig`: the defaults written at every open and
-  start, which have run on the board; and `Board.live` for `dac_route`, `set_ttl_out`,
-  `set_ttl_mode`, `set_dac_hpf`, `set_noise_slicer`, `set_fast_ttl_settle`,
-  `set_clock_divider`, logged to `events.tsv` when applied). But no config key, command-line
-  flag, control-window button or headless step issues any of them (searched: `dac_route`
-  and `set_ttl_out` are made nowhere; the others only in `Acquisition.applySettings`, from
-  `Settings` fields that nothing sets away from their defaults). Of the outputs, only the
-  LEDs can be changed.
-  So routing a DAC, a TTL output word, the DAC threshold mode, the DAC high-pass, the noise
-  slicer, fast settle on a TTL input and the sync-clock divider have never been sent to the
-  board. The plugin's ways in, for a port of the front end: its editor (audio channel to
-  DAC 1/2, DAC high-pass, "DAC TTL" mode, fast-settle TTL line, noise slicer, clock divider)
-  and `ACQBOARD TRIGGER <line 1-8> <10..5000 ms>` broadcast messages (a pulse on one TTL
-  output; `AcqBoardOutput` sends them on an input TTL edge).
+  from the plugin with the same writes (`board.zig`, `Board.live`: DAC routing and
+  high-pass, the TTL output word and mode, the noise slicer, fast settle on a TTL input,
+  the sync-clock divider), but no config key, option, button or headless step issues any
+  of them, so none has ever been sent to the board. Of the outputs, only the LEDs can be
+  changed. The plugin's ways in, for a port of the front end: its editor, and
+  `ACQBOARD TRIGGER <line 1-8> <10..5000 ms>` broadcast messages.
 - Power loss or a full disk during a recording (the crash test kills the process only).

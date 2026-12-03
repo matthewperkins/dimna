@@ -4,7 +4,7 @@
 
 ## Control window
 
-A second, ordinary window (class `dimna-control`) shows the run's
+A second, ordinary window shows the run's
 status (display latency, frame rate, blocks the display skipped, ring overflow) and, for
 every panel, buttons for what the keys do: view (scroll / sweep / triggered), time base or
 trigger window, scale, filter and its corners, trigger line and number of overlaid sweeps,
@@ -19,19 +19,20 @@ Apply and "Save as default" cannot be hidden when they matter. Which sections ar
 saved by "Save view" (a `[control]` table of `views.toml`), but opening one is not by
 itself a change that quitting asks about.
 
-It runs on its own thread with its own Wayland connection (`src/gui/control.zig`), and
-shares no lock with the display: the display publishes a snapshot of its panels, the
+It runs on its own thread (`src/gui/control.zig`) and shares no lock with the display: the display publishes a snapshot of its panels, the
 control window queues edits, and the display applies them between frames as it does key
 presses. So a slow or hidden control window cannot delay a trace. Closing it asks to quit
 dimna, as closing the display does ("On quitting", below): to have it out of the way, move
-it to another workspace or minimise it; `--no-control` runs without it. Both windows use one Vulkan instance (with two, NVIDIA's driver crashed
-at exit). The control window must not open on the neural display's monitor, or tearing
-stops; a Hyprland rule places it:
+it to another workspace or minimise it; `--no-control` runs without it.
+
+Keep it off the neural display's monitor: on Linux, another window there stops the
+compositor showing the display's frames at once. Under Hyprland a rule places it (its
+class is `dimna-control`):
 
     hl.window_rule({ name = "dimna-control", match = { class = "^dimna-control$" },
                      workspace = "1", float = true, move = "966 51", size = "938 561" })
 
-With it open on the board (tearing on DP-2): 2.4 to 2.5 ms, as without.
+With it open, the display's latency on the rig is as without (2.4 to 2.5 ms).
 
 ## Recording
 
@@ -155,11 +156,12 @@ metadata space before its free space reaches 0). Under 2 hours an amber bar says
 and how many GB are left; a red alarm, until acknowledged, under 2 hours, and again under
 1 hour, 30 minutes, 5 minutes and 1 minute. On btrfs the free space moves only when a
 transaction commits (every 120 s with `commit=120`), which is why the window is 5 minutes
-and the recorder's rate is the floor. `DIMNA_TEST_DISK_RESERVE_GB=<GB>` counts that much
-as full instead of 10 GB, for testing (`dimna-headless` reads it too). From the board a
-value under 10 is ignored: a real recording always keeps 10 GB. With `--sim` it may be
-less, down to 0, so the test scripts (`tools/crash-test.sh`, `tools/version-test.sh`, the
-CI's simulator recordings) can record into a small `/tmp`; they set it to 1. On the simulator,
-`DIMNA_TEST_SIM_STALL=<at s>,<for s>` makes it go quiet once and `DIMNA_TEST_SIM_FAIL_AT=<s>[,<times>]`
-makes it fail with a read error (that many seconds into a run, for the first `times` runs, 1 by default). `DIMNA_TEST_RECORD_FAIL_AFTER=<samples>`, `DIMNA_TEST_RECORD_STALL=<samples>,<ms>`
-and `DIMNA_TEST_RING_SECONDS=<s>` make these happen on purpose, for testing.
+and the recorder's rate is the floor.
+
+**For testing.** `DIMNA_TEST_DISK_RESERVE_GB=<GB>` counts that much as full instead of
+10 GB (`dimna-headless` reads it too). From the board a value under 10 is ignored: a real
+recording always keeps 10 GB. With `--sim` it may be less, so the test scripts can record
+into a small `/tmp`. On the simulator, `DIMNA_TEST_SIM_STALL=<at s>,<for s>` makes it go
+quiet once and `DIMNA_TEST_SIM_FAIL_AT=<s>[,<times>]` makes it fail with a read error.
+`DIMNA_TEST_RECORD_FAIL_AFTER=<samples>`, `DIMNA_TEST_RECORD_STALL=<samples>,<ms>` and
+`DIMNA_TEST_RING_SECONDS=<s>` make the recorder's failures happen on purpose.

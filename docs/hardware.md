@@ -6,7 +6,7 @@
 
 Only volatile FPGA and Intan-chip registers are written (same sequence as oers and stock).
 There are no flash, EEPROM or FTDI chip-configuration writes. Worst case: power-cycle the board.
-The `usb` transport sends the FT600 only what D3XX sends on every open: GPIO requests (GPIO 0
+The `usb` transport (dimna's own USB code, on Linux and macOS) sends the FT600 only what D3XX sends on every open: GPIO requests (GPIO 0
 is the board's FIFO reset), transfer announcements, aborts, and two read-only requests
 (firmware version, chip configuration). The request that writes the chip configuration is not
 implemented. `src/ft600.zig` enforces this: every control transfer goes through one function

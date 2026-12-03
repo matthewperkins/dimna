@@ -57,7 +57,7 @@
 #control_font_px = 24
 #tiles_font_px = 14
 
-# The language of the texts: en, es, fr, de, pl, zh, fa. Not set: the system's.
+# The language of the texts: en, de, fr, pt, pl, zh, fa. Not set: the system's.
 #language = "en"
 
 # ---- Colours ----
