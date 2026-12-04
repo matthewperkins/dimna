@@ -21,6 +21,7 @@ test {
     _ = @import("present_log.zig");
     _ = @import("scheme.zig");
     _ = @import("shape.zig");
+    _ = @import("start_win32.zig");
     _ = @import("steady.zig");
     _ = @import("text_backend.zig");
     _ = @import("theme.zig");

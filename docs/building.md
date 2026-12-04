@@ -162,9 +162,11 @@ without the YAML:
    `dimna-windows-x86_64.zip` with both programs, the reader, the board's driver
    (`libonidriver_ft600.dll`) and FTDI's `FTD3XX.dll` that it needs (`vendor/ftd3xx`,
    FTDI's and under FTDI's terms, which are in the zip). That the driver loads is checked;
-   there is no board on a runner.
+   there is no board on a runner. The installer `dimna-windows-x86_64-setup.exe` is made
+   from the same folder with Inno Setup (`packaging/windows/dimna.iss`) and tried:
+   installed for the runner's user, the installed programs run, uninstalled.
 5. **Release**, for a tag, only when everything passed: a **draft** GitHub release with the
-   tarballs, packages, the Mac's and the Windows zip and `SHA256SUMS`. The owner reads and
+   tarballs, packages, the Mac's zip, the Windows zip and installer and `SHA256SUMS`. The owner reads and
    publishes it; the workflow never publishes.
 
 **What the build machine needs:** what a normal build needs, plus `tar`, `gzip`, `readelf`

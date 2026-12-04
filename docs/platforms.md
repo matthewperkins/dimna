@@ -12,7 +12,7 @@ three. What differs is what draws, sounds and talks to the board:
 | sound | WASAPI | Core Audio | ALSA (PipeWire behind it on most desktops) |
 | the board's USB | dimna's own code through WinUSB, with the driver the Open Ephys GUI 1.1.0 installs ([hardware.md](hardware.md)) | IOKit; no driver, no rule, no permission asked | the kernel's usbfs; a udev rule gives access |
 | text | DirectWrite | Core Text | fontconfig and FreeType; HarfBuzz and FriBidi, if installed, for Persian |
-| how to get it | a zip | `dimna.app` (ad-hoc signed, not notarized) | `.deb`, `.rpm`, tarballs |
+| how to get it | an installer (not signed) or a zip | `dimna.app` (ad-hoc signed, not notarized) | `.deb`, `.rpm`, tarballs |
 | frames, by default | one a refresh, queued, an even scroll; `--tearing` shows them at once, drawn as samples arrive | one a refresh, an even scroll; `--tearing` shows them at once | one a refresh, an even scroll; `--tearing` shows them at once |
 | sample to screen | not measured. By default a frame is handed over about 5 ms after its samples and shown a refresh or two after that; with `--tearing` the program's estimate is 3.6 ms | about 20 ms by default; 6 to 7 ms with `--tearing`, fullscreen, on a 60 Hz screen | 1.6 to 2.6 ms with `--tearing`, fullscreen under Hyprland; 3 to 5 ms one frame a refresh where the compositor shows a fullscreen window's frames at once; about 20 ms in a composited window |
 | a block's delivery from the board | 0.70 ms on average | 0.73 ms on average | 0.76 ms on average |

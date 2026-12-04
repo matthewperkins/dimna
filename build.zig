@@ -584,6 +584,9 @@ fn addWinGui(
     // says). The test program has none; its windows then have the system's.
     gui_mod.addWin32ResourceFile(.{ .file = b.path("packaging/windows/dimna.rc") });
     const gui = b.addExecutable(.{ .name = "dimna", .root_module = gui_mod });
+    // No console window when started from the Start menu or a shortcut; the log then goes
+    // to the terminal it was started from, or to a file (src/gui/start_win32.zig).
+    gui.subsystem = .windows;
     return .{ .gui = gui, .gui_test_mod = gui_test_mod };
 }
 

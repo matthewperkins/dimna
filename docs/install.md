@@ -11,10 +11,22 @@ source is in [building.md](building.md); what to do after installing, in
 
 ## Windows
 
-Windows 10 or 11, x86_64. Each release has `dimna-windows-x86_64.zip`: the two programs,
-the board's driver and FTDI's library that it needs. In PowerShell (fetched this way,
-Windows does not mark the programs as a download from a browser and ask before each
-start):
+Windows 10 or 11, x86_64. Each release has an installer and a zip with the same files.
+
+**The installer:**
+[dimna-windows-x86_64-setup.exe](https://github.com/matthewperkins/dimna/releases/latest/download/dimna-windows-x86_64-setup.exe).
+It copies dimna, adds "dimna" and "dimna (simulator, no board)" to the Start menu, and
+an entry under "Installed apps" to remove it again. It installs for you alone without
+asking for administrator rights, or for everyone if you choose that. A newer one
+installs over an older one.
+
+- It is not signed, so Windows shows "Windows protected your PC" the first time: "More
+  info", then "Run anyway". `SHA256SUMS` on the release page has its checksum.
+- It installs no driver for the board ("The board", below).
+
+**The zip**, for a folder of your own choosing and nothing in the Start menu. In
+PowerShell (fetched this way, Windows does not mark the programs as a download from a
+browser and ask before each start):
 
     cd ~\Downloads
     curl.exe -L -O https://github.com/matthewperkins/dimna/releases/latest/download/dimna-windows-x86_64.zip
@@ -31,6 +43,12 @@ start):
   USB board". A machine still on the older driver from GUI 0.6 works too
   ("[Reaching the board](#reaching-the-board)").
 - **The folder.** Keep its files together; `WINDOWS.txt` in it says what each is.
+- **The log.** `dimna.exe` opens no console window. Started from the Start menu, a
+  shortcut or Explorer it writes its log to `%LOCALAPPDATA%\dimna\dimna.log`, and says
+  in a dialog when it finds no board (offering the simulator) or stops with an error.
+  Started from a terminal the log is written there; the prompt comes back at once, since
+  a shell does not wait for a windowed program (`.\dimna.exe | Out-Host` waits).
+  `dimna-headless.exe` is an ordinary console program.
 - **Config and recordings.** The config file is `%APPDATA%\dimna\config.toml` (dimna
   writes one with every setting commented out the first time), and recordings go to
   `dimna-recordings` in your user folder unless it says otherwise.

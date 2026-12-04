@@ -77,6 +77,7 @@ const channelName = display_mod.channelName;
 const max_draws = display_mod.max_draws;
 const max_fills = display_mod.max_fills;
 const files = @import("files.zig");
+const start_win32 = @import("start_win32.zig");
 const config_template = @import("config_template.zig");
 const renderViews = files.renderViews;
 const writeAtomic = files.writeAtomic;
@@ -136,6 +137,19 @@ fn catchStopSignals() void {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    // Windows: dimna.exe has no console of its own; where its log goes is settled first.
+    start_win32.setUp(init.environ_map.get("LOCALAPPDATA"));
+    // Started from a shortcut there, an error is said in a dialog: the log is in a file.
+    const status = start(init) catch |e| {
+        log.err("dimna stopped: {t}", .{e});
+        start_win32.stopped();
+        return e;
+    };
+    if (status != 0) start_win32.stopped();
+    return status;
+}
+
+fn start(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
@@ -202,30 +216,47 @@ pub fn main(init: std.process.Init) !u8 {
     return window_mod.run(runDisplay, .{ init, &env, &args, config_path, views_path });
 }
 
-/// The display's work and its exit status: what has to be settled before any window draws
-/// (the language, the colour scheme), the source, the display's window, the pipeline and
-/// the other windows' threads, the loop, and the teardown in the reverse order. `main`
-/// has read the environment, the config, the arguments and the view file.
-/// No board could be opened. Started as the Mac app (dimna.app's launcher sets `DIMNA_APP`:
-/// there is no terminal, and the reason is only in the log), dimna says so in a dialog and
-/// offers its simulator, so that a double-click without a board does not look like an app
-/// that fails to start. True: run the simulator instead. Anywhere else: false (the caller
-/// ends with status 1, as always).
+/// No board could be opened. Started with no terminal (the Mac app, whose launcher sets
+/// `DIMNA_APP`; on Windows a shortcut or Explorer, `start_win32.where`), the reason is only
+/// in a log file: dimna says so in a dialog and offers its simulator, so that a
+/// double-click without a board does not look like an app that fails to start. True: run
+/// the simulator instead. Anywhere else: false (the caller has logged the error).
 fn simulateInstead(err: anyerror) bool {
-    if (builtin.os.tag != .macos or std.c.getenv("DIMNA_APP") == null) return false;
-    var buf: [600]u8 = undefined;
-    const text = std.fmt.bufPrintSentinel(&buf,
-        \\dimna could not open an Open Ephys acquisition board ({t}).
-        \\
-        \\Connect the board's USB 3 cable and its power, and close any other program that is using it; then open dimna again.
-        \\
-        \\Or run the simulator, to try dimna with two simulated headstages and no board. The log is in ~/Library/Logs/dimna/dimna.log.
-    , .{err}, 0) catch return false;
-    const simulate = window_mod.alert("No acquisition board found", text, "Run the Simulator", "Quit");
+    var buf: [700]u8 = undefined;
+    const simulate = switch (builtin.os.tag) {
+        .macos => blk: {
+            if (std.c.getenv("DIMNA_APP") == null) return false;
+            const text = std.fmt.bufPrintSentinel(&buf,
+                \\dimna could not open an Open Ephys acquisition board ({t}).
+                \\
+                \\Connect the board's USB 3 cable and its power, and close any other program that is using it; then open dimna again.
+                \\
+                \\Or run the simulator, to try dimna with two simulated headstages and no board. The log is in ~/Library/Logs/dimna/dimna.log.
+            , .{err}, 0) catch return false;
+            break :blk window_mod.alert("No acquisition board found", text, "Run the Simulator", "Quit");
+        },
+        .windows => blk: {
+            const text = std.fmt.bufPrint(&buf,
+                \\dimna could not open an Open Ephys acquisition board ({t}).
+                \\
+                \\Connect the board's USB 3 cable and its power, and close any other program that is using it; then start dimna again. The board also needs the FTDI D3XX driver that the Open Ephys GUI's installer sets up.
+                \\
+                \\Run the simulator instead, to try dimna with two simulated headstages and no board?
+                \\
+                \\The log is in {s}.
+            , .{ err, start_win32.log_path }) catch return false;
+            break :blk start_win32.alert("No acquisition board found", text, true);
+        },
+        else => return false,
+    };
     if (simulate) log.info("no board: the simulator was chosen instead", .{});
     return simulate;
 }
 
+/// The display's work and its exit status: what has to be settled before any window draws
+/// (the language, the colour scheme), the source, the display's window, the pipeline and
+/// the other windows' threads, the loop, and the teardown in the reverse order. `main`
+/// has read the environment, the config, the arguments and the view file.
 fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config_path: []const u8, views_path: []const u8) !u8 {
     const io = init.io;
     const gpa = init.gpa;

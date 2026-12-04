@@ -8,7 +8,8 @@
 # Both download Zig and check it against the sha256 given. `test`: `zig build test` (the
 # core's tests and the GUI's; no window is opened and nothing is played). `build`: a
 # ReleaseSafe build for the baseline x86-64 CPU, `dimna --help`, and `dimna-headless --sim`
-# recording for 5 s; with OUT_DIR, dimna-windows-x86_64.zip is then made there.
+# recording for 5 s; with OUT_DIR, dimna-windows-x86_64.zip is then made there, and the
+# installer dimna-windows-x86_64-setup.exe, which is tried (installed, run, uninstalled).
 # No board is touched: there is none.
 #
 # The zip has the board's driver: libonidriver_ft600.dll (liboni's, built here) and FTDI's
@@ -71,7 +72,8 @@ if [ "$mode" = test ]; then
 fi
 zig build --release=safe -Dtarget=x86_64-windows-gnu
 
-zig-out/bin/dimna.exe --help >/dev/null 2>&1 || fail "dimna --help failed"
+# dimna.exe is a windowed program: its output is read through a pipe here.
+zig-out/bin/dimna.exe --help 2>&1 | grep -q -- '--sim' || fail "dimna --help failed"
 
 rec=$work/rec
 mkdir "$rec"
@@ -140,6 +142,9 @@ tools/dimna_read.py     the reference reader for recordings (Python 3.11+, numpy
 
 Keep the four files of this folder together.
 
+dimna.exe opens no console window. Started from a terminal it writes its log there;
+started from the Start menu, a shortcut or Explorer, to %LOCALAPPDATA%\\dimna\\dimna.log.
+
 Without a board:   dimna.exe --sim 32,16
 With the board:    dimna.exe
 The board needs the "FTDI D3XX driver" that the Open Ephys GUI's installer sets up.
@@ -155,4 +160,50 @@ TXT
     rm -f "$out/dimna-windows-x86_64.zip"
     (cd "$work" && 7z a -tzip -bso0 "$out/dimna-windows-x86_64.zip" dimna-windows-x86_64)
     ls -l "$out/dimna-windows-x86_64.zip"
+
+    # The installer, from the same folder (packaging/windows/dimna.iss; Inno Setup 6, which
+    # GitHub's Windows runner has). Then tried: installed without a word into a folder
+    # here for this user, the installed program run, and uninstalled again. It makes Start
+    # menu entries for the runner's user for that long; no driver, nothing for all users.
+    iscc=$(command -v ISCC.exe || command -v iscc || true)
+    [ -n "$iscc" ] || iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+    if [ ! -x "$iscc" ]; then
+        [ -z "${GITHUB_ACTIONS:-}" ] || fail "Inno Setup (ISCC.exe) was not found: no installer"
+        echo "ci-windows: no Inno Setup (ISCC.exe) here; the installer was not made"
+        exit 0
+    fi
+    setup=$out/dimna-windows-x86_64-setup.exe
+    rm -f "$setup"
+    DIMNA_VERSION=$version DIMNA_STAGE=$(cygpath -w "$stage") DIMNA_OUT=$(cygpath -w "$out") \
+        "$iscc" "$(cygpath -w "$root/packaging/windows/dimna.iss")" >"$work/iscc.log" 2>&1 || {
+        cat "$work/iscc.log"
+        fail "Inno Setup failed"
+    }
+    [ -f "$setup" ] || fail "the installer was not written"
+    ls -l "$setup"
+    dest=$work/installed
+    # MSYS_NO_PATHCONV: the options begin with a slash, and are not paths.
+    MSYS_NO_PATHCONV=1 "$setup" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER "/DIR=$(cygpath -w "$dest")" "/LOG=$(cygpath -w "$work/setup.log")" || {
+        cat "$work/setup.log" 2>/dev/null || true
+        fail "the installer failed"
+    }
+    for f in dimna.exe dimna-headless.exe libonidriver_ft600.dll FTD3XX.dll WINDOWS.txt licenses/dimna.LICENSE tools/dimna_read.py unins000.exe; do
+        [ -f "$dest/$f" ] || fail "installed, but $f is not there"
+    done
+    cmp -s "$stage/dimna.exe" "$dest/dimna.exe" || fail "the installed dimna.exe is not the one built"
+    "$dest/dimna.exe" --help 2>&1 | grep -q -- '--sim' || fail "the installed dimna --help failed"
+    "$dest/dimna-headless.exe" --sim 32,16 --seconds 2 >"$work/installed.log" 2>&1 || {
+        cat "$work/installed.log"
+        fail "the installed dimna-headless --sim failed"
+    }
+    grep -q '^CLEAN' "$work/installed.log" || fail "the installed simulator run was not CLEAN"
+    MSYS_NO_PATHCONV=1 "$dest/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART || fail "the uninstaller failed"
+    # The uninstaller hands over to a copy of itself and returns before that has finished.
+    n=0
+    while [ -e "$dest/dimna.exe" ] && [ "$n" -lt 30 ]; do
+        sleep 1
+        n=$((n + 1))
+    done
+    [ ! -e "$dest/dimna.exe" ] || fail "uninstalled, but dimna.exe is still there"
+    echo "PASS: Windows installer (made, installed, run, uninstalled)"
 fi
