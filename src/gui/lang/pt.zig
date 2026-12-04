@@ -201,6 +201,7 @@ pub const status_starting = "iniciando";
 pub const status_display_skipped_one = "display pulou {[blocks]d} bloco";
 pub const status_display_skipped_other = "display pulou {[blocks]d} blocos";
 pub const status_ring_overflow = "ESTOURO DO ANEL DE AQUISIÇÃO {[count]d}";
+pub const btn_log = "Ver registro";
 pub const btn_save_view = "Salvar vista";
 pub const btn_quit = "Sair";
 pub const btn_record = "Gravar";

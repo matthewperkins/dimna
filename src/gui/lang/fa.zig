@@ -201,6 +201,7 @@ pub const status_starting = "در حال شروع";
 pub const status_display_skipped_one = "نمایش {[blocks]d} بلوک را جا انداخت";
 pub const status_display_skipped_other = "نمایش {[blocks]d} بلوک را جا انداخت";
 pub const status_ring_overflow = "سرریز بافر دریافت {[count]d}";
+pub const btn_log = "نمایش گزارش";
 pub const btn_save_view = "ذخیره نما";
 pub const btn_quit = "خروج";
 pub const btn_record = "شروع ثبت";

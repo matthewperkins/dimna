@@ -210,6 +210,7 @@ pub const status_starting = "starting";
 pub const status_display_skipped_one = "display skipped {[blocks]d} block";
 pub const status_display_skipped_other = "display skipped {[blocks]d} blocks";
 pub const status_ring_overflow = "ACQUISITION RING OVERFLOW {[count]d}";
+pub const btn_log = "Show log";
 pub const btn_save_view = "Save view";
 pub const btn_quit = "Quit";
 pub const btn_record = "Record";

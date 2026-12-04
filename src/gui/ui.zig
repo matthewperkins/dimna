@@ -135,12 +135,15 @@ pub const Ui = struct {
         self.x = self.textAt(self.x, self.y + 4, rest, colour) + 8;
     }
 
+    /// The space after a button, before what follows it on the row.
+    pub const button_gap = 6;
+
     /// Moves to where a group of buttons with these labels ends at the right edge: at
     /// least `min_room` from it (so a short group stays where it always was), more if the
     /// labels need it (a longer language). Never moves back.
     pub fn alignEnd(self: *Ui, min_room: f32, labels: []const []const u8) void {
         var need: f32 = 8;
-        for (labels) |l| need += self.buttonWidth(l) + 6;
+        for (labels) |l| need += self.buttonWidth(l) + button_gap;
         self.x = @max(self.x, self.width - @max(min_room, need));
     }
 
@@ -158,6 +161,28 @@ pub const Ui = struct {
         return in_x and self.mouse_y >= y and self.mouse_y < y + h;
     }
 
+    /// The space after a link: four button gaps, so that it stands apart from buttons.
+    pub const link_gap = 4 * button_gap;
+
+    pub fn linkWidth(self: *const Ui, label: []const u8) f32 {
+        return @round(self.batch.font.width(label));
+    }
+
+    /// A link: dim underlined text with no box, for what is looked up now and then and
+    /// should not weigh as much as the buttons beside it; bright under the pointer. True
+    /// when clicked.
+    pub fn link(self: *Ui, label: []const u8) bool {
+        const w = self.linkWidth(label);
+        const h = self.lineHeight() + 8;
+        self.fit(w);
+        const hot = self.hovering(self.x, self.y, w, h);
+        const colour = if (hot) theme.text_bright else theme.text_dim;
+        _ = self.textAt(self.x, self.y + 4, label, colour);
+        self.fill(self.x, self.y + 4 + self.lineHeight() + 1, w, 1, colour);
+        self.x += w + link_gap;
+        return hot and self.clicked;
+    }
+
     /// A button; `on` draws it highlighted (a selected choice). True when clicked.
     pub fn button(self: *Ui, label: []const u8, on: bool) bool {
         const w = self.buttonWidth(label);
@@ -172,7 +197,7 @@ pub const Ui = struct {
             if (on) (if (hot) theme.button_on_hover else theme.button_on) else if (hot) theme.button_hover else theme.button_idle,
         );
         _ = self.textAt(self.x + 9, self.y + 4, label, theme.text_bright);
-        self.x += w + 6;
+        self.x += w + button_gap;
         return hot and self.clicked;
     }
 

@@ -318,6 +318,8 @@ pub const Edit = union(enum) {
     note_preset: u8,
     /// The user has seen the alarm banner.
     acknowledge,
+    /// Open the log file in the system's viewer (only asked where the log is a file).
+    open_log,
     /// Write the panels' settings to the view file.
     save_view,
     /// Which sections of the control window are open now (saved with the view).
@@ -343,6 +345,8 @@ pub const Snapshot = struct {
     review: ReviewStatus = .{},
     /// The panels' settings differ from the view file (or, with none, from launch).
     view_unsaved: bool = false,
+    /// The log goes to a file (dimna started with no terminal): a button opens it.
+    log_is_file: bool = false,
     quit_prompt: QuitPrompt = .{},
     /// One line about the source ("Open Ephys acquisition board   56 channels at 30000 Hz").
     about_buf: [160]u8 = undefined,
@@ -615,7 +619,7 @@ fn quitPrompt(ui: *ui_mod.Ui, q: *const QuitPrompt, shared: *Shared) void {
     if (ui.button(i18n.text(.btn_cancel), false)) shared.push(.{ .quit_answer = .cancel });
 }
 
-/// The display's latency and losses, and Save view / Quit.
+/// The display's latency and losses, and Show log / Save view / Quit.
 fn statusSection(ui: *ui_mod.Ui, snap: *const Snapshot, shared: *Shared) void {
     var buf: [160]u8 = undefined;
     const st = snap.status;
@@ -627,7 +631,17 @@ fn statusSection(ui: *ui_mod.Ui, snap: *const Snapshot, shared: *Shared) void {
     } else ui.text(i18n.text(.status_starting), theme.text_dim);
     if (st.lost > 0) ui.text(i18n.count(&buf, "status_display_skipped", st.lost, .{ .blocks = st.lost }), theme.text_warn);
     if (snap.ring_overflow > 0) ui.text(i18n.fmt(&buf, .status_ring_overflow, .{ .count = snap.ring_overflow }), theme.text_warn);
+    // Show log is a link, not a third button: it is looked at now and then, and stands
+    // apart from the two that act on the session.
+    const before = ui.x;
     ui.alignEnd(170, &.{ i18n.text(.btn_save_view), i18n.text(.btn_quit) });
+    if (snap.log_is_file) {
+        // Room made on the left, so that the buttons stay where they are; not at a row's
+        // start, nor over the status text.
+        const room = ui.linkWidth(i18n.text(.btn_log)) + ui_mod.Ui.link_gap;
+        if (ui.x >= before + room) ui.space(-room);
+        if (ui.link(i18n.text(.btn_log))) shared.push(.open_log);
+    }
     // Lit while the panels' settings differ from what is saved.
     if (ui.button(i18n.text(.btn_save_view), snap.view_unsaved)) shared.push(.save_view);
     if (ui.button(i18n.text(.btn_quit), false)) shared.push(.quit);
@@ -1409,6 +1423,8 @@ fn layoutBase() Snapshot {
     setText(&base.notes.recent[1].buf, &base.notes.recent[1].len, "moved");
     base.notes.num_recent = 2;
     base.view_unsaved = true;
+    // The widest bottom row: the Log button beside Save view and Quit.
+    base.log_is_file = true;
     base.set.items[0] = layoutPanel("Port A", .electrode, 6);
     base.set.len = 1;
     return base;

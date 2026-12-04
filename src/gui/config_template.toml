@@ -91,6 +91,12 @@
 #control = true
 #tiles = true
 
+# The splash: when it starts, dimna shows its icon, its version and a line from the tales
+# of Kalila and Dimna (in this program's words), another at each start. A window of its
+# own on Windows and for the Mac app; in the terminal, where it was started from one;
+# else over the display. It goes after 7 seconds, or at a click.
+#splash = true
+
 # The spike sound monitor, its volume in dB (-60 to 12), and the sound device's period in
 # frames (a power of two from 16 to 1024; smaller is quicker, if the device allows it).
 #audio = true

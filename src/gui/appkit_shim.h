@@ -124,6 +124,19 @@ int dimna_aw_top_cut(DimnaAwWindow *w, double cut[3]);
 // answer. Returns 0 for the first button, 1 for the second. For what a program started
 // from Finder must say before it has a window (it has no terminal to say it in).
 int dimna_aw_alert(const char *title, const char *text, const char *first, const char *second);
+// The splash: a small panel above every window, with the icon (an image file's bytes,
+// PNG), `title` and `line` under it, on the icon's cream (`back`, three bytes). On the
+// main thread before the loop runs, or from any thread once it does; returns at once. It
+// goes when `dimna_aw_splash_ready` has been called and `seconds` have passed, after a
+// minute whatever happens, at a click on it, at `dimna_aw_splash_close`, and before
+// `dimna_aw_alert` shows its dialog (which it would cover). The rule is splash.zig's
+// `windowOver`, said again here because the panel's timer is AppKit's.
+void dimna_aw_splash_show(const void *icon, size_t icon_len, const char *title, const char *line,
+                          const unsigned char back[3], double seconds);
+// The display has drawn a frame. Any thread.
+void dimna_aw_splash_ready(void);
+// Takes the splash away now. Any thread; does not wait.
+void dimna_aw_splash_close(void);
 // The application's picture in the Dock and the application switcher, from an image
 // file's bytes (PNG). Any thread; the first call counts.
 void dimna_aw_set_icon(const void *bytes, size_t len);

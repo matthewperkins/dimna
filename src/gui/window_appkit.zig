@@ -89,6 +89,29 @@ pub fn alert(title: [:0]const u8, text: [:0]const u8, first: [:0]const u8, secon
     return c.dimna_aw_alert(title.ptr, text.ptr, first.ptr, if (second) |s| s.ptr else null) == 0;
 }
 
+/// The splash as a panel above every window (appkit_shim.m): the icon (a PNG's bytes),
+/// "dimna `version`" and `line`. On the main thread before `run`, or from any thread
+/// under it; returns at once. It goes `seconds` after it came, once `splashReady` has
+/// been called; at a click; at `splashClose`; and before `alert`.
+pub fn splashShow(icon: []const u8, version: []const u8, line: []const u8, seconds: f64) void {
+    var title_buf: [64:0]u8 = undefined;
+    var line_buf: [200:0]u8 = undefined;
+    const title = std.fmt.bufPrintSentinel(&title_buf, "dimna {s}", .{version}, 0) catch return;
+    const text = std.fmt.bufPrintSentinel(&line_buf, "{s}", .{line}, 0) catch return;
+    const back = @import("splash.zig").backing;
+    c.dimna_aw_splash_show(icon.ptr, icon.len, title.ptr, text.ptr, &back, seconds);
+}
+
+/// The display has drawn a frame: the splash may go when its time is up.
+pub fn splashReady() void {
+    c.dimna_aw_splash_ready();
+}
+
+/// Takes the splash away now.
+pub fn splashClose() void {
+    c.dimna_aw_splash_close();
+}
+
 /// `window.run` on macOS: `body` on a new thread, AppKit's loop on this one (the main
 /// thread) until `body` returns; then `body`'s result. Called elsewhere than on the main
 /// thread, it calls `body` on the calling thread, with no loop (its windows then fail).

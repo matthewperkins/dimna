@@ -207,6 +207,7 @@ pub const status_display_skipped_one = "ekran pominął {[blocks]d} blok";
 pub const status_display_skipped_few = "ekran pominął {[blocks]d} bloki";
 pub const status_display_skipped_many = "ekran pominął {[blocks]d} bloków";
 pub const status_ring_overflow = "PRZEPEŁNIENIE BUFORA AKWIZYCJI {[count]d}";
+pub const btn_log = "Pokaż dziennik";
 pub const btn_save_view = "Zapisz widok";
 pub const btn_quit = "Wyjdź";
 pub const btn_record = "Nagrywaj";

@@ -78,6 +78,29 @@ const max_draws = display_mod.max_draws;
 const max_fills = display_mod.max_fills;
 const files = @import("files.zig");
 const start_win32 = @import("start_win32.zig");
+const splash_mod = @import("splash.zig");
+/// The splash as a window of the system's own, up before anything else and above every
+/// window: Windows (splash_win32.zig) and the Mac app (a panel, appkit_shim.m). Elsewhere
+/// these do nothing, and the splash is in the terminal or drawn over the display.
+const splash_window = switch (builtin.os.tag) {
+    .windows => @import("splash_win32.zig"),
+    .macos => struct {
+        const appkit = @import("window_appkit.zig");
+        fn show(version: []const u8, line: []const u8) void {
+            appkit.splashShow(@embedFile("dimna-icon.png"), version, line, splash_mod.seconds);
+        }
+        const ready = appkit.splashReady;
+        const close = appkit.splashClose;
+    },
+    else => struct {
+        fn show(_: []const u8, _: []const u8) void {}
+        fn ready() void {}
+        fn close() void {}
+    },
+};
+/// The splash drawn over the display, where there is neither a window of the system's
+/// for it nor a terminal: its line, set by `start`.
+var display_splash_line: ?[]const u8 = null;
 const config_template = @import("config_template.zig");
 const renderViews = files.renderViews;
 const writeAtomic = files.writeAtomic;
@@ -142,9 +165,12 @@ pub fn main(init: std.process.Init) !u8 {
     // Started from a shortcut there, an error is said in a dialog: the log is in a file.
     const status = start(init) catch |e| {
         log.err("dimna stopped: {t}", .{e});
+        splash_window.close();
         start_win32.stopped();
         return e;
     };
+    // Before the dialog, which the splash would cover.
+    splash_window.close();
     if (status != 0) start_win32.stopped();
     return status;
 }
@@ -193,6 +219,22 @@ fn start(init: std.process.Init) !u8 {
     gpu_mod.trace_reach = args.trace_reach;
     // `--print-scheme`: derive and print the colours of an image, without a window or the board.
     if (args.print_scheme.len > 0) return scheme.printCommand(io, gpa, args.print_scheme, args.swatch, args.scheme_invent);
+    // The splash now, before the graphics and the board, which take seconds. Where it
+    // goes depends on how dimna was started:
+    // - Windows: a window of its own, always;
+    // - from a terminal (Linux, macOS): into that terminal, the icon in characters;
+    // - the Mac app (no terminal): a panel of its own;
+    // - Linux with no terminal (a desktop launcher): over the display, once it is there.
+    if (splashWanted(&args)) {
+        const line = splashLine(io, &env);
+        if (builtin.os.tag == .windows) {
+            splash_window.show(dimna.version, line);
+        } else if (std.c.isatty(2) != 0) {
+            terminalSplash(gpa, init.environ_map, line);
+        } else if (builtin.os.tag == .macos) {
+            splash_window.show(dimna.version, line);
+        } else display_splash_line = line;
+    }
     // No config file: one is written with every setting commented out, so that what can
     // be set is found in the file itself. Never over a file that is there.
     if (config_path.len > 0) {
@@ -214,6 +256,66 @@ fn start(init: std.process.Init) !u8 {
     // Everything else is the display's, run where this system's windowing wants it (on
     // Linux: here, on the main thread).
     return window_mod.run(runDisplay, .{ init, &env, &args, config_path, views_path });
+}
+
+/// The log is in a file and not on a terminal: started as the Mac app (its launcher sets
+/// `DIMNA_APP` and writes ~/Library/Logs/dimna/dimna.log), or on Windows from the Start
+/// menu, a shortcut or Explorer (start_win32.zig).
+fn logIsFile() bool {
+    return switch (builtin.os.tag) {
+        .macos => std.c.getenv("DIMNA_APP") != null,
+        .windows => start_win32.where == .file,
+        else => false,
+    };
+}
+
+extern "c" fn system(command: [*:0]const u8) c_int;
+
+/// Opens the log file in the system's viewer for it (the control window's button).
+fn openLog() void {
+    switch (builtin.os.tag) {
+        .macos => _ = system("open \"$HOME/Library/Logs/dimna/dimna.log\""),
+        .windows => start_win32.openLog(),
+        else => {},
+    }
+}
+
+/// The splash is shown: asked for (the default), and not in a run with an end set or a
+/// script (tests, measurements).
+fn splashWanted(args: *const Args) bool {
+    return args.splash and args.seconds == 0 and args.script.len == 0;
+}
+
+/// The splash's line for this start, and the count of starts moved on by one. The count
+/// is kept beside the notes log; without it, the first line every time.
+fn splashLine(io: Io, env: *const Env) []const u8 {
+    var count: u64 = 0;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (splash_mod.countPath(&path_buf, env.home, env.state_home)) |path| {
+        var number_buf: [24]u8 = undefined;
+        if (Io.Dir.cwd().readFile(io, path, &number_buf)) |text| count = splash_mod.parseCount(text) else |_| {}
+        // The folder is the notes log's, which may not have been made yet.
+        if (std.fs.path.dirname(path)) |dir| Io.Dir.cwd().createDirPath(io, dir) catch {};
+        const next = std.fmt.bufPrint(&number_buf, "{d}\n", .{count +% 1}) catch "";
+        files.writeAtomic(io, path, next) catch |e| log.info("the splash's count of starts could not be written to {s} ({t}); the same line next time", .{ path, e });
+    }
+    return splash_mod.line(count);
+}
+
+/// The splash in the terminal dimna was started from: the version, the line and the icon
+/// in characters, tinted where the terminal has colours (splash.zig, `writeArt`). Above
+/// the log, which follows it there.
+fn terminalSplash(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map, line: []const u8) void {
+    const img = scheme.decode(@embedFile("dimna-icon.png")) catch return;
+    defer img.deinit();
+    const buf = gpa.alloc(u8, 96 * 1024) catch return;
+    defer gpa.free(buf);
+    var out: Io.Writer = .fixed(buf);
+    var title_buf: [48]u8 = undefined;
+    const title = std.fmt.bufPrint(&title_buf, "dimna {s}", .{dimna.version}) catch "dimna";
+    const mode = splash_mod.termColour(environ.get("NO_COLOR"), environ.get("COLORTERM"), environ.get("TERM"));
+    splash_mod.writeArt(&out, img.rgb, img.w, img.h, mode, title, line) catch return;
+    std.debug.print("{s}", .{out.buffered()});
 }
 
 /// No board could be opened. Started with no terminal (the Mac app, whose launcher sets
@@ -245,6 +347,8 @@ fn simulateInstead(err: anyerror) bool {
                 \\
                 \\The log is in {s}.
             , .{ err, start_win32.log_path }) catch return false;
+            // The splash is above every window, and would cover the dialog.
+            splash_window.close();
             break :blk start_win32.alert("No acquisition board found", text, true);
         },
         else => return false,
@@ -414,6 +518,19 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // The parts the loop uses all the time. They stay at these addresses across a restart;
     // their contents, and pl.fs, pl.nch and pl.bs, change.
     const display = &pl.display;
+    // The splash over the display (where `start` chose that): the icon, the version and
+    // the line, for the first seconds or until a key or a click.
+    var splash: display_mod.Splash = .{};
+    var splash_until_ns: i128 = 0;
+    var splash_runs: []splash_mod.Run = &.{};
+    defer gpa.free(splash_runs);
+    if (display_splash_line) |line| show: {
+        const img = scheme.decode(@embedFile("dimna-icon.png")) catch break :show;
+        defer img.deinit();
+        splash_runs = splash_mod.iconRuns(gpa, img.rgb, img.w, img.h, display_mod.Splash.backing) catch break :show;
+        splash = .{ .runs = splash_runs, .icon_w = @intCast(img.w), .icon_h = @intCast(img.h), .line = line };
+        splash_until_ns = nowNs() + splash_mod.seconds * std.time.ns_per_s;
+    }
     // Panels of the config left out (an unplugged headstage): said over the display too,
     // or it looks as if the config had been misread. In English only, as the log is.
     var panels_notice: display_mod.Notice = .{};
@@ -562,6 +679,16 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         const drained_ns = nowNs();
 
         var input = win.takeInput();
+        // The splash goes at a key or a click, which then does nothing else.
+        if (splash_until_ns != 0 and nowNs() < splash_until_ns and
+            (input.num_keys > 0 or input.clicks > 0 or input.right_clicks > 0 or input.middle_clicks > 0))
+        {
+            splash_until_ns = 0;
+            input.num_keys = 0;
+            input.clicks = 0;
+            input.right_clicks = 0;
+            input.middle_clicks = 0;
+        }
         if (args.script.len > 0) runScript(args.script, &script_pos, @as(f64, @floatFromInt(nowNs() - t_start)) / 1e9, &input, display);
         // Input goes to the panel under the pointer.
         display.pointAt(
@@ -622,6 +749,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 .note_preset => |n| notes.stampPreset(n, note_stamp, recording.sessionPath()),
                 .acknowledge => display.acknowledged = true,
                 .control_view => |v| control_view = v,
+                .open_log => openLog(),
                 .save_view => if (view_file.save(io, views_path, view)) |_| {
                     board_ctl.status.say(.note_view_saved, .{ .path = views_path });
                 } else |err| board_ctl.status.say(.note_cannot_save, .{ .path = views_path, .err = err }),
@@ -928,6 +1056,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         audio_shared.alarm.store(status.alarm_len > 0, .monotonic);
         status.recording = recording.active();
         // One banner at a time: the language's first, then the colour scheme's.
+        status.splash = if (nowNs() < splash_until_ns) &splash else null;
         status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (panels_notice.shown(nowNs())) &panels_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
         status.rec_seconds = recording.seconds(nowNs());
         if (input.num_keys > 0 or input.scroll_x != 0 or input.scroll_y != 0 or input.pinch != 1 or
@@ -954,6 +1083,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 .quit_prompt = board_ctl.quit_prompt,
                 .review = review.status(newest, pl.fs),
                 .view_unsaved = view_file.unsaved(view),
+                .log_is_file = logIsFile(),
                 .notes = session.notesStatus(&notes, pl.fs),
                 .audio = session.audioStatus(display, &audio_shared, layout),
                 .about_buf = about_b,
@@ -1003,7 +1133,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 parts.n += 1;
             }
             switch (result) {
-                .presented => {},
+                // Windows: the splash window may go when its time is up.
+                .presented => splash_window.ready(),
                 .out_of_date => {
                     win.resized = true;
                     win.frame_ready = true;

@@ -625,6 +625,118 @@ int dimna_aw_top_cut(DimnaAwWindow *w, double cut[3]) {
     return 1;
 }
 
+// ---- the splash ----
+
+// A click anywhere on the panel sends it away.
+@interface DimnaSplashPanel : NSPanel
+@end
+static void splashCloseOnMain(void);
+@implementation DimnaSplashPanel
+- (void)mouseDown:(NSEvent *)event {
+    (void)event;
+    splashCloseOnMain();
+}
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+@end
+
+static DimnaSplashPanel *splash_panel;
+static NSTimer *splash_timer;
+static double splash_shown, splash_seconds;
+static atomic_int splash_ready, splash_close_asked;
+
+static void splashCloseOnMain(void) {
+    [splash_timer invalidate];
+    splash_timer = nil;
+    [splash_panel orderOut:nil];
+    splash_panel = nil;
+}
+
+static NSTextField *splashLabel(NSString *text, NSFont *font, NSColor *colour) {
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = font;
+    label.textColor = colour;
+    label.alignment = NSTextAlignmentCenter;
+    [label sizeToFit];
+    return label;
+}
+
+void dimna_aw_splash_show(const void *icon, size_t icon_len, const char *title, const char *line,
+                          const unsigned char back[3], double seconds) {
+    NSData *data = [NSData dataWithBytes:icon length:icon_len];
+    NSString *t = [NSString stringWithUTF8String:title ? title : ""];
+    NSString *l = [NSString stringWithUTF8String:line ? line : ""];
+    NSColor *cream = [NSColor colorWithSRGBRed:back[0] / 255.0 green:back[1] / 255.0 blue:back[2] / 255.0 alpha:1];
+    void (^work)(void) = ^{
+      ensureApp();
+      if (splash_panel) return;
+      const CGFloat pad = 28, icon_side = 256;
+      NSTextField *title_label = splashLabel(t, [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold],
+                                             [NSColor colorWithSRGBRed:40 / 255.0 green:34 / 255.0 blue:28 / 255.0 alpha:1]);
+      NSFont *italic = [[NSFontManager sharedFontManager] convertFont:[NSFont systemFontOfSize:15]
+                                                          toHaveTrait:NSItalicFontMask];
+      NSTextField *line_label = splashLabel(l, italic,
+                                            [NSColor colorWithSRGBRed:70 / 255.0 green:60 / 255.0 blue:50 / 255.0 alpha:1]);
+      CGFloat text_w = MAX(title_label.frame.size.width, line_label.frame.size.width);
+      CGFloat width = ceil(MAX(icon_side, text_w) + 2 * pad);
+      CGFloat title_h = title_label.frame.size.height, line_h = line_label.frame.size.height;
+      CGFloat height = ceil(pad + icon_side + 16 + title_h + 8 + line_h + pad);
+      DimnaSplashPanel *panel = [[DimnaSplashPanel alloc]
+          initWithContentRect:NSMakeRect(0, 0, width, height)
+                    styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                      backing:NSBackingStoreBuffered
+                        defer:NO];
+      panel.level = NSFloatingWindowLevel;
+      panel.releasedWhenClosed = NO;
+      panel.hidesOnDeactivate = NO;
+      panel.opaque = NO;
+      panel.backgroundColor = [NSColor clearColor];
+      panel.hasShadow = YES;
+      panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+      NSView *content = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+      content.wantsLayer = YES;
+      content.layer.backgroundColor = cream.CGColor;
+      content.layer.cornerRadius = 14;
+      content.layer.masksToBounds = YES;
+      // AppKit's y runs up from the bottom: the icon is at the top, the line at the bottom.
+      NSImageView *image_view = [[NSImageView alloc]
+          initWithFrame:NSMakeRect((width - icon_side) / 2, height - pad - icon_side, icon_side, icon_side)];
+      image_view.image = [[NSImage alloc] initWithData:data];
+      image_view.imageScaling = NSImageScaleProportionallyUpOrDown;
+      [content addSubview:image_view];
+      title_label.frame = NSMakeRect(0, pad + line_h + 8, width, title_h);
+      line_label.frame = NSMakeRect(0, pad, width, line_h);
+      [content addSubview:title_label];
+      [content addSubview:line_label];
+      panel.contentView = content;
+      [panel center];
+      [panel orderFrontRegardless];
+      splash_panel = panel;
+      splash_shown = CACurrentMediaTime();
+      splash_seconds = seconds;
+      splash_timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        double elapsed = CACurrentMediaTime() - splash_shown;
+        if (atomic_load(&splash_close_asked) || elapsed >= 60 ||
+            (atomic_load(&splash_ready) && elapsed >= splash_seconds))
+            splashCloseOnMain();
+      }];
+      // In the common modes, so that it also runs while a dialog or a menu is up.
+      [[NSRunLoop mainRunLoop] addTimer:splash_timer forMode:NSRunLoopCommonModes];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+void dimna_aw_splash_ready(void) { atomic_store(&splash_ready, 1); }
+
+void dimna_aw_splash_close(void) {
+    atomic_store(&splash_close_asked, 1);
+    if ([NSThread isMainThread]) splashCloseOnMain();
+    else dispatch_async(dispatch_get_main_queue(), ^{ splashCloseOnMain(); });
+}
+
 int dimna_aw_alert(const char *title, const char *text, const char *first, const char *second) {
     NSString *t = [NSString stringWithUTF8String:title ? title : ""];
     NSString *x = [NSString stringWithUTF8String:text ? text : ""];
@@ -633,6 +745,8 @@ int dimna_aw_alert(const char *title, const char *text, const char *first, const
     __block int answer = 0;
     void (^work)(void) = ^{
       ensureApp();
+      // The splash is above every window, and would cover the dialog.
+      splashCloseOnMain();
       if (NSApp.activationPolicy != NSApplicationActivationPolicyRegular)
           [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
       NSAlert *alert = [NSAlert new];

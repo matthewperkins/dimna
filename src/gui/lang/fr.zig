@@ -201,6 +201,7 @@ pub const status_starting = "démarrage";
 pub const status_display_skipped_one = "affichage : {[blocks]d} bloc sauté";
 pub const status_display_skipped_other = "affichage : {[blocks]d} blocs sautés";
 pub const status_ring_overflow = "DÉBORDEMENT DU TAMPON D'ACQUISITION {[count]d}";
+pub const btn_log = "Voir le journal";
 pub const btn_save_view = "Sauvegarder la vue";
 pub const btn_quit = "Quitter";
 pub const btn_record = "Enregistrer";

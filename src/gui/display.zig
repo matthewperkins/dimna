@@ -8,6 +8,7 @@ const Gpu = gpu_mod.Gpu;
 const font = @import("font.zig");
 const theme = @import("theme.zig");
 const format = @import("format.zig");
+const splash_mod = @import("splash.zig");
 const i18n = @import("i18n.zig");
 const fmtSpan = format.fmtSpan;
 const fmtScale = format.fmtScale;
@@ -23,7 +24,7 @@ const panels_mod = dimna.panels;
 const Panel = panels_mod.Panel;
 const log = std.log.scoped(.dimna);
 
-pub const max_text_vertices = 24 * 1024;
+pub const max_text_vertices = 72 * 1024;
 
 /// Per panel: two dividers, the target bar, and the sweep cursor's two.
 pub const max_fills = 5 * panels_mod.max_panels;
@@ -101,6 +102,8 @@ pub const Status = struct {
     warning_len: usize = 0,
     /// A notice over the display while it lasts (`Notice.shown`).
     notice: ?*const Notice = null,
+    /// The splash, while it is up (the main loop decides): drawn over everything else.
+    splash: ?*const Splash = null,
 
     pub fn alarm(self: *const Status) []const u8 {
         return self.alarm_buf[0..self.alarm_len];
@@ -112,6 +115,19 @@ pub const Status = struct {
 
 /// A message over the display for its first seconds (where the colour scheme came from),
 /// two lines, then gone by itself.
+/// The splash of the first seconds: the icon, the version and one line (splash.zig).
+pub const Splash = struct {
+    /// The icon as runs of one colour, laid over `backing` already.
+    runs: []const splash_mod.Run = &.{},
+    icon_w: u16 = 0,
+    icon_h: u16 = 0,
+    line: []const u8 = "",
+
+    pub const backing = splash_mod.backing;
+    const title_colour: font.Colour = .{ 40, 34, 28, 255 };
+    const line_colour: font.Colour = .{ 70, 60, 50, 255 };
+};
+
 pub const Notice = struct {
     line1_buf: [200]u8 = undefined,
     line1_len: usize = 0,
@@ -1213,6 +1229,7 @@ pub const Display = struct {
         if (self.set.len > 1) targetBar(&o, self.set.items[self.target].pixelRect(width, height));
         if (o.band_tip) |p| bandTip(&o, p, self.pointer_fx * @as(f64, @floatFromInt(width)), self.pointer_fy * @as(f64, @floatFromInt(height)), width);
         if (self.help and o.line_h > 0) helpPanel(&o, width, height);
+        if (status.splash) |s| if (o.line_h > 0) splashBox(&o, s, width, height);
         return .{ .draws = draws[0..o.nd], .fills = fills[0..o.nf], .text = batch.vertices[0..batch.len] };
     }
 
@@ -1862,6 +1879,40 @@ fn alarmBar(o: *Output, status: Status, below_badge: bool, width: u32) void {
             theme.alarm_hint_text,
         );
     }
+}
+
+/// The splash: a box in the middle of the display with the icon, "dimna" and its version
+/// under it, and the line under that. The icon is doubled on a tall display.
+fn splashBox(o: *Output, s: *const Splash, width: u32, height: u32) void {
+    const batch = o.batch;
+    const line_h = o.line_h;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    var title_buf: [48]u8 = undefined;
+    const title = format.fmt(&title_buf, "dimna {s}", .{dimna.version});
+    const scale: f32 = if (h >= 1400) 2 else 1;
+    const icon_w = @as(f32, @floatFromInt(s.icon_w)) * scale;
+    const icon_h = @as(f32, @floatFromInt(s.icon_h)) * scale;
+    const pad: f32 = 28;
+    const text_w = @max(batch.font.width(title), batch.font.width(s.line));
+    const box_w = @min(w, @max(icon_w, text_w) + 2 * pad);
+    const box_h = @min(h, pad + icon_h + 16 + line_h + 8 + line_h + pad);
+    const x = @round((w - box_w) / 2);
+    const y = @round((h - box_h) / 2);
+    const back: font.Colour = .{ Splash.backing[0], Splash.backing[1], Splash.backing[2], 255 };
+    batch.rect(x, y, box_w, box_h, back);
+    const ix = @round((w - icon_w) / 2);
+    const iy = y + pad;
+    for (s.runs) |r| batch.rect(
+        ix + @as(f32, @floatFromInt(r.x)) * scale,
+        iy + @as(f32, @floatFromInt(r.y)) * scale,
+        @as(f32, @floatFromInt(r.w)) * scale,
+        scale,
+        r.colour,
+    );
+    const ty = iy + icon_h + 16;
+    _ = batch.text((w - batch.font.width(title)) / 2, ty, title, Splash.title_colour);
+    _ = batch.text((w - batch.font.width(s.line)) / 2, ty + line_h + 8, s.line, Splash.line_colour);
 }
 
 /// A notice: two centred lines on a dark box, a third of the way down the display.
@@ -3065,6 +3116,56 @@ test "no threshold line where the plan says there is none" {
         frameState(st, c[0]);
         try testing.expectEqual(c[1], (try thresholdRects(st, vertices)).len);
     }
+}
+
+test "the splash is a centred box over everything, with dimna's own icon inside it and room left in the batch" {
+    const st = try testing.allocator.create(FrameState);
+    defer testing.allocator.destroy(st);
+    const vertices = try testing.allocator.alloc(font.Vertex, max_text_vertices);
+    defer testing.allocator.free(vertices);
+    frameState(st, 16);
+    const layout = frameLayout();
+    const face = frameFont(16, false);
+    var draws: [max_draws]gpu_mod.PanelDraw = undefined;
+    var fills: [max_fills]gpu_mod.Fill = undefined;
+    var gains: [gpu_mod.max_rows * gpu_mod.max_gain_panels]f32 = undefined;
+    const surface: Surface = .{ .width = st.width, .height = st.height, .nch = frame_nch, .hist_cap = st.hist_cap, .dec_cap = 1 << 17, .row_gains = &gains };
+    var batch: font.Batch = .{ .font = &face, .vertices = vertices };
+    const without = st.display.frame(surface, &layout, frame_newest, st.review, st.status, &st.notes, &batch, &draws, &fills).text.len;
+
+    // The real icon, as main.zig makes it.
+    const scheme = @import("scheme.zig");
+    const img = try scheme.decode(@embedFile("dimna-icon.png"));
+    defer img.deinit();
+    const runs = try splash_mod.iconRuns(testing.allocator, img.rgb, img.w, img.h, Splash.backing);
+    defer testing.allocator.free(runs);
+    const splash: Splash = .{ .runs = runs, .icon_w = @intCast(img.w), .icon_h = @intCast(img.h), .line = splash_mod.line(0) };
+    st.status.splash = &splash;
+    batch = .{ .font = &face, .vertices = vertices };
+    const text = st.display.frame(surface, &layout, frame_newest, st.review, st.status, &st.notes, &batch, &draws, &fills).text;
+    // Everything of the frame without it comes first, unchanged in number; then the box.
+    try testing.expect(text.len > without);
+    // Nothing was dropped for want of room (a full batch drops quads without a word).
+    try testing.expect(text.len + 6 * 200 <= max_text_vertices);
+    const box = text[without..][0..6];
+    const w: f32 = @floatFromInt(st.width);
+    const h: f32 = @floatFromInt(st.height);
+    const back: font.Colour = .{ Splash.backing[0], Splash.backing[1], Splash.backing[2], 255 };
+    try testing.expectEqualSlices(u8, &back, &box[0].colour);
+    // Centred both ways, to the pixel.
+    try testing.expect(@abs((box[0].pos[0] + box[2].pos[0]) - w) <= 1);
+    try testing.expect(@abs((box[0].pos[1] + box[2].pos[1]) - h) <= 1);
+    // The icon's runs follow, each inside the box and in its own colour; the first is the
+    // icon's dark outline at its top edge, 28 pixels under the box's top.
+    for (runs, 0..) |r, i| {
+        const v = text[without + 6 * (1 + i) ..][0..6];
+        try testing.expectEqualSlices(u8, &r.colour, &v[0].colour);
+        try testing.expect(v[0].pos[0] >= box[0].pos[0] and v[2].pos[0] <= box[2].pos[0]);
+        try testing.expect(v[0].pos[1] >= box[0].pos[1] and v[2].pos[1] <= box[2].pos[1]);
+    }
+    try testing.expectEqual(box[0].pos[1] + 28 + @as(f32, @floatFromInt(runs[0].y)), text[without + 6].pos[1]);
+    // After the runs: the title and the line, as glyphs.
+    try testing.expect(text.len > without + 6 * (1 + runs.len) + 6 * splash.line.len / 2);
 }
 
 /// A display with Port A (32 rows, the whole height) and AUX, the pointer on row `row`.

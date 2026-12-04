@@ -21,6 +21,7 @@ test {
     _ = @import("present_log.zig");
     _ = @import("scheme.zig");
     _ = @import("shape.zig");
+    _ = @import("splash.zig");
     _ = @import("start_win32.zig");
     _ = @import("steady.zig");
     _ = @import("text_backend.zig");
@@ -34,6 +35,7 @@ test {
         _ = @import("audio_wasapi.zig");
         _ = @import("text_dwrite.zig");
         _ = @import("window_win32.zig");
+        _ = @import("splash_win32.zig");
     }
     if (@import("builtin").os.tag == .macos) {
         _ = @import("audio_coreaudio.zig");

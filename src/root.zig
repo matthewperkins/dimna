@@ -11,6 +11,8 @@ pub const reopen = @import("reopen.zig");
 pub const sim = @import("sim.zig");
 pub const source = @import("source.zig");
 pub const record = @import("record.zig");
+/// dimna's version, from build.zig.zon.
+pub const version: []const u8 = @import("build_info").version;
 pub const disk = @import("disk.zig");
 pub const probe = @import("probe.zig");
 pub const events = @import("events.zig");

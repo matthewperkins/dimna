@@ -201,6 +201,7 @@ pub const status_starting = "startet";
 pub const status_display_skipped_one = "Anzeige übersprang {[blocks]d} Block";
 pub const status_display_skipped_other = "Anzeige übersprang {[blocks]d} Blöcke";
 pub const status_ring_overflow = "ÜBERLAUF DES AKQUISITIONSRINGS {[count]d}";
+pub const btn_log = "Protokoll zeigen";
 pub const btn_save_view = "Ansicht speichern";
 pub const btn_quit = "Beenden";
 pub const btn_record = "Aufnehmen";

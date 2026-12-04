@@ -490,6 +490,8 @@ fn addGui(
         m.linkSystemLibrary("xkbcommon", .{});
         // Sound: ALSA's API (PipeWire serves it on a desktop).
         m.linkSystemLibrary("alsa", .{});
+        // The icon, for the splash (main.zig).
+        m.addAnonymousImport("dimna-icon.png", .{ .root_source_file = b.path("packaging/icon/dimna-256.png") });
         inline for (shader_names, inputs.shaders) |name, spv| {
             m.addAnonymousImport(name ++ ".spv", .{ .root_source_file = spv });
         }
@@ -573,6 +575,8 @@ fn addWinGui(
         m.addIncludePath(b.path("vendor/stb"));
         // The window; the compositor's refresh timing.
         m.linkSystemLibrary("user32", win_lib);
+        // The splash window's drawing (splash_win32.zig).
+        m.linkSystemLibrary("gdi32", win_lib);
         m.linkSystemLibrary("dwmapi", win_lib);
         // The picture the default colours are taken from (main.zig).
         m.addAnonymousImport("dimna-icon.png", .{ .root_source_file = b.path("packaging/icon/dimna-256.png") });

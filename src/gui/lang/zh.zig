@@ -199,6 +199,7 @@ pub const status_display = "显示 {[ms]d:.1} ms   {[fps]d} fps   已运行 {[se
 pub const status_starting = "正在启动";
 pub const status_display_skipped_other = "显示跳过 {[blocks]d} 个数据块";
 pub const status_ring_overflow = "采集缓冲区溢出 {[count]d}";
+pub const btn_log = "查看日志";
 pub const btn_save_view = "保存视图";
 pub const btn_quit = "退出";
 pub const btn_record = "记录";

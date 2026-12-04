@@ -186,6 +186,18 @@ pub fn alert(title: []const u8, text: []const u8, ask: bool) bool {
     return MessageBoxW(null, x, t, kind) == id_yes;
 }
 
+extern "shell32" fn ShellExecuteW(owner: ?HANDLE, verb: ?[*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: c_int) callconv(.winapi) ?HANDLE;
+
+/// Opens the log file in whatever Windows opens .log files with (Notepad, unless changed).
+/// It can be read while dimna writes it.
+pub fn openLog() void {
+    if (builtin.os.tag != .windows or where != .file) return;
+    var path16: [600]u16 = undefined;
+    const path = wide(&path16, log_path) orelse return;
+    const sw_shownormal = 1;
+    _ = ShellExecuteW(null, std.unicode.utf8ToUtf16LeStringLiteral("open"), path, null, null, sw_shownormal);
+}
+
 /// dimna is ending with an error and no dialog has said why: one that names the log.
 pub fn stopped() void {
     if (builtin.os.tag != .windows or where != .file or said) return;

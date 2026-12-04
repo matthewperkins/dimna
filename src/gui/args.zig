@@ -80,6 +80,8 @@ pub const Args = struct {
     record_dir: []const u8 = "~/dimna-recordings",
     /// The spike tiles (a third window).
     tiles: bool = true,
+    /// The splash of the first seconds (splash.zig).
+    splash: bool = true,
     /// The spike audio monitor.
     audio: bool = true,
     volume_db: f64 = -6,
@@ -168,6 +170,8 @@ pub const usage =
     \\  --sweep             all panels as a sweep (traces stand still, a cursor moves across)
     \\  --no-control        no control window
     \\  --no-tiles          no spike-tile window
+    \\  --no-splash         no icon, version and line from the tales when dimna starts
+    \\                      (in the config, splash = false)
     \\  --no-audio          no spike audio
     \\  --audio-period N    the sound device's period in frames: 16, 32, ... 1024 (default
     \\                      128); smaller is less latency (docs/tiles-and-audio.md)
@@ -264,6 +268,8 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.tiles_font_px = @intFromFloat(e.value.number);
         } else if (std.mem.eql(u8, e.key, "tiles") and e.value == .boolean) {
             a.tiles = e.value.boolean;
+        } else if (std.mem.eql(u8, e.key, "splash") and e.value == .boolean) {
+            a.splash = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "audio") and e.value == .boolean) {
             a.audio = e.value.boolean;
         } else if (std.mem.eql(u8, e.key, "audio_period") and e.value == .number) {
@@ -346,6 +352,8 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             a.present = .immediate;
         } else if (std.mem.eql(u8, arg, "--no-tiles")) {
             a.tiles = false;
+        } else if (std.mem.eql(u8, arg, "--no-splash")) {
+            a.splash = false;
         } else if (std.mem.eql(u8, arg, "--no-audio")) {
             a.audio = false;
         } else if (std.mem.eql(u8, arg, "--audio-period")) {

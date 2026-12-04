@@ -10,7 +10,7 @@ of sample history that only new samples are written to. The display reads the ac
 ring with a lossy reader, so it can never hold acquisition back, and nothing on this page
 touches what is recorded.
 
-Contents: [config](#config) · [keys and mouse](#keys-and-mouse) ·
+Contents: [config](#config) · [the splash](#the-splash) · [keys and mouse](#keys-and-mouse) ·
 [display filter](#display-filter) · [rows](#rows-filtered-as-they-are-or-hidden) ·
 [CAR](#common-average-reference-car) · [sweep mode and long time bases](#sweep-mode-and-long-time-bases) ·
 [triggered sweeps](#triggered-sweeps) · [slope trigger](#slope-trigger-spikes) ·
@@ -63,6 +63,24 @@ titled with what it shows (`A1`; `A` when the port has one headstage; `all`, `AU
 `TTL`; not the config's `name`), its time base and its scale per row, and its rows are
 numbered as on the headstage. The bottom right corner shows the latency and frame rate of
 the last second, and in amber how many blocks the display skipped, if any.
+
+## The splash
+
+When it starts, dimna shows its icon, its version and one line from the tales of Kalila and
+Dimna, the book it is named after: twenty of them, in this program's own words and not a
+translation's, the next at each start. Where it appears depends on how dimna was started:
+
+| started | the splash |
+|---|---|
+| on Windows | a small window of its own, at once and above every other window |
+| as the Mac app | the same, as a panel |
+| from a terminal (Linux, macOS) | in that terminal, above the log: the icon in characters, tinted with its colours where the terminal has them (`NO_COLOR` for none) |
+| on Linux with no terminal | over the display, once it is there |
+
+It goes 7 seconds after it came, and not before the display has drawn (so it covers the
+wait for the board); a click sends it away sooner, as does a key where it is over the
+display. `--no-splash`, or `splash = false` in the config, for none; a run with `--seconds`
+or a script has none.
 
 ## Keys and mouse
 

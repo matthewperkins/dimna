@@ -1,9 +1,11 @@
-== not recording, all open: 970 quads, ends at x 636 y 710
+== not recording, all open: 979 quads, ends at x 636 y 710
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -150,17 +152,19 @@ rect 642 674 34 24 { 38, 43, 54, 255 } -> panel 0 .{ .car = true }
 text 651 678 { 225, 230, 240, 255 } "on"
 rect 12 704 776 1 { 48, 52, 62, 255 }
 text 172 714 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== recording, all open: 1258 quads, ends at x 636 y 850
+== recording, all open: 1267 quads, ends at x 636 y 850
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
 text 44 70 { 255, 190, 90, 255 } "ACQUISITION RING OVERFLOW 7"
-rect 634 94 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
-text 643 98 { 225, 230, 240, 255 } "Save view"
-rect 578 94 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
-text 587 98 { 225, 230, 240, 255 } "Quit"
+text 660 98 { 150, 160, 178, 255 } "Show log"
+rect 660 115 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
+rect 546 94 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
+text 555 98 { 225, 230, 240, 255 } "Save view"
+rect 490 94 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
+text 499 98 { 225, 230, 240, 255 } "Quit"
 rect 12 124 776 1 { 48, 52, 62, 255 }
 rect 658 130 130 24 { 52, 96, 170, 255 } -> .{ .record = false }
 text 667 134 { 225, 230, 240, 255 } "Stop recording"
@@ -313,12 +317,14 @@ rect 642 814 34 24 { 38, 43, 54, 255 } -> panel 0 .{ .car = true }
 text 651 818 { 225, 230, 240, 255 } "on"
 rect 12 844 776 1 { 48, 52, 62, 255 }
 text 172 854 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== review active, all open: 852 quads, ends at x 636 y 682
+== review active, all open: 861 quads, ends at x 636 y 682
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -473,12 +479,14 @@ rect 402 214 170 24 { 38, 43, 54, 255 } -> .{ .quit_answer = .discard }
 text 411 218 { 225, 230, 240, 255 } "Quit without saving"
 rect 330 214 66 24 { 38, 43, 54, 255 } -> .{ .quit_answer = .cancel }
 text 339 218 { 225, 230, 240, 255 } "Cancel"
-== restart pending, all open: 956 quads, ends at x 636 y 766
+== restart pending, all open: 965 quads, ends at x 636 y 766
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -626,11 +634,13 @@ rect 642 730 34 24 { 38, 43, 54, 255 } -> panel 0 .{ .car = true }
 text 651 734 { 225, 230, 240, 255 } "on"
 rect 12 760 776 1 { 48, 52, 62, 255 }
 text 172 770 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== two panels: slope trigger, reference; all open: 1689 quads, ends at x 636 y 1110
+== two panels: slope trigger, reference; all open: 1698 quads, ends at x 636 y 1110
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 468 42 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 42 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 42 { 150, 160, 178, 255 } "Show log"
+rect 194 59 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 38 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 42 { 225, 230, 240, 255 } "Save view"
 rect 24 38 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1123,7 +1133,7 @@ rect 41 1074 30 24 { 52, 96, 170, 255 } -> panel 1 .{ .car_sub_row = 15 }
 text 48 1078 { 225, 230, 240, 255 } "16"
 rect 12 1104 776 1 { 48, 52, 62, 255 }
 text 172 1114 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== alarm, all open: 995 quads, ends at x 636 y 710
+== alarm, all open: 1004 quads, ends at x 636 y 710
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 rect 0 36 800 30 { 190, 25, 25, 245 }
@@ -1132,6 +1142,8 @@ rect 24 38 106 24 { 38, 43, 54, 255 } -> .{ .acknowledge = void }
 text 33 42 { 225, 230, 240, 255 } "Acknowledge"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1278,10 +1290,12 @@ rect 642 674 34 24 { 38, 43, 54, 255 } -> panel 0 .{ .car = true }
 text 651 678 { 225, 230, 240, 255 } "on"
 rect 12 704 776 1 { 48, 52, 62, 255 }
 text 172 714 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== other panels, all open: 1405 quads, ends at x 636 y 1014
+== other panels, all open: 1414 quads, ends at x 636 y 1014
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 724 42 { 150, 160, 178, 255 } "starting"
+text 194 42 { 150, 160, 178, 255 } "Show log"
+rect 194 59 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 38 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 42 { 225, 230, 240, 255 } "Save view"
 rect 24 38 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1534,12 +1548,14 @@ rect 358 978 26 24 { 38, 43, 54, 255 } -> panel 3 .{ .overlay = 11 }
 text 367 982 { 225, 230, 240, 255 } "+"
 rect 12 1008 776 1 { 48, 52, 62, 255 }
 text 172 1018 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== notes open: 585 quads, ends at x 636 y 402
+== notes open: 594 quads, ends at x 636 y 402
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1582,12 +1598,14 @@ text 715 370 { 225, 230, 240, 255 } "? Port A"
 text 388 370 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 396 776 1 { 48, 52, 62, 255 }
 text 172 406 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== audio open: 627 quads, ends at x 636 y 374
+== audio open: 636 quads, ends at x 636 y 374
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1647,12 +1665,14 @@ text 715 342 { 225, 230, 240, 255 } "? Port A"
 text 388 342 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 368 776 1 { 48, 52, 62, 255 }
 text 172 378 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== headstages open: 659 quads, ends at x 636 y 430
+== headstages open: 668 quads, ends at x 636 y 430
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1724,11 +1744,13 @@ text 715 398 { 225, 230, 240, 255 } "? Port A"
 text 388 398 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 424 776 1 { 48, 52, 62, 255 }
 text 172 434 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== Port B open of two panels: 921 quads, ends at x 636 y 550
+== Port B open of two panels: 930 quads, ends at x 636 y 550
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 468 42 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 42 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 42 { 150, 160, 178, 255 } "Show log"
+rect 194 59 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 38 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 42 { 225, 230, 240, 255 } "Save view"
 rect 24 38 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1951,12 +1973,14 @@ rect 41 514 30 24 { 52, 96, 170, 255 } -> panel 1 .{ .car_sub_row = 15 }
 text 48 518 { 225, 230, 240, 255 } "16"
 rect 12 544 776 1 { 48, 52, 62, 255 }
 text 172 554 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== all closed: 507 quads, ends at x 636 y 318
+== all closed: 516 quads, ends at x 636 y 318
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -1992,17 +2016,19 @@ text 715 286 { 225, 230, 240, 255 } "? Port A"
 text 388 286 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 312 776 1 { 48, 52, 62, 255 }
 text 172 322 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== all closed, recording: Headstages open by itself: 927 quads, ends at x 636 y 570
+== all closed, recording: Headstages open by itself: 936 quads, ends at x 636 y 570
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
 text 44 70 { 255, 190, 90, 255 } "ACQUISITION RING OVERFLOW 7"
-rect 634 94 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
-text 643 98 { 225, 230, 240, 255 } "Save view"
-rect 578 94 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
-text 587 98 { 225, 230, 240, 255 } "Quit"
+text 660 98 { 150, 160, 178, 255 } "Show log"
+rect 660 115 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
+rect 546 94 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
+text 555 98 { 225, 230, 240, 255 } "Save view"
+rect 490 94 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
+text 499 98 { 225, 230, 240, 255 } "Quit"
 rect 12 124 776 1 { 48, 52, 62, 255 }
 rect 658 130 130 24 { 52, 96, 170, 255 } -> .{ .record = false }
 text 667 134 { 225, 230, 240, 255 } "Stop recording"
@@ -2079,12 +2105,14 @@ text 715 538 { 225, 230, 240, 255 } "? Port A"
 text 388 538 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 564 776 1 { 48, 52, 62, 255 }
 text 172 574 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== all closed, Headstages open by itself: restart pending: 694 quads, ends at x 636 y 486
+== all closed, Headstages open by itself: restart pending: 703 quads, ends at x 636 y 486
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -2160,12 +2188,14 @@ text 715 454 { 225, 230, 240, 255 } "? Port A"
 text 388 454 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 480 776 1 { 48, 52, 62, 255 }
 text 172 490 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== all closed, Headstages open by itself: settings not the config file's: 788 quads, ends at x 636 y 486
+== all closed, Headstages open by itself: settings not the config file's: 797 quads, ends at x 636 y 486
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -2242,10 +2272,12 @@ text 715 454 { 225, 230, 240, 255 } "? Port A"
 text 388 454 { 150, 160, 178, 255 } "scroll   2.00 s   400 µV/row   raw"
 rect 12 480 776 1 { 48, 52, 62, 255 }
 text 172 490 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== AUX open of four panels: 676 quads, ends at x 636 y 454
+== AUX open of four panels: 685 quads, ends at x 636 y 454
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 724 42 { 150, 160, 178, 255 } "starting"
+text 194 42 { 150, 160, 178, 255 } "Show log"
+rect 194 59 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 38 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 42 { 225, 230, 240, 255 } "Save view"
 rect 24 38 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
@@ -2313,12 +2345,14 @@ text 739 422 { 225, 230, 240, 255 } "? TTL"
 text 348 422 { 150, 160, 178, 255 } "triggered   -10.0 / +40.0 ms   on TTL 2"
 rect 12 448 776 1 { 48, 52, 62, 255 }
 text 172 458 { 150, 160, 178, 255 } "Press ? on the display for its keys and mouse actions, and the tile window's."
-== panel summaries: triggered, filtered, TTL: 619 quads, ends at x 636 y 390
+== panel summaries: triggered, filtered, TTL: 628 quads, ends at x 636 y 390
 text 748 14 { 225, 230, 240, 255 } "dimna"
 text 460 14 { 150, 160, 178, 255 } "Simulator   40 channels at 30000 Hz"
 text 660 42 { 255, 190, 90, 255 } "disk nearly full"
 text 468 70 { 150, 160, 178, 255 } "display 4.3 ms   144 fps   running 125 s"
 text 268 70 { 255, 190, 90, 255 } "display skipped 3 blocks"
+text 194 70 { 150, 160, 178, 255 } "Show log"
+rect 194 87 64 1 { 150, 160, 178, 255 } -> .{ .open_log = void }
 rect 80 66 90 24 { 52, 96, 170, 255 } -> .{ .save_view = void }
 text 89 70 { 225, 230, 240, 255 } "Save view"
 rect 24 66 50 24 { 38, 43, 54, 255 } -> .{ .quit = void }
