@@ -57,7 +57,7 @@ options. What each window does is in the [documentation](#documentation).
 ## Install
 
 **[docs/install.md](docs/install.md)** has the steps for each system:
-[Windows](docs/install.md#windows) (an installer or a zip),
+[Windows](docs/install.md#windows) (an installer),
 [macOS](docs/install.md#macos) (an app) and
 [Linux](docs/install.md#linux) (a `.deb`, an `.rpm` or a tarball).
 No board is needed to try it: every download can start on simulated headstages.

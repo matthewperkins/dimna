@@ -10,8 +10,7 @@ No board is needed: `--sim` starts dimna on simulated headstages (here 32 and 16
 
 | | the simulator | the board |
 |---|---|---|
-| Windows, installed | Start menu: "dimna (simulator, no board)" | Start menu: "dimna" |
-| Windows (PowerShell, in the unzipped folder) | `.\dimna.exe --sim 32,16` | `.\dimna.exe` |
+| Windows | Start menu: "dimna (simulator, no board)" | Start menu: "dimna" |
 | macOS | `open -a dimna --args --sim 32,16` | open dimna like any app |
 | Linux | `dimna --sim 32,16` | `dimna` |
 

@@ -11,50 +11,55 @@ source is in [building.md](building.md); what to do after installing, in
 
 ## Windows
 
-Windows 10 or 11, x86_64. Each release has an installer and a zip with the same files.
+Windows 10 or 11, x86_64.
 
-**The installer:**
-[dimna-windows-x86_64-setup.exe](https://github.com/matthewperkins/dimna/releases/latest/download/dimna-windows-x86_64-setup.exe).
-It copies dimna, adds "dimna" and "dimna (simulator, no board)" to the Start menu, and
-an entry under "Installed apps" to remove it again. It installs for you alone without
-asking for administrator rights, or for everyone if you choose that. A newer one
-installs over an older one.
+1. **Download the installer:**
+   [dimna-windows-x86_64-setup.exe](https://github.com/matthewperkins/dimna/releases/latest/download/dimna-windows-x86_64-setup.exe).
+2. **Run it.** It is not signed, so Windows shows "Windows protected your PC" the first
+   time: "More info", then "Run anyway". Choose "Install for me only" (no administrator
+   rights are asked for) or for everyone.
+3. **Start dimna from the Start menu:** "dimna (simulator, no board)" to try it on
+   simulated headstages, "dimna" with the board.
 
-- It is not signed, so Windows shows "Windows protected your PC" the first time: "More
-  info", then "Run anyway". `SHA256SUMS` on the release page has its checksum.
-- It installs no driver for the board ("The board", below).
+For the board, install the Open Ephys GUI (1.1.0 or newer) and let its installer set up
+the "FTDI D3XX driver": that is all dimna needs, and dimna's installer brings no driver
+of its own. The two programs can be used on one machine, one at a time.
 
-**The zip**, for a folder of your own choosing and nothing in the Start menu. In
-PowerShell (fetched this way, Windows does not mark the programs as a download from a
-browser and ask before each start):
+What to know afterwards:
 
-    cd ~\Downloads
-    curl.exe -L -O https://github.com/matthewperkins/dimna/releases/latest/download/dimna-windows-x86_64.zip
-    Expand-Archive dimna-windows-x86_64.zip -DestinationPath .
-    cd dimna-windows-x86_64
-    .\dimna.exe --sim 32,16      # simulated headstages: no board needed
-    .\dimna.exe                  # the board
-
-- **Graphics.** It needs a graphics driver with Vulkan (NVIDIA's, AMD's and Intel's have
-  it).
-- **The board.** Install the Open Ephys GUI (1.1.0 or newer) and let its installer set
-  up the "FTDI D3XX driver": that is all dimna needs, and the two programs can then be
-  used on one machine, one at a time. Device Manager lists the board as "Open Ephys FT600
-  USB board". A machine still on the older driver from GUI 0.6 works too
-  ("[Reaching the board](#reaching-the-board)").
-- **The folder.** Keep its files together; `WINDOWS.txt` in it says what each is.
-- **The log.** `dimna.exe` opens no console window. Started from the Start menu, a
-  shortcut or Explorer it writes its log to `%LOCALAPPDATA%\dimna\dimna.log`, and says
-  in a dialog when it finds no board (offering the simulator) or stops with an error.
-  Started from a terminal the log is written there; the prompt comes back at once, since
-  a shell does not wait for a windowed program (`.\dimna.exe | Out-Host` waits).
-  `dimna-headless.exe` is an ordinary console program.
+- **Starting.** dimna shows its icon and version at once, while the graphics and the
+  board come up. With no board answering it says so in a dialog and offers the simulator.
+- **The log.** There is no console window. The log is
+  `%LOCALAPPDATA%\dimna\dimna.log`, and "Show log" in the control window opens it.
 - **Config and recordings.** The config file is `%APPDATA%\dimna\config.toml` (dimna
   writes one with every setting commented out the first time), and recordings go to
   `dimna-recordings` in your user folder unless it says otherwise.
+- **Graphics.** It needs a graphics driver with Vulkan (NVIDIA's, AMD's and Intel's have
+  it).
 - **Frames.** By default one frame a refresh is queued and the traces scroll evenly, a
   refresh or two behind the signal (not measured). `--tearing`, or `tearing = true` in
   the config, shows each frame at once: the quickest, and it may tear.
+- **Updating and removing.** A newer installer installs over an older one. "Installed
+  apps" in Settings removes dimna; the config, the notes, the log and the recordings stay.
+- **The board's driver.** Device Manager lists the board as "Open Ephys FT600 USB board".
+  A machine still on the older driver from GUI 0.6 works too
+  ("[Reaching the board](#reaching-the-board)").
+- **Checking the download.** `SHA256SUMS` on the release page has the installer's checksum.
+
+### Without the installer: the zip
+
+The same files in a folder of your own choosing, with nothing added to the Start menu:
+`dimna-windows-x86_64.zip` on the release page. Keep the folder's files together
+(`WINDOWS.txt` in it says what each is). From a terminal:
+
+    .\dimna.exe --sim 32,16      # simulated headstages: no board needed
+    .\dimna.exe                  # the board
+    .\dimna-headless.exe ...     # acquisition and recording without windows
+
+Started from a terminal, dimna writes its log there, and the prompt comes back at once
+(a shell does not wait for a windowed program; `.\dimna.exe | Out-Host` waits).
+Fetched with `curl.exe -L -O <the zip's address>` and not a browser, Windows does not
+mark the programs as downloaded and ask before each start.
 
 How far Windows has been tried, and the record of the port, are in
 [plans/windows-port.md](plans/windows-port.md).
