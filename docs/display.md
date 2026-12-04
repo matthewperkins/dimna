@@ -53,7 +53,12 @@ source = "adc"                # needs --adc
 rect = [0.0, 0.75, 1.0, 0.25]
 ```
 
-Without `[[panel]]` tables there is one panel per headstage, side by side. Each panel is
+Without `[[panel]]` tables there is one panel per headstage, side by side. A panel
+whose headstage is not connected in this run, or whose `aux` or `adc` is not acquired, is
+left out and the others stay where they were put; a notice over the display and the log
+say which. With all of them left out, there is one panel per headstage. A source that is
+no such name, or a rect outside the display, is a mistake dimna does not start with: it
+says which panel and why. Each panel is
 titled with what it shows (`A1`; `A` when the port has one headstage; `all`, `AUX`, `ADC`,
 `TTL`; not the config's `name`), its time base and its scale per row, and its rows are
 numbered as on the headstage. The bottom right corner shows the latency and frame rate of

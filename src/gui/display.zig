@@ -370,6 +370,10 @@ pub fn rowLabel(buf: []u8, p: *const Panel, row: u32, layout: *const dimna.types
 /// The panels of the display, and which one input goes to.
 pub const Display = struct {
     set: panels_mod.Set,
+    /// The config's panels that were left out of `set` because what they show is not
+    /// there in this run (`panels.Diagnostics.skipped`); for a notice.
+    skipped_buf: [160]u8 = undefined,
+    skipped_len: usize = 0,
     /// The panels as configured, for `r` (reset).
     initial: panels_mod.Set,
     /// The channel in focus (chosen by a click on its tile or its row), if any.
@@ -2011,6 +2015,7 @@ pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) ?Display {
         log.err("config: {s}", .{diag.message()});
         return null;
     };
+    if (diag.skipped().len > 0) log.warn("config: not shown, since what they show is not there in this run: panel {s}", .{diag.skipped()});
     const retired = "level_uv, level_auto and slope are no longer used (a slope trigger is at its channel's threshold)";
     if (diag.retired) log.info("config: {s}", .{retired});
     diag.retired = false;
@@ -2028,7 +2033,10 @@ pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) ?Display {
         "panel {d} \"{s}\": {d} {t} channels from channel {d}, {d:.2} s, {d} {s}/row",
         .{ i + 1, p.name(), p.rows, p.kind, p.first_ch + 1, p.span_s, p.scale, p.unit() },
     );
-    return .init(set);
+    var display: Display = .init(set);
+    display.skipped_len = diag.skipped().len;
+    @memcpy(display.skipped_buf[0..display.skipped_len], diag.skipped());
+    return display;
 }
 
 /// Text for the display: the font from the config, its atlas on the GPU, and the batch that

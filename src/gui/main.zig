@@ -383,6 +383,15 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // The parts the loop uses all the time. They stay at these addresses across a restart;
     // their contents, and pl.fs, pl.nch and pl.bs, change.
     const display = &pl.display;
+    // Panels of the config left out (an unplugged headstage): said over the display too,
+    // or it looks as if the config had been misread. In English only, as the log is.
+    var panels_notice: display_mod.Notice = .{};
+    if (display.skipped_len > 0) panels_notice.set(
+        "Not shown: panel {s}: no such headstage or channels in this run",
+        .{display.skipped_buf[0..display.skipped_len]},
+        "the config: {s}",
+        .{config_path},
+    );
     if (top_cut) |cut| display.top_cut = .{ .x0 = cut[0], .x1 = cut[1], .bottom = cut[2] };
     const layout = &pl.layout;
     const acq = &pl.acq;
@@ -888,7 +897,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         audio_shared.alarm.store(status.alarm_len > 0, .monotonic);
         status.recording = recording.active();
         // One banner at a time: the language's first, then the colour scheme's.
-        status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
+        status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (panels_notice.shown(nowNs())) &panels_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
         status.rec_seconds = recording.seconds(nowNs());
         if (input.num_keys > 0 or input.scroll_x != 0 or input.scroll_y != 0 or input.pinch != 1 or
             display.target != snap_target) snap_dirty = true;

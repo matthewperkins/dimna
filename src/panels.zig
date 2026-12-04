@@ -595,6 +595,21 @@ pub const Diagnostics = struct {
     /// Set when a table had one of `retired_keys` (which is not an error): for the caller
     /// to say once that they are no longer used.
     retired: bool = false,
+    /// The panels `fromConfig` left out because what they show is not there in this run
+    /// (`skipped`), which is not an error.
+    skipped_buf: [160]u8 = undefined,
+    skipped_len: usize = 0,
+
+    /// The panels left out, as `2 ("B1"), 4 ("aux")`; "" when none was. Cut to the buffer.
+    pub fn skipped(self: *const Diagnostics) []const u8 {
+        return self.skipped_buf[0..self.skipped_len];
+    }
+
+    fn skip(self: *Diagnostics, number: usize, source: []const u8) void {
+        var w: std.Io.Writer = .fixed(self.skipped_buf[self.skipped_len..]);
+        w.print("{s}{d} (\"{s}\")", .{ if (self.skipped_len > 0) ", " else "", number, source }) catch {};
+        self.skipped_len += w.end;
+    }
 
     /// After `error.BadPanel`, what was wrong with the config or the view file.
     pub fn message(self: *const Diagnostics) []const u8 {
@@ -633,6 +648,14 @@ pub fn shortSource(layout: *const types.Layout, kind: Kind, first: usize, rows: 
         return name[0..1];
     }
     return "all";
+}
+
+/// A headstage's name ("A1" to "D2"), whether or not one is connected there.
+fn isHeadstageName(source: []const u8) bool {
+    for (types.headstage_names) |name| {
+        if (std.ascii.eqlIgnoreCase(source, name)) return true;
+    }
+    return false;
 }
 
 fn resolve(source: []const u8, layout: *const types.Layout) ?Source {
@@ -801,6 +824,12 @@ fn applyKeys(p: *Panel, doc: toml.Document, table: []const u8, i: usize, diag: *
 
 /// The panels of the config (`[[panel]]` tables), or the default layout if it has none.
 /// After `error.BadPanel`, `diag` says what was wrong.
+///
+/// A panel whose source is not there in this run is left out and the others stay where
+/// the config puts them: a headstage's name with no headstage connected there, or "aux"
+/// or "adc" when those are not acquired. The rig changed, not the file; `diag.skipped`
+/// names them for the caller to say so. With every panel left out, the default layout.
+/// A source that is no name at all is still an error.
 pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagnostics) Error!Set {
     const count = doc.count("panel");
     if (count == 0) {
@@ -812,16 +841,25 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
     var set: Set = .{};
     set.readTtlNames(doc);
     const all_mode = try parseMode(doc.get("", 0, "mode"), "mode", 0, diag);
+    diag.skipped_len = 0;
     for (0..count) |i| {
         const source = doc.string("panel", i, "source") orelse return diag.fail(
             "panel {d}: no source (a headstage such as \"A1\", \"electrodes\", \"aux\", \"adc\" or \"ttl\")",
             .{i + 1},
         );
-        const src = resolve(source, layout) orelse return diag.fail(
-            "panel {d}: source \"{s}\" is not a connected headstage, \"electrodes\", \"aux\", \"adc\" or \"ttl\"",
-            .{ i + 1, source },
-        );
-        if (src.rows == 0) return diag.fail("panel {d}: source \"{s}\" has no channels (aux and adc must be acquired)", .{ i + 1, source });
+        const src = resolve(source, layout) orelse {
+            if (!isHeadstageName(source)) return diag.fail(
+                "panel {d}: source \"{s}\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"",
+                .{ i + 1, source },
+            );
+            diag.skip(i + 1, source);
+            continue;
+        };
+        // No such channels in this run: aux or adc not acquired, or no headstage at all.
+        if (src.rows == 0) {
+            diag.skip(i + 1, source);
+            continue;
+        }
         const rect = doc.numbers("panel", i, "rect") orelse return diag.fail("panel {d}: no rect = [x, y, width, height]", .{i + 1});
         if (rect.len != 4) return diag.fail("panel {d}: rect needs 4 numbers, has {d}", .{ i + 1, rect.len });
         if (rect[0] < 0 or rect[1] < 0 or rect[2] <= 0 or rect[3] <= 0 or rect[0] + rect[2] > 1.0001 or rect[1] + rect[3] > 1.0001)
@@ -857,9 +895,13 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
         p.setName(doc.string("panel", i, "name") orelse source);
         p.short = shortSource(layout, src.kind, src.first, src.rows);
         p.clamp();
-        set.items[i] = p;
+        set.items[set.len] = p;
+        set.len += 1;
     }
-    set.len = count;
+    if (set.len == 0) {
+        set = default(layout, all_mode orelse .scroll);
+        set.readTtlNames(doc);
+    }
     return set;
 }
 
@@ -1240,19 +1282,13 @@ test "config mistakes are explained" {
     const a = arena_state.allocator();
     var l = testLayout();
     var diag: Diagnostics = .{};
-    try testing.expectError(error.BadPanel, fromConfig(try toml.parse(a, "[[panel]]\nsource = \"C1\"\nrect = [0,0,1,1]", null), &l, &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "C1") != null);
+    try testing.expectError(error.BadPanel, fromConfig(try toml.parse(a, "[[panel]]\nsource = \"Z9\"\nrect = [0,0,1,1]", null), &l, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "Z9") != null);
     try testing.expectError(
         error.BadPanel,
         fromConfig(try toml.parse(a, "[[panel]]\nsource = \"A1\"\nrect = [0.6,0,0.5,1]", null), &l, &diag),
     );
     try testing.expectError(error.BadPanel, fromConfig(try toml.parse(a, "[[panel]]\nsource = \"A1\"", null), &l, &diag));
-    l.num_adc = 0;
-    try testing.expectError(
-        error.BadPanel,
-        fromConfig(try toml.parse(a, "[[panel]]\nsource = \"adc\"\nrect = [0,0,1,1]", null), &l, &diag),
-    );
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "acquired") != null);
 }
 
 /// Applies a view file (`[[view]]` tables, each naming a panel) on top of the panels from
@@ -1785,4 +1821,42 @@ test "row spacing is saved with a view and read back; the scroll position is not
     try std.testing.expectEqual(fresh.len, try applyViews(&fresh, doc, &diag));
     try std.testing.expectEqual(3, fresh.items[0].spacing);
     try std.testing.expectEqual(0, fresh.items[0].scroll);
+}
+
+test "a panel whose headstage is not connected is left out, and the others stay where they were put" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // A1 and B1 are connected; the config was written for A1, A2 and B1, with aux.
+    var l = testLayout();
+    l.num_aux = 0;
+    var diag: Diagnostics = .{};
+    const text =
+        \\[[panel]]
+        \\source = "A1"
+        \\rect = [0, 0, 0.25, 1]
+        \\[[panel]]
+        \\source = "A2"
+        \\rect = [0.25, 0, 0.25, 1]
+        \\[[panel]]
+        \\source = "B1"
+        \\rect = [0.5, 0, 0.25, 1]
+        \\[[panel]]
+        \\source = "aux"
+        \\rect = [0.75, 0, 0.25, 1]
+    ;
+    const set = try fromConfig(try toml.parse(a, text, null), &l, &diag);
+    try testing.expectEqual(2, set.len);
+    try testing.expectEqualStrings("A1", set.items[0].name());
+    try testing.expectEqualStrings("B1", set.items[1].name());
+    try testing.expectEqual(@as(f32, 0.5), set.items[1].place.x);
+    try testing.expectEqual(16, set.items[1].first_ch);
+    try testing.expectEqualStrings("2 (\"A2\"), 4 (\"aux\")", diag.skipped());
+    // Nothing left out: nothing said, also after a run that left some out.
+    _ = try fromConfig(try toml.parse(a, "[[panel]]\nsource = \"A1\"\nrect = [0,0,1,1]", null), &l, &diag);
+    try testing.expectEqualStrings("", diag.skipped());
+    // Every panel left out: the default layout, one panel per headstage.
+    const none = try fromConfig(try toml.parse(a, "[[panel]]\nsource = \"C1\"\nrect = [0,0,1,1]", null), &l, &diag);
+    try testing.expectEqual(2, none.len);
+    try testing.expectEqualStrings("1 (\"C1\")", diag.skipped());
 }

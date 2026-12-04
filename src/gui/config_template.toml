@@ -139,7 +139,8 @@
 # ---- Panels ----
 # Without any, dimna lays out one panel per headstage. With one or more, only those are
 # shown. Each needs a source (a headstage such as "A1", or "electrodes", "aux", "adc",
-# "ttl") and a rect: x, y, width, height as fractions of the display.
+# "ttl") and a rect: x, y, width, height as fractions of the display. A panel whose
+# headstage is not connected in a run is left out of that run, with a notice.
 
 #[[panel]]
 #name = "Port A"
