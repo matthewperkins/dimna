@@ -53,6 +53,8 @@ pub const Args = struct {
     driver: ?dimna.board.Driver = null,
     sim: [8]usize = @splat(0),
     num_sim: usize = 0,
+    /// `--sim none`: the simulator with no headstage (its analogue and TTL inputs only).
+    sim_none: bool = false,
     /// `--sim-hum HZ,UV`: the simulator's mains hum (null: its own, 50 Hz at 4 uV).
     sim_hum: ?Hum = null,
     present: gpu_mod.PresentMode = present_default,
@@ -144,6 +146,7 @@ pub const usage =
     \\dimna: the dimna display. Without --sim it opens the acquisition board.
     \\
     \\  --sim 32,16         simulate headstages of these channel counts instead of the board
+    \\                      (--sim none: a board with no headstage)
     \\  --sim-hum HZ,UV     with --sim: mains hum of this frequency and size on every
     \\                      channel, e.g. 60,200 (the simulator's own is 50 Hz at 4 uV)
     \\  --16ch A1,B1        these RHD2132 headstages carry 16 electrodes (half-channel mode)
@@ -393,11 +396,16 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
                 return error.BadArgs;
             };
         } else if (std.mem.eql(u8, arg, "--sim")) {
-            var it = std.mem.tokenizeScalar(u8, try next(args, &i, arg), ',');
+            const list = try next(args, &i, arg);
+            if (std.mem.eql(u8, list, "none")) {
+                a.sim_none = true;
+                continue;
+            }
+            var it = std.mem.tokenizeScalar(u8, list, ',');
             while (it.next()) |n| {
                 const ch = std.fmt.parseInt(usize, n, 10) catch 0;
                 if ((ch != 16 and ch != 32 and ch != 64) or a.num_sim == a.sim.len) {
-                    log.err("--sim: give up to 8 headstages of 16, 32 or 64 channels, e.g. 32,16", .{});
+                    log.err("--sim: give up to 8 headstages of 16, 32 or 64 channels, e.g. 32,16; or none", .{});
                     return error.BadArgs;
                 }
                 a.sim[a.num_sim] = ch;
@@ -530,6 +538,11 @@ test "text sizes: a window's own key, then font_px, then the default" {
 test "--sim-hum takes a frequency and a size, and nothing else" {
     const none: dimna.toml.Document = .{ .entries = &.{} };
     try std.testing.expect((try parseArgs(&.{ "dimna", "--sim", "16" }, none)).sim_hum == null);
+    // --sim none: the simulator with no headstage.
+    const bare = try parseArgs(&.{ "dimna", "--sim", "none" }, none);
+    try std.testing.expect(bare.sim_none);
+    try std.testing.expectEqual(0, bare.num_sim);
+    try std.testing.expect(!(try parseArgs(&.{ "dimna", "--sim", "16" }, none)).sim_none);
     const a = try parseArgs(&.{ "dimna", "--sim", "16", "--sim-hum", "60,200" }, none);
     try std.testing.expectEqual(60, a.sim_hum.?.hz);
     try std.testing.expectEqual(200, a.sim_hum.?.uv);

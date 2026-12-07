@@ -256,6 +256,14 @@ pub const Board = struct {
         return b;
     }
 
+    /// Looks at the headstage ports again, on a board that is open and not acquiring: what
+    /// `layout` says afterwards is what is plugged in now. Takes as long as the scan at
+    /// opening (seconds).
+    pub fn rescanPorts(self: *Board) Error!void {
+        if (self.running) return error.Busy;
+        try self.scanPortsImpl();
+    }
+
     pub fn close(self: *Board) void {
         if (self.closed) return;
         self.stop() catch |e| log.warn("stop on close failed: {t}", .{e});
@@ -1125,8 +1133,11 @@ pub const Board = struct {
     }
 
     pub fn start(self: *Board, health: *Health) Error!void {
+        // With no headstage the board still streams its analogue and TTL inputs, and that
+        // is worth having (checking triggers and a stimulator without an animal). There
+        // must be a channel of some kind, though: the analogue inputs, then.
         // DIFF: oers also runs IMU-only configurations; dimna does not record IMU data yet.
-        if (self.num_streams == 0) return error.NoHeadstages;
+        if (self.num_streams == 0 and !self.settings.acquire_adc) return error.NoHeadstages;
         try self.checkBoardMem();
         try self.applyLiveSettings();
         self.ttl_out = 0;

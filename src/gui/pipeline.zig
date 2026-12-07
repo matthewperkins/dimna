@@ -82,9 +82,11 @@ pub const Pipeline = struct {
     pub fn run(self: *Pipeline) !void {
         try self.acq.start();
         self.running = true;
-        if (self.args.audio)
+        // Sound and tiles are of spikes: with no headstage there are none to hear or show.
+        const electrodes = self.layout.num_electrodes > 0;
+        if (self.args.audio and electrodes)
             self.audio_dev = audio_out.AudioOut.start(self.gpa, self.audio_shared, &self.ring, self.fs, self.nch, self.bs, self.args.audio_period);
-        if (self.args.tiles) self.tiles_win = tiles_mod.Tiles.start(
+        if (self.args.tiles and electrodes) self.tiles_win = tiles_mod.Tiles.start(
             self.gpa,
             self.tiles_shared,
             &self.ring,
@@ -114,6 +116,12 @@ pub const Pipeline = struct {
     /// an error means it is not.
     pub fn restart(self: *Pipeline, settings: dimna.types.Settings) !?anyerror {
         self.halt();
+        // No headstage was connected: the ports are looked at again, so that one plugged
+        // in since is taken up by this restart.
+        if (self.layout.num_headstages == 0) switch (self.source) {
+            .board => |b| b.rescanPorts() catch |e| log.warn("looking at the headstage ports again failed ({t})", .{e}),
+            .sim => {},
+        };
         const before = self.source.settings();
         var refused: ?anyerror = null;
         applyToSource(self.source, settings) catch |err| {

@@ -98,7 +98,8 @@ pub const Sim = struct {
     ttl_out: u16 = 0,
 
     pub fn init(gpa: std.mem.Allocator, io: Io, headstage_channels: []const usize) !Sim {
-        std.debug.assert(headstage_channels.len >= 1 and headstage_channels.len <= 8);
+        // None: a board with no headstage, which still has its analogue and TTL inputs.
+        std.debug.assert(headstage_channels.len <= 8);
         var s: Sim = .{ .gpa = gpa, .io = io, .num_headstages = headstage_channels.len };
         @memcpy(s.headstage_channels[0..headstage_channels.len], headstage_channels);
         try s.rebuild();

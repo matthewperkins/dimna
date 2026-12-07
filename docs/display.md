@@ -53,7 +53,13 @@ source = "adc"                # needs --adc
 rect = [0.0, 0.75, 1.0, 0.25]
 ```
 
-Without `[[panel]]` tables there is one panel per headstage, side by side. A panel
+Without `[[panel]]` tables there is one panel per headstage, side by side. **With no
+headstage connected dimna starts all the same** and shows what the board has without
+one: its eight analogue inputs (acquired then whatever the config says) over its TTL
+lines, for checking triggers and a stimulator with no animal attached. There are no spike
+tiles and no sound meanwhile. After plugging a headstage in, Apply in the control
+window's board section looks at the ports again and brings it in; so does starting dimna
+again. A panel
 whose headstage is not connected in this run, or whose `aux` or `adc` is not acquired, is
 left out and the others stay where they were put; a notice over the display and the log
 say which. With all of them left out, there is one panel per headstage. A source that is

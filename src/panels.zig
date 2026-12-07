@@ -681,6 +681,40 @@ fn resolve(source: []const u8, layout: *const types.Layout) ?Source {
 /// top-level `mode`, when `fromConfig` makes them).
 pub fn default(layout: *const types.Layout, mode: Mode) Set {
     var set: Set = .{};
+    // No headstage: what the board has without one, its analogue inputs over its TTL lines.
+    if (layout.num_headstages == 0) {
+        const adc_h: f64 = if (layout.num_adc > 0) 0.7 else 0;
+        if (layout.num_adc > 0) {
+            var p: Panel = .{
+                .place = .{ .x = 0, .y = 0, .w = 1, .h = adc_h },
+                .kind = .adc,
+                .first_ch = @intCast(layout.num_electrodes + layout.num_aux),
+                .rows = @intCast(layout.num_adc),
+                .span_s = 2.0,
+                .scale = Panel.defaultScale(.adc),
+                .mode = mode,
+            };
+            p.setName("ADC");
+            p.short = shortSource(layout, .adc, p.first_ch, p.rows);
+            set.items[set.len] = p;
+            set.len += 1;
+        }
+        var t: Panel = .{
+            .place = .{ .x = 0, .y = adc_h, .w = 1, .h = 1 - adc_h },
+            .kind = .ttl,
+            .first_ch = 0,
+            .rows = 8,
+            .span_s = 2.0,
+            .scale = Panel.defaultScale(.ttl),
+            .mode = mode,
+        };
+        t.setName("TTL");
+        t.short = shortSource(layout, .ttl, 0, 8);
+        t.clamp();
+        set.items[set.len] = t;
+        set.len += 1;
+        return set;
+    }
     const n = @min(layout.num_headstages, max_panels);
     for (layout.headstageSlice()[0..n], 0..) |h, i| {
         var p: Panel = .{
@@ -1859,4 +1893,36 @@ test "a panel whose headstage is not connected is left out, and the others stay 
     const none = try fromConfig(try toml.parse(a, "[[panel]]\nsource = \"C1\"\nrect = [0,0,1,1]", null), &l, &diag);
     try testing.expectEqual(2, none.len);
     try testing.expectEqualStrings("1 (\"C1\")", diag.skipped());
+}
+
+test "with no headstage the default is the board's analogue inputs over its TTL lines, or the TTL lines alone" {
+    var l: types.Layout = .{ .sample_rate = 30000, .hw_clock_hz = 50e6 };
+    l.num_adc = 8;
+    const set = default(&l, .scroll);
+    try testing.expectEqual(2, set.len);
+    try testing.expectEqual(Kind.adc, set.items[0].kind);
+    try testing.expectEqual(0, set.items[0].first_ch);
+    try testing.expectEqual(8, set.items[0].rows);
+    try testing.expectEqualStrings("ADC", set.items[0].name());
+    try testing.expectEqual(Kind.ttl, set.items[1].kind);
+    try testing.expectEqual(8, set.items[1].rows);
+    // One over the other, the whole display between them.
+    try testing.expectEqual(@as(f64, 0), set.items[0].place.y);
+    try testing.expectEqual(set.items[0].place.h, set.items[1].place.y);
+    try testing.expectApproxEqAbs(@as(f64, 1), set.items[1].place.y + set.items[1].place.h, 1e-9);
+    // A config written for headstages, with none connected: its panels are left out and
+    // this default stands in.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var diag: Diagnostics = .{};
+    const from = try fromConfig(try toml.parse(arena_state.allocator(), "[[panel]]\nsource = \"A1\"\nrect = [0,0,1,1]", null), &l, &diag);
+    try testing.expectEqual(2, from.len);
+    try testing.expectEqual(Kind.adc, from.items[0].kind);
+    try testing.expectEqualStrings("1 (\"A1\")", diag.skipped());
+    // The analogue inputs not acquired: the TTL lines have the display to themselves.
+    l.num_adc = 0;
+    const ttl_only = default(&l, .scroll);
+    try testing.expectEqual(1, ttl_only.len);
+    try testing.expectEqual(Kind.ttl, ttl_only.items[0].kind);
+    try testing.expectEqual(@as(f64, 1), ttl_only.items[0].place.h);
 }

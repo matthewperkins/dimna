@@ -419,7 +419,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // The simulated headstages: those asked for, or, when dimna was started as the Mac app
     // and no board answered, the two the user chose to try it with (`simulateInstead`).
     var sim_spec: []const usize = args.sim[0..args.num_sim];
-    if (sim_spec.len == 0) {
+    // What the source is set to. With no headstage connected the analogue inputs are
+    // acquired whatever the config says, so that there is something to show and record.
+    var settings = args.settings;
+    if (sim_spec.len == 0 and !args.sim_none) {
         var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
         const driver = args.driver orelse dimna.board.Driver.pick();
         const driver_dir: ?[]const u8 = if (driver == .d3xx) dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf) else null;
@@ -427,7 +430,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         if (!dimna.acquisition.lockMemory() and builtin.os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
         if (dimna.board.Board.open(io, driver)) |b| {
             board = b;
-            try board.?.applySettings(args.settings);
+            if (b.layout().num_headstages == 0) settings.acquire_adc = true;
+            try board.?.applySettings(settings);
         } else |e| {
             log.err("could not open the board: {t} (liboni: {s})", .{ e, dimna.oni.errorStr(dimna.oni.lastError()) });
             var hint: [1024]u8 = undefined;
@@ -438,7 +442,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     }
     const source: dimna.source.Source = if (board) |*b| .{ .board = b } else blk: {
         sim = try dimna.sim.Sim.init(gpa, io, sim_spec);
-        try sim.?.applySettings(args.settings);
+        if (sim_spec.len == 0) settings.acquire_adc = true;
+        try sim.?.applySettings(settings);
         if (args.sim_hum) |hum| {
             sim.?.hum_hz = hum.hz;
             sim.?.hum_uv = hum.uv;
@@ -530,6 +535,17 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         splash_runs = splash_mod.iconRuns(gpa, img.rgb, img.w, img.h, display_mod.Splash.backing) catch break :show;
         splash = .{ .runs = splash_runs, .icon_w = @intCast(img.w), .icon_h = @intCast(img.h), .line = line };
         splash_until_ns = nowNs() + splash_mod.seconds * std.time.ns_per_s;
+    }
+    // No headstage: said over the display, with how to bring one in.
+    var headstage_notice: display_mod.Notice = .{};
+    if (pl.layout.num_headstages == 0) {
+        log.warn("no headstage is connected: showing the analogue and TTL inputs. After plugging one in, Apply in the control window's board section looks at the ports again", .{});
+        headstage_notice.set(
+            "No headstage is connected: these are the board's analogue and TTL inputs.",
+            .{},
+            "After plugging one in: Apply in the control window's board section, or start dimna again.",
+            .{},
+        );
     }
     // Panels of the config left out (an unplugged headstage): said over the display too,
     // or it looks as if the config had been misread. In English only, as the log is.
@@ -1057,7 +1073,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         status.recording = recording.active();
         // One banner at a time: the language's first, then the colour scheme's.
         status.splash = if (nowNs() < splash_until_ns) &splash else null;
-        status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (panels_notice.shown(nowNs())) &panels_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
+        status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (headstage_notice.shown(nowNs())) &headstage_notice else if (panels_notice.shown(nowNs())) &panels_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
         status.rec_seconds = recording.seconds(nowNs());
         if (input.num_keys > 0 or input.scroll_x != 0 or input.scroll_y != 0 or input.pinch != 1 or
             display.target != snap_target) snap_dirty = true;
