@@ -599,6 +599,8 @@ pub const Diagnostics = struct {
     /// (`skipped`), which is not an error.
     skipped_buf: [160]u8 = undefined,
     skipped_len: usize = 0,
+    /// `fromConfig` added a TTL panel the config does not have (no headstage connected).
+    ttl_added: bool = false,
 
     /// The panels left out, as `2 ("B1"), 4 ("aux")`; "" when none was. Cut to the buffer.
     pub fn skipped(self: *const Diagnostics) []const u8 {
@@ -876,6 +878,10 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
     set.readTtlNames(doc);
     const all_mode = try parseMode(doc.get("", 0, "mode"), "mode", 0, diag);
     diag.skipped_len = 0;
+    diag.ttl_added = false;
+    // Where the panels left out would have been.
+    var free: [max_panels]Place = undefined;
+    var num_free: usize = 0;
     for (0..count) |i| {
         const source = doc.string("panel", i, "source") orelse return diag.fail(
             "panel {d}: no source (a headstage such as \"A1\", \"electrodes\", \"aux\", \"adc\" or \"ttl\")",
@@ -887,11 +893,13 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
                 .{ i + 1, source },
             );
             diag.skip(i + 1, source);
+            noteFree(&free, &num_free, doc, i);
             continue;
         };
         // No such channels in this run: aux or adc not acquired, or no headstage at all.
         if (src.rows == 0) {
             diag.skip(i + 1, source);
+            noteFree(&free, &num_free, doc, i);
             continue;
         }
         const rect = doc.numbers("panel", i, "rect") orelse return diag.fail("panel {d}: no rect = [x, y, width, height]", .{i + 1});
@@ -935,8 +943,71 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
     if (set.len == 0) {
         set = default(layout, all_mode orelse .scroll);
         set.readTtlNames(doc);
+        return set;
+    }
+    // No headstage, and the config's panels that are left show no TTL lines: running so
+    // is mostly for looking at triggers, so a TTL panel is put where the headstages'
+    // panels would have been, if that room is clear of the panels that are shown.
+    if (layout.num_headstages == 0 and set.len < max_panels) {
+        for (set.slice()) |*p| {
+            if (p.kind == .ttl) return set;
+        }
+        if (freeRoom(free[0..num_free], set.slice())) |room| {
+            var t: Panel = .{ .place = room, .kind = .ttl, .first_ch = 0, .rows = 8, .span_s = 2.0, .scale = Panel.defaultScale(.ttl), .mode = all_mode orelse .scroll };
+            t.setName("TTL");
+            t.short = shortSource(layout, .ttl, 0, 8);
+            t.clamp();
+            set.items[set.len] = t;
+            set.len += 1;
+            diag.ttl_added = true;
+        }
     }
     return set;
+}
+
+/// Keeps the rect of panel `i` of the config, which is being left out, if it is a usable one.
+fn noteFree(free: *[max_panels]Place, num_free: *usize, doc: toml.Document, i: usize) void {
+    const rect = doc.numbers("panel", i, "rect") orelse return;
+    if (rect.len != 4 or num_free.* == free.len) return;
+    if (rect[0] < 0 or rect[1] < 0 or rect[2] <= 0 or rect[3] <= 0 or rect[0] + rect[2] > 1.0001 or rect[1] + rect[3] > 1.0001) return;
+    free[num_free.*] = .{ .x = rect[0], .y = rect[1], .w = @min(rect[2], 1.0 - rect[0]), .h = @min(rect[3], 1.0 - rect[1]) };
+    num_free.* += 1;
+}
+
+fn overlaps(a: Place, b: Place) bool {
+    const eps = 1e-6;
+    return a.x < b.x + b.w - eps and b.x < a.x + a.w - eps and a.y < b.y + b.h - eps and b.y < a.y + a.h - eps;
+}
+
+/// Room for one more panel where panels were left out (`free`), clear of the panels
+/// shown (`shown`): all of it together (its bounding box) if that is clear, else the
+/// largest single one that is; null if none is.
+fn freeRoom(free: []const Place, shown: []const Panel) ?Place {
+    if (free.len == 0) return null;
+    var all = free[0];
+    for (free[1..]) |f| {
+        const x1 = @max(all.x + all.w, f.x + f.w);
+        const y1 = @max(all.y + all.h, f.y + f.h);
+        all.x = @min(all.x, f.x);
+        all.y = @min(all.y, f.y);
+        all.w = x1 - all.x;
+        all.h = y1 - all.y;
+    }
+    const clear = struct {
+        fn f(room: Place, panels: []const Panel) bool {
+            for (panels) |*p| {
+                if (overlaps(room, p.place)) return false;
+            }
+            return true;
+        }
+    }.f;
+    if (clear(all, shown)) return all;
+    var best: ?Place = null;
+    for (free) |f| {
+        if (!clear(f, shown)) continue;
+        if (best == null or f.w * f.h > best.?.w * best.?.h) best = f;
+    }
+    return best;
 }
 
 const testing = std.testing;
@@ -1925,4 +1996,64 @@ test "with no headstage the default is the board's analogue inputs over its TTL 
     try testing.expectEqual(1, ttl_only.len);
     try testing.expectEqual(Kind.ttl, ttl_only.items[0].kind);
     try testing.expectEqual(@as(f64, 1), ttl_only.items[0].place.h);
+}
+
+test "no headstage and a config with no TTL panel: one is added where the headstages' panels would be, if that is clear" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var l: types.Layout = .{ .sample_rate = 30000, .hw_clock_hz = 50e6 };
+    l.num_adc = 8;
+    var diag: Diagnostics = .{};
+    // Two headstages side by side over the analogue inputs: the TTL panel takes the top.
+    const set = try fromConfig(try toml.parse(a,
+        \\[[panel]]
+        \\source = "A1"
+        \\rect = [0, 0, 0.5, 0.75]
+        \\[[panel]]
+        \\source = "B1"
+        \\rect = [0.5, 0, 0.5, 0.75]
+        \\[[panel]]
+        \\source = "adc"
+        \\rect = [0, 0.75, 1, 0.25]
+    , null), &l, &diag);
+    try testing.expectEqual(2, set.len);
+    try testing.expectEqual(Kind.adc, set.items[0].kind);
+    try testing.expectEqual(Kind.ttl, set.items[1].kind);
+    try testing.expectEqual(Place{ .x = 0, .y = 0, .w = 1, .h = 0.75 }, set.items[1].place);
+    try testing.expect(diag.ttl_added);
+    // The config has a TTL panel of its own: nothing is added.
+    const own = try fromConfig(try toml.parse(a,
+        \\[[panel]]
+        \\source = "A1"
+        \\rect = [0, 0, 1, 0.5]
+        \\[[panel]]
+        \\source = "ttl"
+        \\rect = [0, 0.5, 1, 0.5]
+    , null), &l, &diag);
+    try testing.expectEqual(1, own.len);
+    try testing.expect(!diag.ttl_added);
+    // The analogue panel fills the display and nothing was left out: no room, none added.
+    const full = try fromConfig(try toml.parse(a, "[[panel]]\nsource = \"adc\"\nrect = [0,0,1,1]", null), &l, &diag);
+    try testing.expectEqual(1, full.len);
+    try testing.expect(!diag.ttl_added);
+    // The room left by two headstages has the analogue panel between: the larger piece.
+    const split = try fromConfig(try toml.parse(a,
+        \\[[panel]]
+        \\source = "A1"
+        \\rect = [0, 0, 1, 0.5]
+        \\[[panel]]
+        \\source = "adc"
+        \\rect = [0, 0.5, 1, 0.2]
+        \\[[panel]]
+        \\source = "B1"
+        \\rect = [0, 0.7, 1, 0.3]
+    , null), &l, &diag);
+    try testing.expectEqual(2, split.len);
+    try testing.expectEqual(Place{ .x = 0, .y = 0, .w = 1, .h = 0.5 }, split.items[1].place);
+    // With a headstage connected nothing of this happens.
+    var with = testLayout();
+    const normal = try fromConfig(try toml.parse(a, "[[panel]]\nsource = \"A1\"\nrect = [0,0,1,1]", null), &with, &diag);
+    try testing.expectEqual(1, normal.len);
+    try testing.expect(!diag.ttl_added);
 }

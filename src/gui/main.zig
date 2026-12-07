@@ -280,6 +280,13 @@ fn openLog() void {
     }
 }
 
+/// No headstage is connected: the analogue inputs are acquired whatever the config says,
+/// since there must be a channel of some kind. Said when that goes against the config.
+fn forceAnalogueInputs(settings: *dimna.types.Settings) void {
+    if (!settings.acquire_adc) log.warn("the analogue inputs are not asked for (adc in the config's [board] table, or --adc), but no headstage is connected and there must be a channel to acquire: they are on for this run, and in its recordings. With a headstage connected the config holds again", .{});
+    settings.acquire_adc = true;
+}
+
 /// The splash is shown: asked for (the default), and not in a run with an end set or a
 /// script (tests, measurements).
 fn splashWanted(args: *const Args) bool {
@@ -430,7 +437,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         if (!dimna.acquisition.lockMemory() and builtin.os.tag != .windows) log.warn("mlockall failed; pages may be swapped out", .{});
         if (dimna.board.Board.open(io, driver)) |b| {
             board = b;
-            if (b.layout().num_headstages == 0) settings.acquire_adc = true;
+            if (b.layout().num_headstages == 0) forceAnalogueInputs(&settings);
             try board.?.applySettings(settings);
         } else |e| {
             log.err("could not open the board: {t} (liboni: {s})", .{ e, dimna.oni.errorStr(dimna.oni.lastError()) });
@@ -442,7 +449,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     }
     const source: dimna.source.Source = if (board) |*b| .{ .board = b } else blk: {
         sim = try dimna.sim.Sim.init(gpa, io, sim_spec);
-        if (sim_spec.len == 0) settings.acquire_adc = true;
+        if (sim_spec.len == 0) forceAnalogueInputs(&settings);
         try sim.?.applySettings(settings);
         if (args.sim_hum) |hum| {
             sim.?.hum_hz = hum.hz;

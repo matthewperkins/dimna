@@ -56,7 +56,9 @@ rect = [0.0, 0.75, 1.0, 0.25]
 Without `[[panel]]` tables there is one panel per headstage, side by side. **With no
 headstage connected dimna starts all the same** and shows what the board has without
 one: its eight analogue inputs (acquired then whatever the config says) over its TTL
-lines, for checking triggers and a stimulator with no animal attached. There are no spike
+lines, for checking triggers and a stimulator with no animal attached. A config's own
+`adc` and `ttl` panels are kept where they are; if it has none for the TTL lines, one is
+added where its headstages' panels would be, when that room is clear. There are no spike
 tiles and no sound meanwhile. After plugging a headstage in, Apply in the control
 window's board section looks at the ports again and brings it in; so does starting dimna
 again. A panel

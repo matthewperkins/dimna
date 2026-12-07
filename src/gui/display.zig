@@ -2067,6 +2067,7 @@ pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) ?Display {
         return null;
     };
     if (diag.skipped().len > 0) log.warn("config: not shown, since what they show is not there in this run: panel {s}", .{diag.skipped()});
+    if (diag.ttl_added) log.info("config: no headstage is connected and the config has no TTL panel: one was added where the headstages' panels would be", .{});
     const retired = "level_uv, level_auto and slope are no longer used (a slope trigger is at its channel's threshold)";
     if (diag.retired) log.info("config: {s}", .{retired});
     diag.retired = false;
