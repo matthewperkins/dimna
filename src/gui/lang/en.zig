@@ -280,6 +280,7 @@ pub const label_sample_rate = "sample rate";
 pub const btn_32_ch = "32 ch";
 pub const btn_16_of_32 = "16 of 32";
 pub const btn_apply = "Apply (restarts acquisition)";
+pub const btn_find_headstages = "Look for headstages (restarts acquisition)";
 pub const board_apply_after_stop = "sample rate and channels can change once the recording is stopped";
 pub const btn_save_default = "Save as default";
 pub const board_differs = "these settings differ from the config file";

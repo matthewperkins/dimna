@@ -270,6 +270,7 @@ pub const label_sample_rate = "taxa de amostragem";
 pub const btn_32_ch = "32 ch";
 pub const btn_16_of_32 = "16 de 32";
 pub const btn_apply = "Aplicar (reinicia a aquisição)";
+pub const btn_find_headstages = "Procurar headstages (reinicia a aquisição)";
 pub const board_apply_after_stop = "taxa de amostragem e canais só mudam com a gravação parada";
 pub const btn_save_default = "Salvar como padrão";
 pub const board_differs = "estas configurações diferem do arquivo de configuração";

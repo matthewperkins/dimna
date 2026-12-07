@@ -270,6 +270,7 @@ pub const label_sample_rate = "نرخ نمونه\u{200C}برداری";
 pub const btn_32_ch = "32 کانال";
 pub const btn_16_of_32 = "16 از 32";
 pub const btn_apply = "اعمال (دریافت از نو شروع می\u{200C}شود)";
+pub const btn_find_headstages = "جستجوی هداستیج (دریافت از نو شروع می\u{200C}شود)";
 pub const board_apply_after_stop = "نرخ نمونه\u{200C}برداری و کانال\u{200C}ها پس از توقف ثبت قابل تغییرند";
 pub const btn_save_default = "ذخیره به\u{200C}عنوان پیش\u{200C}فرض";
 pub const board_differs = "این تنظیمات با فایل پیکربندی فرق دارند";

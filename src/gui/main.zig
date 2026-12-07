@@ -546,11 +546,11 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // No headstage: said over the display, with how to bring one in.
     var headstage_notice: display_mod.Notice = .{};
     if (pl.layout.num_headstages == 0) {
-        log.warn("no headstage is connected: showing the analogue and TTL inputs. After plugging one in, Apply in the control window's board section looks at the ports again", .{});
+        log.warn("no headstage is connected: showing the analogue and TTL inputs. After plugging one in, \"Look for headstages\" in the control window's Board section looks at the ports again", .{});
         headstage_notice.set(
             "No headstage is connected: these are the board's analogue and TTL inputs.",
             .{},
-            "After plugging one in: Apply in the control window's board section, or start dimna again.",
+            "After plugging one in: \"Look for headstages\" in the control window's Board section, or start dimna again.",
             .{},
         );
     }

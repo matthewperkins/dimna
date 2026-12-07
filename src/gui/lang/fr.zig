@@ -270,6 +270,7 @@ pub const label_sample_rate = "fréq. d'échantillonnage";
 pub const btn_32_ch = "32 ch";
 pub const btn_16_of_32 = "16 sur 32";
 pub const btn_apply = "Appliquer (redémarre l'acquisition)";
+pub const btn_find_headstages = "Chercher les headstages (redémarre l'acquisition)";
 pub const board_apply_after_stop = "fréquence d'échantillonnage et canaux modifiables une fois l'enregistrement arrêté";
 pub const btn_save_default = "Sauvegarder par défaut";
 pub const board_differs = "ces réglages diffèrent du fichier de configuration";

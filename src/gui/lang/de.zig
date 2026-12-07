@@ -270,6 +270,7 @@ pub const label_sample_rate = "Abtastrate";
 pub const btn_32_ch = "32 ch";
 pub const btn_16_of_32 = "16 von 32";
 pub const btn_apply = "Anwenden (startet Akquisition neu)";
+pub const btn_find_headstages = "Nach Headstages suchen (startet Akquisition neu)";
 pub const board_apply_after_stop = "Abtastrate und Kanäle lassen sich ändern, wenn die Aufnahme gestoppt ist";
 pub const btn_save_default = "Als Standard speichern";
 pub const board_differs = "diese Einstellungen weichen von der Konfigurationsdatei ab";

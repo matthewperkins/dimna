@@ -265,6 +265,7 @@ pub const label_sample_rate = "采样率";
 pub const btn_32_ch = "32 通道";
 pub const btn_16_of_32 = "32 选 16";
 pub const btn_apply = "应用（重启采集）";
+pub const btn_find_headstages = "查找前置放大器（重启采集）";
 pub const board_apply_after_stop = "停止记录后才能更改采样率和通道";
 pub const btn_save_default = "保存为默认";
 pub const board_differs = "这些设置与配置文件不同";

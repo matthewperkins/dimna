@@ -890,6 +890,13 @@ fn boardControls(ui: *ui_mod.Ui, bd: *const BoardStatus, rec: RecStatus.State, s
             if (ui.button(i18n.text(.btn_apply), true)) shared.push(.{ .board = .apply });
         } else ui.text(i18n.text(.board_apply_after_stop), theme.text_warn);
         ui.newline();
+    } else if (bd.num_headstages == 0) {
+        // No headstage was found: a restart looks at the ports again (pipeline.zig), so
+        // that one plugged in since is taken up. Offered whether or not a setting waits.
+        if (rec == .idle or rec == .failed) {
+            if (ui.button(i18n.text(.btn_find_headstages), true)) shared.push(.{ .board = .apply });
+        } else ui.text(i18n.text(.board_apply_after_stop), theme.text_warn);
+        ui.newline();
     }
     if (bd.unsaved) {
         if (ui.button(i18n.text(.btn_save_default), false)) shared.push(.{ .board = .save });

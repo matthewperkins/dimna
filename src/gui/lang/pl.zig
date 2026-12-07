@@ -279,6 +279,7 @@ pub const label_sample_rate = "próbkowanie";
 pub const btn_32_ch = "32 kan.";
 pub const btn_16_of_32 = "16 z 32";
 pub const btn_apply = "Zastosuj (restart akwizycji)";
+pub const btn_find_headstages = "Szukaj headstage'ów (restart akwizycji)";
 pub const board_apply_after_stop = "próbkowanie i kanały można zmienić po zatrzymaniu nagrywania";
 pub const btn_save_default = "Zapisz jako domyślne";
 pub const board_differs = "te ustawienia różnią się od pliku konfiguracji";

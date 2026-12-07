@@ -118,13 +118,21 @@ pub const Pipeline = struct {
         self.halt();
         // No headstage was connected: the ports are looked at again, so that one plugged
         // in since is taken up by this restart.
+        var wanted = settings;
         if (self.layout.num_headstages == 0) switch (self.source) {
-            .board => |b| b.rescanPorts() catch |e| log.warn("looking at the headstage ports again failed ({t})", .{e}),
+            .board => |b| {
+                b.rescanPorts() catch |e| log.warn("looking at the headstage ports again failed ({t})", .{e});
+                const found = b.layout().num_headstages;
+                log.info("looked at the headstage ports again: {d} found", .{found});
+                // The analogue inputs were on only for want of any other channel: with a
+                // headstage there, they are as the config has them again.
+                if (found > 0) wanted.acquire_adc = self.args.settings.acquire_adc;
+            },
             .sim => {},
         };
         const before = self.source.settings();
         var refused: ?anyerror = null;
-        applyToSource(self.source, settings) catch |err| {
+        applyToSource(self.source, wanted) catch |err| {
             log.err("the board refused the new settings ({t}); going back", .{err});
             refused = err;
             try applyToSource(self.source, before);
