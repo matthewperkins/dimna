@@ -1103,7 +1103,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         for (win.takePresented()) |p| pacer.presented(p, nowNs(), win.presentsOnNowClock(), win.presentation_clock);
 
         const now = nowNs();
-        if (pacer.due(now, win.frame_ready, newest)) {
+        // Windows: nothing is drawn while its own screen is up in place of the desktop.
+        const screen_away = @hasField(Window, "away") and win.away;
+        if (!screen_away and pacer.due(now, win.frame_ready, newest)) {
             if (win.resized or gpu.unsized()) {
                 try gpu.resize(win.width, win.height);
                 win.resized = false;

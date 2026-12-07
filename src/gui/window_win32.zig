@@ -70,6 +70,37 @@ const vb = @import("vblank_shim");
 // The system's cursors are named by small numbers passed where a string goes; an odd one
 // is not a valid address of 16-bit characters, so the name is declared as a number here.
 extern "user32" fn LoadCursorW(instance: ?*anyopaque, name: usize) callconv(.winapi) w.HCURSOR;
+extern "user32" fn DisableProcessWindowsGhosting() callconv(.winapi) void;
+extern "user32" fn OpenInputDesktop(flags: u32, inherit: c_int, access: u32) callconv(.winapi) ?*anyopaque;
+extern "user32" fn CloseDesktop(desktop: *anyopaque) callconv(.winapi) c_int;
+
+/// How often a window looks whether the user's screen is the one showing.
+const away_check_ns = 200 * std.time.ns_per_ms;
+
+/// Whether Windows' own screen is up in place of the user's: the lock screen, the
+/// Ctrl+Alt+Del screen, a consent prompt. Those are on a desktop of their own, which a
+/// program of the user's may not open; its own desktop it may.
+fn screenAway() bool {
+    const desktop_switchdesktop = 0x0100;
+    const desktop = OpenInputDesktop(0, 0, desktop_switchdesktop) orelse return true;
+    _ = CloseDesktop(desktop);
+    return false;
+}
+
+/// How long the loop took to come back to its window (from `pumped_ns`, when `pump` last
+/// returned, to `now_ns`), in seconds, if that was a second or more; null before the
+/// first `pump` and for less. Past 5 s Windows takes a window for hung.
+pub fn slowTurn(pumped_ns: i128, now_ns: i128) ?f64 {
+    if (pumped_ns == 0 or now_ns - pumped_ns < std.time.ns_per_s) return null;
+    return @as(f64, @floatFromInt(now_ns - pumped_ns)) / 1e9;
+}
+
+test "a loop that takes a second or more to come back to its window is said, with how long" {
+    try std.testing.expectEqual(null, slowTurn(0, 9 * std.time.ns_per_s));
+    try std.testing.expectEqual(null, slowTurn(1000, 1000 + 999 * std.time.ns_per_ms));
+    try std.testing.expectEqual(1.0, slowTurn(1000, 1000 + std.time.ns_per_s).?);
+    try std.testing.expectEqual(2.2, slowTurn(5 * std.time.ns_per_s, 7200 * std.time.ns_per_ms).?);
+}
 extern "user32" fn LoadIconW(instance: ?*anyopaque, name: usize) callconv(.winapi) w.HICON;
 /// dimna's icon among the program's resources (packaging/windows/dimna.rc).
 const icon_resource: usize = 1;
@@ -229,6 +260,17 @@ pub const Window = struct {
     closed: bool = false,
     /// True when a refresh has passed since the last frame was handed over.
     frame_ready: bool = true,
+    /// The user's screen is not the one showing: Windows' own is (the lock screen, the
+    /// Ctrl+Alt+Del screen, a prompt for an administrator's consent). Nothing is drawn
+    /// meanwhile: the callers look at this before drawing, and `pump` keeps the windows
+    /// answering Windows. Looked at every `away_check_ns` (`screenAway`).
+    away: bool = false,
+    away_checked_ns: i128 = 0,
+    /// When `pump` last returned; and the window's name, for the message about a loop that
+    /// was slow to come back to it (`slowTurn`).
+    pumped_ns: i128 = 0,
+    name_buf: [24]u8 = undefined,
+    name_len: usize = 0,
     /// For a message only: 1, the number Linux gives its monotonic clock, since
     /// presentation times here are on the clock `nowNs` reads (the performance counter).
     presentation_clock: i64 = 1,
@@ -281,6 +323,12 @@ pub const Window = struct {
     pub fn init(self: *Window, title: [:0]const u8, app_id: [:0]const u8, key_debug: bool) !void {
         _ = app_id;
         self.* = .{ .key_debug = key_debug };
+        self.name_len = @min(title.len, self.name_buf.len);
+        @memcpy(self.name_buf[0..self.name_len], title[0..self.name_len]);
+        // No "not responding" ghost in place of a window that is slow to answer: the ghost
+        // offers to close the program, which here would end a recording. A window that
+        // does not answer for a while is said in the log instead (`slowTurn`).
+        DisableProcessWindowsGhosting();
         // Sizes in pixels on every monitor. It fails when already set, by an earlier
         // window of this process: that is the state wanted.
         _ = w.SetProcessDpiAwarenessContext(w.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -460,6 +508,24 @@ pub const Window = struct {
     pub fn pump(self: *Window, timeout_ms: i32) !void {
         var wait_ns: i128 = if (timeout_ms < 0) std.math.maxInt(i64) else @as(i128, timeout_ms) * std.time.ns_per_ms;
         const before = os.nowNs();
+        // The loop was away from this window for long: Windows had no answer from it
+        // meanwhile, and past 5 s takes a window for hung.
+        if (slowTurn(self.pumped_ns, before)) |s| log.warn("window \"{s}\": its loop took {d:.1} s to come back to it; Windows had no answer from it meanwhile", .{ self.name_buf[0..self.name_len], s });
+        if (before - self.away_checked_ns >= away_check_ns) {
+            self.away_checked_ns = before;
+            const away = screenAway();
+            if (away != self.away) {
+                self.away = away;
+                if (away) {
+                    log.info("window \"{s}\": Windows' own screen is up (locked, Ctrl+Alt+Del, a consent prompt): not drawing until the desktop is back", .{self.name_buf[0..self.name_len]});
+                } else {
+                    log.info("window \"{s}\": the desktop is back: drawing again", .{self.name_buf[0..self.name_len]});
+                    // The screen's mode may have changed meanwhile: the swapchain is made anew.
+                    self.resized = true;
+                    self.frame_ready = true;
+                }
+            }
+        }
         if (!self.frame_ready or self.num_pending > 0) wait_ns = @min(wait_ns, @max(self.frame_at_ns - before, 0));
         if (wait_ns > 0) self.wait(wait_ns, timeout_ms < 0 and self.frame_ready and self.num_pending == 0);
 
@@ -480,6 +546,7 @@ pub const Window = struct {
             if (shown.tag >= self.awaited_tag) self.frame_ready = true;
         }
         if (!self.frame_ready and now >= self.frame_at_ns) self.frame_ready = true;
+        self.pumped_ns = now;
         var kept: usize = 0;
         for (self.pending[0..self.num_pending]) |p| {
             if (p.shown_ns > now) {

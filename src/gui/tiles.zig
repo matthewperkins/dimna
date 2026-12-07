@@ -205,6 +205,8 @@ pub const Tiles = struct {
             win.setCursor(view.cursor(scene, in.pointer_x, in.pointer_y));
             _ = view.scale.tick(msOf(now));
             view.publish(&shared.report, &det, now);
+            // Windows: nothing is drawn while its own screen is up in place of the desktop.
+            if (@hasField(@TypeOf(win), "away") and win.away) continue;
             if (!dirty or !win.frame_ready or now - last_draw < picture_ms * std.time.ns_per_ms) continue;
             if (win.resized or gpu.unsized()) {
                 try gpu.resize(win.width, win.height);

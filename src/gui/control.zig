@@ -476,6 +476,8 @@ fn loop(cfg: *Config) !void {
         last_y = in.pointer_y;
         if (shared.read(&snap, &seen)) dirty = true;
         if (win.resized) dirty = true;
+        // Windows: nothing is drawn while its own screen is up in place of the desktop.
+        if (@hasField(@TypeOf(win), "away") and win.away) continue;
         if (!dirty or !win.frame_ready) continue;
 
         if (win.resized or gpu.unsized()) {
