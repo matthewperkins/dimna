@@ -1170,7 +1170,8 @@ pub const Board = struct {
         const health = self.health.?;
         blk.clear();
         std.debug.assert(blk.num_channels == self.parser.numChannels());
-        const has_rhythm = self.num_streams > 0;
+        // With no headstage the frames still carry the analogue and TTL inputs.
+        const has_rhythm = self.parser.numChannels() > 0;
         while (true) {
             const f = if (self.pending) |p| p else self.ctx.readFrame() catch |e| {
                 health.add(&health.read_errors, 1);

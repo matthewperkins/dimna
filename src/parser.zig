@@ -313,6 +313,30 @@ test "detects gaps without double counting" {
     try testing.expectEqual(2, b.len);
 }
 
+test "with no headstage a frame is the analogue inputs and the TTL word, and nothing else" {
+    var p = RhythmParser.init(&.{}, &.{}, false, true, true);
+    try testing.expectEqual(8, p.numChannels());
+    // The magic, the counter, eight inputs and the TTL word (and the word after it).
+    try testing.expectEqual(12 + 2 * (8 + 2), p.payloadLen());
+    var h: Health = .{};
+    var b = try Block.init(testing.allocator, 8, 4);
+    defer b.deinit(testing.allocator);
+    var buf: [64]u8 = undefined;
+    // Third-generation scaling: full scale down is +5 V, mid-scale 0 V.
+    const n = encodePayload(&buf, 0, 7, zero, zero, .{ 0, 32768, 65535, 100, 200, 300, 400, 500 }, 0b101);
+    try testing.expectEqual(p.payloadLen(), n);
+    try testing.expectEqual(.appended, p.parse(buf[0..n], 99, &b, &h));
+    try testing.expectEqual(1, b.len);
+    try testing.expectEqual(32767, b.data[0]);
+    try testing.expectEqual(0, b.data[1]);
+    try testing.expectEqual(-32767, b.data[2]);
+    try testing.expectEqual(0b101, b.ttl[0]);
+    try testing.expectEqual(99, b.hw_time[0]);
+    try testing.expectEqual(.appended, p.parse(buf[0..encodePayload(&buf, 0, 8, zero, zero, @splat(0), 0)], 100, &b, &h));
+    try testing.expectEqual(2, b.len);
+    try testing.expectEqual(0, h.bad_frames.load(.monotonic));
+}
+
 test "rejects bad magic" {
     var p = RhythmParser.init(&.{32}, &.{1}, false, false, false);
     var h: Health = .{};
