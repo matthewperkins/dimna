@@ -409,25 +409,70 @@ test "ced1401: a block request for another area, beyond the area, or unexpected 
     try testing.expectEqual(0, rig.ced.blocks);
     try testing.expectEqual(0, rig.fake.block_in_calls);
     try testing.expectEqual(0, rig.fake.blocks_done);
+}
 
-    // The same from the fake, through TOHOST: another area, then two bytes beyond.
-    rig.fake.request_area = 1;
-    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.tohost(0, &area));
-    rig.fake.request_area = 0;
-    rig.fake.request_extra = 2;
-    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.tohost(0, &area));
-    rig.fake.request_extra = 0;
-    try testing.expectEqual(0, rig.fake.block_in_calls);
-    try testing.expect(rig.ced.area == .none);
+test "ced1401: a block request refused leaves the 1401 waiting, as the Power1401 was seen to" {
+    var area: [100]u8 = undefined;
+    var buf: [64]u8 = undefined;
+    // From the fake, through TOHOST: another area, then two bytes beyond.
+    for ([_]struct { area: u3, extra: u32 }{ .{ .area = 1, .extra = 0 }, .{ .area = 0, .extra = 2 } }) |c| {
+        var rig: Rig = .{};
+        rig.init();
+        rig.fake.request_area = c.area;
+        rig.fake.request_extra = c.extra;
+        try testing.expectError(error.UnexpectedBlockRequest, rig.ced.tohost(0, &area));
+        try testing.expectEqual(0, rig.fake.block_in_calls);
+        try testing.expect(rig.ced.area == .none);
+        // State 2, sending a block to the host; and it answers nothing meanwhile.
+        try testing.expectEqual(2, (try rig.ced.status()).state);
+        try testing.expectError(error.NoReply, rig.ced.queryLine("ERR;", &buf));
+    }
 
-    // And in a stream: the error ends it and sampling is killed.
+    // In a stream: the error ends it and the kill is sent, though this 1401 will not act
+    // on it while it waits.
+    var rig: Rig = .{};
+    rig.init();
     var out: [100]i16 = undefined;
     var stream = try Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 0.1, .command_file = &command_file });
     rig.clock.advanceMs(5);
     rig.fake.request_area = 3;
+    const sent = rig.fake.chars_received;
     try testing.expectError(error.UnexpectedBlockRequest, stream.next(&out));
-    try testing.expectEqual(1, rig.fake.kills);
+    try testing.expectEqual(sent + "ADCMEM,P;".len + "TOHOST,0,100,0;".len + "ADCMEM,K;".len, rig.fake.chars_received);
+    try testing.expectEqualStrings("ADCMEM,K;", rig.fake.held[0..rig.fake.held_len]);
     try testing.expectError(error.NotRunning, stream.next(&out));
+}
+
+test "ced1401: a fetch of more than 4 MB is made of pieces the 1401 can ask for" {
+    const gpa = testing.allocator;
+    var rig: Rig = .{};
+    rig.init();
+    // The sweep that left the Power1401 waiting when it was one TOHOST of 4 400 000 bytes.
+    const n = 2_200_000;
+    const out = try gpa.alloc(i16, n);
+    defer gpa.free(out);
+    _ = try rig.ced.sweep(&.{0}, 250_000, n, .C, &command_file, out);
+    try testing.expectEqualStrings("ADCMEM,I,2,0,4400000,0,1,C,2,2", rig.fake.lastStart());
+    try testing.expectEqual(4_400_000 / Ced1401.tohost_max, rig.fake.tohosts);
+    try testing.expectEqual(rig.fake.tohosts, rig.ced.blocks - 1);
+    for (out, 0..) |v, i| {
+        if (v != sampleValue(i, 0)) {
+            std.debug.print("sample {d} is {d}, expected {d}\n", .{ i, v, sampleValue(i, 0) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(0, (try rig.ced.status()).state);
+
+    // What the Power1401 did with the one TOHOST, as the fake copies it: a request for
+    // 205 696 bytes (the low 22 bits of 4 400 000), more sent than that, the read
+    // overflowing in its last piece, and the 1401 left in state 2.
+    const bytes = std.mem.sliceAsBytes(out);
+    rig.ced.area = .{ .to_host = bytes };
+    defer rig.ced.area = .none;
+    try rig.ced.send("TOHOST,0,4400000,0;");
+    try testing.expectError(error.Io, rig.ced.readChars(null, 5000, .{ .blocks = 1 }));
+    try testing.expectEqual(4, rig.fake.block_in_calls - 4_400_000 / Ced1401.tohost_max);
+    try testing.expectEqual(2, (try rig.ced.status()).state);
 }
 
 test "ced1401: a block that does not come is an error, after the wait" {
@@ -442,7 +487,10 @@ test "ced1401: a block that does not come is an error, after the wait" {
     try testing.expect(rig.clock.now_ns - t0 >= 5 * std.time.ns_per_s);
     rig.fake.withhold_blocks = false;
 
+    try testing.expectEqual(2, (try rig.ced.status()).state);
+
     // The 1401 does not ask at all (here: the memory asked for is beyond what it has).
+    rig.init();
     rig.fake.memtop = 50;
     t0 = rig.clock.now_ns;
     try testing.expectError(error.TohostStalled, rig.ced.tohost(0, &area));

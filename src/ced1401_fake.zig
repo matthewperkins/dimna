@@ -15,15 +15,22 @@
 //!
 //! What is the 1401's own behaviour here and what is guessed:
 //!
-//! - Seen on the Power1401 (docs/CED1401-PROTOCOL.md in the prototype's repository):
-//!   `ERR;` -> `0,0`, and 255 after a command that is not loaded; `MEMTOP,?;`, `INFO,S,28;`
-//!   and their values; the names in `CLIST;`; `CLOAD` asking for one block to the 1401;
-//!   `TOHOST` of 40 000 bytes arriving as one block; `ADCMEM,P;` as a byte position.
-//! - Guessed: `GAIN,M,n;` -> `5000`; the detail after 255; error `253,1` for arguments the
-//!   fake does not take; the status after `ADCMEM,K;` (0); that a position is never the
-//!   buffer's size; how a `TOHOST` too large for one request is split (`tohost_chunk`); the
-//!   exact layout of `CLIST;`'s lines. `ADCMEM,S;` and a start address other than 0 are not
-//!   imitated (error 253,1).
+//! - Seen on the Power1401 (docs/CED1401-PROTOCOL.md in the prototype's repository, and
+//!   tools/ced1401_probe.zig on 2026-12-09): `ERR;` -> `0,0`, and 255 after a command that
+//!   is not loaded; `MEMTOP,?;`, `INFO,S,28;`, `GAIN,M,0;` and their values; the names in
+//!   `CLIST;`; `CLOAD` asking for one block to the 1401; `TOHOST` of 40 000 bytes arriving
+//!   as one block; `ADCMEM,P;` as a byte position, never seen to be the buffer's size;
+//!   `ADCMEM,?;` -> `0` after `ADCMEM,K;`; a `TOHOST` of more than 22 bits of bytes asking
+//!   for one block whose size is the low 22 bits, and then sending past that, so that the
+//!   host's read overflows; status 2 while a block to the host is unfinished, and no reply
+//!   to `ERR;` meanwhile.
+//! - Guessed: the detail after 255; error `253,1` for arguments the fake does not take; the
+//!   exact layout of `CLIST;`'s lines; status 3 while a block to the 1401 is unfinished;
+//!   that commands sent while a block is unfinished are kept and executed after it (they
+//!   were seen not to be executed during it; nothing is known about after). That a 1401
+//!   ever asks for one `TOHOST` as several blocks is not known: `tohost_chunk` is there so
+//!   that the driver's handling of it can be tested. `ADCMEM,S;` and a start address other
+//!   than 0 are not imitated (error 253,1).
 //!
 //! It never sleeps on its own: where the 1401 would keep the host waiting (nothing to
 //! read), it calls `clock.sleep` for the time the host said it would wait.
@@ -69,8 +76,9 @@ pub const FakeCed = struct {
     /// Sets bit 7 on every second character of text and on the ESC of a block request. The
     /// driver must clear it.
     set_bit7: bool = false,
-    /// The largest block one request asks for; a larger `TOHOST` comes as several.
-    tohost_chunk: usize = ced.huff_max,
+    /// The largest block one request asks for; a larger `TOHOST` comes as several. Not
+    /// something a 1401 has been seen to do.
+    tohost_chunk: usize = std.math.maxInt(usize),
     /// The most bytes one read of the block endpoint gives.
     block_in_max: usize = std.math.maxInt(usize),
     /// Asks for blocks and then delivers nothing.
@@ -105,6 +113,9 @@ pub const FakeCed = struct {
     // Its state.
     command: [256]u8 = undefined,
     command_len: usize = 0,
+    /// Characters that came while a block transfer was unfinished.
+    held: [512]u8 = undefined,
+    held_len: usize = 0,
     /// Text waiting to be read: `text[text_head..text_len]`.
     text: [2048]u8 = undefined,
     text_head: usize = 0,
@@ -169,9 +180,26 @@ pub const FakeCed = struct {
         // More than 64 in a transfer is what the driver calls "a 2270 problem".
         if (chars.len == 0 or chars.len > ced.packet_size) return error.Io;
         self.chars_received += chars.len;
-        for (chars) |c| {
+        self.take(chars);
+    }
+
+    /// Executes the commands in `chars`, up to one that starts a block transfer: what
+    /// follows it, and anything while a transfer is unfinished, is held until it is over.
+    fn take(self: *FakeCed, chars: []const u8) void {
+        for (chars, 0..) |c, i| {
+            if (self.transfer != .none) {
+                const rest = chars[i..];
+                if (self.held_len + rest.len > self.held.len) @panic("FakeCed: more characters held than its buffer holds");
+                @memcpy(self.held[self.held_len..][0..rest.len], rest);
+                self.held_len += rest.len;
+                return;
+            }
             if (c != ';') {
-                if (self.command_len == self.command.len) return error.Io;
+                if (self.command_len == self.command.len) {
+                    self.command_len = 0;
+                    self.fail(255, 0);
+                    continue;
+                }
                 self.command[self.command_len] = c;
                 self.command_len += 1;
                 continue;
@@ -182,6 +210,17 @@ pub const FakeCed = struct {
             self.commands += 1;
             self.execute(command);
         }
+    }
+
+    /// A block transfer is over: what was held meanwhile is executed.
+    fn transferDone(self: *FakeCed) void {
+        self.transfer = .none;
+        self.blocks_done += 1;
+        var held: [512]u8 = undefined;
+        const n = self.held_len;
+        @memcpy(held[0..n], self.held[0..n]);
+        self.held_len = 0;
+        self.take(held[0..n]);
     }
 
     pub fn readChars(self: *FakeCed, buf: *[ced.packet_size]u8, timeout_ms: u32) usb.Error!usize {
@@ -220,9 +259,8 @@ pub const FakeCed = struct {
             self.transfer = .{ .load = left - data.len };
             return;
         }
-        self.transfer = .none;
-        self.blocks_done += 1;
         self.loaded = true;
+        self.transferDone();
     }
 
     pub fn blockIn(self: *FakeCed, buf: []u8, timeout_ms: u32) usb.Error!usize {
@@ -236,21 +274,30 @@ pub const FakeCed = struct {
             return 0;
         }
         const tr = t.?;
+        // More is coming than the host's read has room for, and the room is not whole
+        // packets: the last packet overflows it, and the system fails the read (Linux:
+        // EOVERFLOW). The 1401 goes on waiting to send.
+        if (buf.len < tr.chunk_left and buf.len % 512 != 0) return error.Io;
         const n = @min(buf.len, @min(tr.chunk_left, self.block_in_max));
         for (buf[0..n], tr.address..) |*b, address| b.* = self.memoryByte(address);
         tr.address += n;
         tr.offset += n;
         tr.chunk_left -= n;
         if (tr.chunk_left == 0) {
-            self.blocks_done += 1;
-            if (tr.later > 0) self.requestNextChunk() else self.transfer = .none;
+            if (tr.later > 0) {
+                self.blocks_done += 1;
+                self.requestNextChunk();
+            } else self.transferDone();
         }
         return n;
     }
 
     pub fn status(self: *FakeCed) usb.Error!ced.Status {
-        _ = self;
-        return .{ .state = 0, .err = 0 };
+        return .{ .state = switch (self.transfer) {
+            .none => 0,
+            .tohost => 2,
+            .load => 3,
+        }, .err = 0 };
     }
 
     // --- the 1401 behind them -----------------------------------------------------------
@@ -286,9 +333,10 @@ pub const FakeCed = struct {
         n += 1;
         self.request[n] = code | (@as(u8, self.request_area) << 4);
         n += 1;
-        for ([_]u32{ @intCast(offset), @as(u32, @intCast(size)) + self.request_extra }) |v| {
+        for ([_]usize{ offset, size + self.request_extra }) |v| {
             var b: [3]u8 = undefined;
-            const bytes = ced.writeHuff(&b, v);
+            // 22 bits are all a request carries; the 1401 sends the low ones.
+            const bytes = ced.writeHuff(&b, @intCast(v & ced.huff_max));
             @memcpy(self.request[n..][0..bytes.len], bytes);
             n += bytes.len;
         }

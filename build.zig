@@ -128,6 +128,22 @@ pub fn build(b: *std.Build) void {
         }));
     }
 
+    // Linux: a tool that samples from a CED 1401 through src/ced1401.zig and says what it
+    // saw (tools/ced1401_probe.zig). Built only when asked for; the build never runs it.
+    if (target.result.os.tag == .linux) {
+        const probe = b.addExecutable(.{
+            .name = "ced1401-probe",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/ced1401_probe.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "dimna", .module = core.dimna }},
+            }),
+        });
+        const probe_step = b.step("ced1401-probe", "Build zig-out/bin/ced1401-probe (it talks to a CED 1401; not run)");
+        probe_step.dependOn(&b.addInstallArtifact(probe, .{}).step);
+    }
+
     const run = b.addRunArtifact(core.headless);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();

@@ -531,6 +531,10 @@ pub const Ced1401 = struct {
     /// How many block transfers have been served, and the last of them.
     blocks: usize = 0,
     last_block: Block = .{ .to_host = false, .offset = 0, .size = 0 },
+    /// Called with every block request as it was read, before it is checked or served: the
+    /// code (8 to the host, 9 to the 1401), the area, the offset and the size. For a tool
+    /// that reports what a 1401 does (tools/ced1401_probe.zig).
+    on_block_request: ?*const fn (code: u8, area: u8, offset: usize, size: usize) void = null,
 
     /// How long a reply may take, and how long one read of the character endpoint waits.
     const reply_ms = 500;
@@ -554,6 +558,9 @@ pub const Ced1401 = struct {
     /// nibble is 8 for a block to the host and 9 for one to the 1401, its bits 4 to 6 the
     /// transfer area; then the offset in the area and the size, each as `readHuff` reads it.
     /// Only area 0 exists here, and only while `area` is set, the right way.
+    ///
+    /// A request that is refused here is not answered, and a Power1401 then stays in state
+    /// 2 (`status`), waiting to send its block and executing no command (seen 2026-12-09).
     pub fn serveBlock(self: *Ced1401, pkt: []const u8) Error!void {
         if (pkt.len < 2) return error.BadBlockRequest;
         const code = pkt[1] & 0x0f;
@@ -561,6 +568,7 @@ pub const Ced1401 = struct {
         var i: usize = 2;
         const offset: usize = try readHuff(pkt, &i);
         const size: usize = try readHuff(pkt, &i);
+        if (self.on_block_request) |report| report(code, ident, offset, size);
         if (ident != 0) return error.UnexpectedBlockRequest;
         switch (code) {
             9 => {
@@ -697,9 +705,27 @@ pub const Ced1401 = struct {
         return true;
     }
 
+    /// The most bytes asked for in one `TOHOST`. A block request carries its size in 22
+    /// bits (`huff_max`), and a Power1401 asked for 4 400 000 bytes sent one request whose
+    /// size was the low 22 bits of that (205 696) and then went on sending past it
+    /// (2026-12-09, tools/ced1401_probe.zig): the read overflowed and the 1401 was left in
+    /// state 2, answering nothing. So a fetch is made of pieces, and a piece is 40 000
+    /// bytes: the largest block that has been seen to arrive whole from that 1401.
+    pub const tohost_max = 40_000;
+
     /// Fetches `dest.len` bytes of the 1401's user memory from `start` (`TOHOST`, manual
-    /// p.21). The 1401 may bring them in one block or several.
+    /// p.21), in pieces of at most `tohost_max`.
     pub fn tohost(self: *Ced1401, start: usize, dest: []u8) Error!void {
+        var done: usize = 0;
+        while (done < dest.len) {
+            const n = @min(dest.len - done, tohost_max);
+            try self.tohostPiece(start + done, dest[done..][0..n]);
+            done += n;
+        }
+    }
+
+    /// One `TOHOST`. The 1401 may bring the bytes in one block or several.
+    fn tohostPiece(self: *Ced1401, start: usize, dest: []u8) Error!void {
         self.area = .{ .to_host = dest };
         defer self.area = .none;
         var text: [64]u8 = undefined;
@@ -797,6 +823,8 @@ pub const Stream = struct {
     /// (0 unless `next` was given less room than there was data).
     t_prev: i128,
     behind: usize = 0,
+    /// The largest position the 1401 has reported, before it is brought to a frame's start.
+    max_position: usize = 0,
     running: bool = true,
 
     pub const Options = struct {
@@ -845,6 +873,7 @@ pub const Stream = struct {
         const line = try ced.queryLine("ADCMEM,P;", &buf);
         const at = std.fmt.parseInt(usize, line, 10) catch return error.BadReply;
         if (at > self.size) return error.BadReply;
+        self.max_position = @max(self.max_position, at);
         // The 1401 may be part-way through a frame.
         const pos = at - at % self.frame;
         const backlog = (pos + self.size - self.rd) % self.size;
