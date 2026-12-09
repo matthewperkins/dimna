@@ -37,6 +37,11 @@
 //!   on that number to know how much of an announced read the chip still owes. A transfer
 //!   that completes may be short (the chip ended it). An OUT buffer is only read. When
 //!   `bulk` returns, nothing of the transfer is still in flight.
+//! - `Device.interrupt(endpoint, buf, timeout_ms)` is one interrupt transfer, with `bulk`'s
+//!   rules. For `ced1401.zig` (the 1401 sends its characters on an interrupt endpoint);
+//!   `ft600.zig` does not use it. Linux has it; Windows has it as `bulk` under another name,
+//!   compiled but never run; **macOS has none yet** (`usb_darwin.zig`), so a caller does not
+//!   compile there.
 //! - One transfer is in flight at a time per `Device`, made and finished on the caller's
 //!   thread; a backend starts no thread of its own.
 

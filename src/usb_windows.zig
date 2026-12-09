@@ -349,6 +349,12 @@ pub const Device = struct {
         }
         return .{ .actual = moved, .timed_out = timed_out and moved < buf.len };
     }
+
+    /// One interrupt transfer: WinUSB reads and writes an interrupt pipe with the calls it
+    /// has for a bulk one, so this is `bulk`. Compiled, never run on a device.
+    pub fn interrupt(self: *Device, endpoint: u8, buf: []u8, timeout_ms: i32) Error!Transfer {
+        return self.bulk(endpoint, buf, timeout_ms);
+    }
 };
 
 test "a device path is matched by vendor and product, in either case" {

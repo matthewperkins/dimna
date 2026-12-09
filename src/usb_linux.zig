@@ -2,9 +2,9 @@
 //!
 //! USB from user space through the kernel's usbdevfs (`/dev/bus/usb/BBB/DDD`), with no
 //! library in between: find a device in sysfs, claim interfaces, control transfers, and bulk
-//! transfers as asynchronous URBs.
+//! and interrupt transfers as asynchronous URBs.
 //!
-//! Bulk transfers use submit / poll / reap rather than the synchronous USBDEVFS_BULK ioctl,
+//! Bulk and interrupt transfers use submit / poll / reap rather than the synchronous USBDEVFS_BULK ioctl,
 //! because that one throws away partial data when it times out. A reaped URB always reports
 //! how many bytes arrived, also when it was cancelled.
 //!
@@ -38,6 +38,7 @@ const USBDEVFS_REAPURBNDELAY: u32 = 0x4008550d;
 const USBDEVFS_CLAIMINTERFACE: u32 = 0x8004550f;
 const USBDEVFS_RELEASEINTERFACE: u32 = 0x80045510;
 const USBDEVFS_CLEAR_HALT: u32 = 0x80045515;
+const USBDEVFS_URB_TYPE_INTERRUPT: u8 = 1;
 const USBDEVFS_URB_TYPE_BULK: u8 = 3;
 
 const Urb = extern struct {
@@ -219,7 +220,18 @@ pub const Device = struct {
     /// One bulk transfer on `endpoint` (bit 7 set = IN). Waits up to `timeout_ms`; on timeout
     /// the transfer is cancelled and whatever arrived before is reported in `actual`.
     pub fn bulk(self: *Device, endpoint: u8, buf: []u8, timeout_ms: i32) Error!Transfer {
-        var urb: Urb = .{ .type = USBDEVFS_URB_TYPE_BULK, .endpoint = endpoint, .buffer = buf.ptr, .buffer_length = @intCast(buf.len) };
+        return self.transfer(USBDEVFS_URB_TYPE_BULK, endpoint, buf, timeout_ms);
+    }
+
+    /// One interrupt transfer on `endpoint` (bit 7 set = IN), with `bulk`'s rules for the
+    /// wait, the timeout and `actual`. For an IN endpoint `buf` should hold a whole packet.
+    pub fn interrupt(self: *Device, endpoint: u8, buf: []u8, timeout_ms: i32) Error!Transfer {
+        return self.transfer(USBDEVFS_URB_TYPE_INTERRUPT, endpoint, buf, timeout_ms);
+    }
+
+    /// One URB of `urb_type`, submitted, waited for up to `timeout_ms`, and reaped.
+    fn transfer(self: *Device, urb_type: u8, endpoint: u8, buf: []u8, timeout_ms: i32) Error!Transfer {
+        var urb: Urb = .{ .type = urb_type, .endpoint = endpoint, .buffer = buf.ptr, .buffer_length = @intCast(buf.len) };
         switch (self.ioctl(USBDEVFS_SUBMITURB, @intFromPtr(&urb))) {
             .SUCCESS => {},
             .NODEV, .SHUTDOWN => return error.NoDevice,
@@ -286,4 +298,12 @@ test "usbdevfs ioctl numbers match the kernel header" {
     try std.testing.expectEqual(USBDEVFS_DISCARDURB, linux.IOCTL.IO('U', 11));
     try std.testing.expectEqual(USBDEVFS_REAPURB, linux.IOCTL.IOW('U', 12, ?*anyopaque));
     try std.testing.expectEqual(USBDEVFS_CLEAR_HALT, linux.IOCTL.IOR('U', 21, u32));
+}
+
+test "a transfer on a device that is not open fails, whatever its kind" {
+    // fd -1: the submit fails in the kernel before any device is looked for.
+    var dev: Device = .{ .fd = -1 };
+    var buf: [64]u8 = undefined;
+    try std.testing.expectError(error.Io, dev.bulk(0x83, &buf, 10));
+    try std.testing.expectError(error.Io, dev.interrupt(0x81, &buf, 10));
 }
