@@ -1,4 +1,4 @@
-//! USB, for `ft600.zig` (its only user): the choice of this system's backend, at compile
+//! USB, for `ft600.zig` and `ced1401.zig` (its only users): the choice of this system's backend, at compile
 //! time, and nothing else. The declarations are the backend's own, re-exported, so the
 //! driver calls the backend's functions directly; there is no indirect call.
 //!
@@ -28,7 +28,8 @@
 //!   `Device` needs that too, or the test needs changing.
 //! - `Device.control` is one control transfer (`request_type` bit 7 set = device to host)
 //!   that returns the bytes moved. Only `Ft600.controlTransfer` calls it, after checking the
-//!   request against its list; the test at the end of `ft600.zig` fails on a call anywhere
+//!   request against its list, and `UsbTransport.vendorRequest` in `ced1401.zig`, after
+//!   checking against its own; the test at the end of `ft600.zig` fails on a call anywhere
 //!   else under src/ and on a definition outside a `usb_*.zig` backend.
 //! - `Device.bulk(endpoint, buf, timeout_ms)` is one bulk transfer (`endpoint` bit 7 set =
 //!   IN) that waits up to `timeout_ms`, and returns a `Transfer`: `actual`, the bytes moved,
@@ -40,8 +41,8 @@
 //! - `Device.interrupt(endpoint, buf, timeout_ms)` is one interrupt transfer, with `bulk`'s
 //!   rules. For `ced1401.zig` (the 1401 sends its characters on an interrupt endpoint);
 //!   `ft600.zig` does not use it. Linux has it; Windows has it as `bulk` under another name,
-//!   compiled but never run; **macOS has none yet** (`usb_darwin.zig`), so a caller does not
-//!   compile there.
+//!   compiled but never run; **macOS has none yet** (`usb_darwin.zig`), and `ced1401.zig`
+//!   looks for it at compile time and fails with `error.Io` there.
 //! - One transfer is in flight at a time per `Device`, made and finished on the caller's
 //!   thread; a backend starts no thread of its own.
 

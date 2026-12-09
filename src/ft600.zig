@@ -43,7 +43,8 @@
 //! every control transfer goes through `Ft600.controlTransfer`, which refuses any request
 //! not in `allowed_requests` with `error.ForbiddenRequest` before it reaches the kernel. The
 //! tests at the end of this file check the list, that 0x40 0xcf is refused, and that this
-//! file makes no control transfer outside that one function.
+//! file makes no control transfer outside that one function. Nor does any other file, but
+//! for one call in `ced1401.zig`, which is for another device and has its own list.
 
 const std = @import("std");
 const usb = @import("usb.zig");
@@ -378,7 +379,10 @@ test "this file makes control transfers only in controlTransfer" {
 test "no other file under src/ calls a control transfer, and only USB backends define one" {
     // The rule above, for the whole tree: a USB backend (`usb_*.zig` in src/) may define a
     // function named `control`, no other file may; and no file but this one may call one,
-    // where the test above confines the call to `Ft600.controlTransfer`. Text is searched
+    // where the test above confines the call to `Ft600.controlTransfer`. One exception:
+    // `ced1401.zig` (another device, the CED 1401, whose commands go by control transfer)
+    // has exactly one call, which a test of its own confines to `UsbTransport.vendorRequest`
+    // and its list of two requests. Text is searched
     // line by line, comments included. The spellings are split so that this file does not
     // contain them.
     //
@@ -410,6 +414,7 @@ test "no other file under src/ calls a control transfer, and only USB backends d
     var seen_gui = false;
     var backend_defs: usize = 0;
     var bad: usize = 0;
+    var ced_calls: usize = 0;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         files += 1;
@@ -421,6 +426,7 @@ test "no other file under src/ calls a control transfer, and only USB backends d
         if (std.mem.eql(u8, name, "gui/notes.zig")) seen_gui = true;
         const backend = std.mem.startsWith(u8, name, "usb_");
         const this_file = std.mem.eql(u8, name, "ft600.zig");
+        const ced_file = std.mem.eql(u8, name, "ced1401.zig");
         const text = try src.readFileAlloc(io, entry.path, gpa, .limited(16 << 20));
         defer gpa.free(text);
         var line_no: usize = 1;
@@ -434,8 +440,10 @@ test "no other file under src/ calls a control transfer, and only USB backends d
                     bad += 1;
                 }
             }
-            if (!this_file and std.mem.indexOf(u8, line, call) != null) {
-                std.debug.print("src/{s}:{d}: calls a control transfer (only ft600.zig may): {s}\n", .{ name, line_no, std.mem.trim(u8, line, " ") });
+            if (ced_file and std.mem.indexOf(u8, line, call) != null) {
+                ced_calls += 1;
+            } else if (!this_file and std.mem.indexOf(u8, line, call) != null) {
+                std.debug.print("src/{s}:{d}: calls a control transfer (only ft600.zig and ced1401.zig may): {s}\n", .{ name, line_no, std.mem.trim(u8, line, " ") });
                 bad += 1;
             }
         }
@@ -444,6 +452,7 @@ test "no other file under src/ calls a control transfer, and only USB backends d
     // definition, so the spelling looked for is the one in use.
     try std.testing.expect(seen_gui and files > 40 and backend_defs >= 1);
     try std.testing.expectEqual(0, bad);
+    try std.testing.expectEqual(1, ced_calls);
 }
 
 test "nothing in src/ or liboni names the call that writes the chip configuration" {
