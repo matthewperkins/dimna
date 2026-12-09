@@ -47,4 +47,5 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("record_test.zig");
     _ = @import("reopen_test.zig");
+    _ = @import("ced1401_test.zig");
 }

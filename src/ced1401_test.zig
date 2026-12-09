@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//
+// Tests of a protocol that comes from CED's GPL Linux driver for the 1401 by way of the
+// Python prototype ced1401.py; see the head of ced1401.zig.
+
+//! The 1401's driver (`ced1401.zig`) against the fake (`ced1401_fake.zig`), on a clock the
+//! tests move by hand: no device, no real time, no files. What the fake gives is a
+//! function of the sample's number and the ADC input, so every value fetched is checked.
+//!
+//! These say that the driver and the fake agree, and that the driver does what the Python
+//! prototype does. They say nothing about a real 1401 beyond what the fake copies from it.
+
+const std = @import("std");
+const testing = std.testing;
+const ced1401 = @import("ced1401.zig");
+const fake_ced = @import("ced1401_fake.zig");
+const Ced1401 = ced1401.Ced1401;
+const Stream = ced1401.Stream;
+const FakeCed = fake_ced.FakeCed;
+const sampleValue = fake_ced.sampleValue;
+
+/// A fake 1401, its clock, and a driver on them.
+const Rig = struct {
+    clock: fake_ced.ManualClock = .{},
+    fake: FakeCed = undefined,
+    ced: Ced1401 = undefined,
+
+    fn init(self: *Rig) void {
+        self.fake = .{ .clock = self.clock.clock() };
+        self.ced = .{ .transport = self.fake.transport(), .clock = self.clock.clock() };
+    }
+};
+
+/// A command file as CED's are laid out: a 9-byte header whose last two bytes are the
+/// image's size, the image, and here two bytes more that must not be sent.
+const command_image_len = 300;
+const command_file: [9 + command_image_len + 2]u8 = file: {
+    @setEvalBranchQuota(10_000);
+    var f: [9 + command_image_len + 2]u8 = undefined;
+    @memcpy(f[0..5], "ADCME");
+    f[5] = 0x08;
+    f[6] = 0x1e;
+    f[7] = command_image_len & 0xff;
+    f[8] = command_image_len >> 8;
+    for (f[9..][0..command_image_len], 0..) |*b, i| b.* = @truncate(i * 7 + 3);
+    f[9 + command_image_len] = 0xee;
+    f[9 + command_image_len + 1] = 0xee;
+    break :file f;
+};
+
+test "ced1401: a command not on the allowed list is refused before a byte is sent" {
+    var rig: Rig = .{};
+    rig.init();
+    for ([_][]const u8{ "RESET;", "KILL;", "CLEAR;", "CONFIG,W,1,2;", "DAC,0,100;", "DIG,O,255;", "WRADR,0,1;", "hello", "ERR;RESET;" }) |text| {
+        try testing.expectError(error.NotAllowed, rig.ced.send(text));
+    }
+    var buf: [64]u8 = undefined;
+    try testing.expectError(error.NotAllowed, rig.ced.queryLine("ROM;", &buf));
+    try testing.expectEqual(0, rig.fake.chars_received);
+    try testing.expectEqual(0, rig.fake.commands);
+
+    // An allowed one arrives, and one longer than 64 characters arrives whole, in pieces
+    // (the fake refuses a transfer of more than 64).
+    try rig.ced.send("ERR;");
+    try testing.expectEqual(4, rig.fake.chars_received);
+    rig.fake.loaded = true;
+    const long = "ADCMEM,I,2,0,6400,0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31,0,C,2,50;";
+    try testing.expect(long.len > 64);
+    try rig.ced.send(long);
+    try testing.expectEqualStrings(long[0 .. long.len - 1], rig.fake.lastStart());
+    try testing.expectEqual(0, (try rig.ced.status()).state);
+}
+
+test "ced1401: replies split across packets, with bit 7 set on some characters" {
+    var rig: Rig = .{};
+    rig.init();
+    var buf: [1024]u8 = undefined;
+    for ([_]usize{ 64, 3, 1 }) |packet_max| {
+        rig.fake.packet_max = packet_max;
+        rig.fake.set_bit7 = true;
+        try testing.expectEqualStrings("268043876", try rig.ced.queryLine("MEMTOP,?;", &buf));
+        try testing.expectEqualStrings("35", try rig.ced.queryLine("INFO,S,28;", &buf));
+        try testing.expectEqualStrings("5000", try rig.ced.queryLine("GAIN,M,0;", &buf));
+        try testing.expect((try rig.ced.err()).none());
+
+        // A reply of unknown length is read until the 1401 goes quiet: 22 commands of its
+        // own, one line each, then a line that is a comma.
+        const t0 = rig.clock.now_ns;
+        var lines = Ced1401.replyLines(try rig.ced.query("CLIST;", &buf, 500, null));
+        var n: usize = 0;
+        var last: []const u8 = "";
+        while (lines.next()) |line| : (n += 1) {
+            if (n == 0) try testing.expectEqualStrings("DAC,30.0", line);
+            last = line;
+        }
+        try testing.expectEqual(23, n);
+        try testing.expectEqualStrings(",", last);
+        // Quiet for the 500 ms asked for, on the clock given.
+        try testing.expect(rig.clock.now_ns - t0 >= 500 * std.time.ns_per_ms);
+    }
+
+    // An unknown command sets error 255, and ERR reads and clears it.
+    try rig.ced.send("ADCMEM;");
+    try testing.expectEqual(255, (try rig.ced.err()).code);
+    try testing.expect((try rig.ced.err()).none());
+
+    // A command that answers nothing: no reply, after the wait. Two lines where one is
+    // expected: a bad reply.
+    try testing.expectError(error.NoReply, rig.ced.queryLine("GAIN,N,0;", &buf));
+    _ = try rig.ced.err();
+    rig.fake.packet_max = 64;
+    try testing.expectError(error.BadReply, rig.ced.queryLine("ERR;ERR;", &buf));
+    // A reply longer than the room given for it.
+    var small: [4]u8 = undefined;
+    try testing.expectError(error.ReplyTooLong, rig.ced.queryLine("MEMTOP,?;", &small));
+}
+
+test "ced1401: a command is loaded when it is not there, and not again when it is" {
+    var rig: Rig = .{};
+    rig.init();
+    // Not loaded and no file to load it from.
+    try testing.expectError(error.CommandNotLoaded, rig.ced.load("ADCMEM", null));
+    try testing.expectEqual(0, rig.fake.cloads);
+    // A file shorter than its header says.
+    try testing.expectError(error.BadCommandFile, rig.ced.load("ADCMEM", command_file[0..100]));
+    try testing.expectError(error.BadCommandFile, rig.ced.load("ADCMEM", command_file[0..8]));
+    try testing.expectEqual(0, rig.fake.cloads);
+
+    // Loaded: one CLOAD, one block to the 1401, the image without header or what follows.
+    try testing.expect(try rig.ced.load("adcmem", &command_file));
+    try testing.expectEqual(1, rig.fake.cloads);
+    try testing.expectEqual(1, rig.fake.blocks_done);
+    try testing.expectEqual(1, rig.ced.blocks);
+    try testing.expect(!rig.ced.last_block.to_host);
+    try testing.expectEqual(command_image_len, rig.ced.last_block.size);
+    try testing.expectEqualSlices(u8, command_file[9..][0..command_image_len], rig.fake.image[0..rig.fake.image_len]);
+    try testing.expect(rig.ced.area == .none);
+    try testing.expect((try rig.ced.err()).none());
+
+    // There already: nothing is loaded, with or without a file.
+    try testing.expect(!try rig.ced.load("ADCMEM", &command_file));
+    try testing.expect(!try rig.ced.load("ADCMEM", null));
+    try testing.expectEqual(1, rig.fake.cloads);
+    try testing.expectEqual(1, rig.fake.blocks_done);
+
+    // Only ADCMEM is on the allowed list.
+    const sent = rig.fake.chars_received;
+    try testing.expectError(error.NotAllowed, rig.ced.load("MEMDAC", &command_file));
+    try testing.expectError(error.NotAllowed, rig.ced.load("RESET", null));
+    try testing.expectEqual(sent, rig.fake.chars_received);
+}
+
+test "ced1401: a load the 1401 does not take is an error" {
+    var rig: Rig = .{};
+    rig.init();
+    // The fake asks for two bytes more than the image has.
+    rig.fake.request_extra = 2;
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.load("ADCMEM", &command_file));
+    try testing.expect(rig.ced.area == .none);
+}
+
+test "ced1401: a sweep, every value checked" {
+    const gpa = testing.allocator;
+    var rig: Rig = .{};
+    rig.init();
+
+    // The sweep that was run on the Power1401: 2 s at 10 kHz on ADC 0.
+    const n = 20_000;
+    const out = try gpa.alloc(i16, n);
+    defer gpa.free(out);
+    const r = try rig.ced.sweep(&.{0}, 10_000, n, .C, &command_file, out);
+    try testing.expectEqualStrings("ADCMEM,I,2,0,40000,0,1,C,2,50", rig.fake.lastStart());
+    try testing.expectEqual(10_000.0, r.rate);
+    // Seen done at the first status query after 2 s, which come every 5 ms.
+    try testing.expect(r.took_ns >= 2 * std.time.ns_per_s and r.took_ns < 2 * std.time.ns_per_s + 6 * std.time.ns_per_ms);
+    try testing.expectEqual(1, rig.fake.cloads);
+    try testing.expectEqual(1, rig.fake.tohosts);
+    for (out, 0..) |v, i| try testing.expectEqual(sampleValue(i, 0), v);
+
+    // Three channels, not in order, on the 4 MHz clock; the block to the host comes as
+    // several requests and each in several reads, with bit 7 set on the ESC.
+    rig.fake.tohost_chunk = 1000;
+    rig.fake.block_in_max = 333;
+    rig.fake.set_bit7 = true;
+    const channels = [_]u8{ 5, 0, 2 };
+    const out3 = try gpa.alloc(i16, 3 * 1000);
+    defer gpa.free(out3);
+    const blocks_before = rig.ced.blocks;
+    // 25 kHz a channel has no dividers (4 MHz / 75 kHz rounds to 53, a prime); this has 54.
+    try testing.expectError(error.NoClockDivider, rig.ced.sweep(&channels, 25_000, 1000, .H, null, out3));
+    const r3 = try rig.ced.sweep(&channels, 24_691, 1000, .H, null, out3);
+    try testing.expectApproxEqAbs(24_691.358, r3.rate, 0.001);
+    try testing.expectEqualStrings("ADCMEM,I,2,0,6000,5 0 2,1,H,2,27", rig.fake.lastStart());
+    try testing.expectEqual(6, rig.ced.blocks - blocks_before);
+    try testing.expectEqual(1, rig.fake.cloads);
+    for (out3, 0..) |v, i| try testing.expectEqual(sampleValue(i / 3, channels[i % 3]), v);
+
+    // An odd count, a buffer of the wrong length, no channel: refused before anything is sent.
+    const sent = rig.fake.chars_received;
+    try testing.expectError(error.BadArgument, rig.ced.sweep(&.{0}, 10_000, 999, .C, null, out[0..999]));
+    try testing.expectError(error.BadArgument, rig.ced.sweep(&.{0}, 10_000, 1000, .C, null, out[0..999]));
+    try testing.expectError(error.BadArgument, rig.ced.sweep(&.{}, 10_000, 1000, .C, null, out[0..0]));
+    try testing.expectEqual(sent, rig.fake.chars_received);
+}
+
+/// Streams `channels` for `polls` position queries at uneven intervals and checks every
+/// value fetched and how many there were.
+fn streamAndCheck(channels: []const u8, div: u64, tohost_chunk: usize, polls: usize) !void {
+    const gpa = testing.allocator;
+    var rig: Rig = .{};
+    rig.init();
+    rig.fake.tohost_chunk = tohost_chunk;
+    const k = channels.len;
+
+    // A 50 ms buffer, so that it goes round many times.
+    var stream = try Stream.start(&rig.ced, channels, 10_000, .{ .buffer_s = 0.05, .command_file = &command_file });
+    const t_start = rig.clock.now_ns;
+    try testing.expectEqual(1, rig.fake.starts);
+    const frames_in_buffer = stream.size / stream.frame;
+    try testing.expect(frames_in_buffer >= 498 and frames_in_buffer <= 506 and frames_in_buffer % 2 == 0);
+
+    const out = try gpa.alloc(i16, frames_in_buffer * k);
+    defer gpa.free(out);
+    // Milliseconds between polls: all under 90% of the buffer (45 ms), some none at all,
+    // most not a whole number of frames.
+    const steps = [_]f64{ 20, 3.7, 11.3, 0, 41, 7.77, 0.05, 29.9, 20, 44.9, 1, 13.31 };
+    var total: u64 = 0;
+    var empty: usize = 0;
+    var wrapped: usize = 0;
+    for (0..polls) |poll| {
+        rig.clock.advanceMs(steps[poll % steps.len]);
+        const rd_before = stream.rd;
+        const got = try stream.next(out);
+        if (got == 0) empty += 1;
+        if (got > 0 and stream.rd <= rd_before) wrapped += 1;
+        for (out[0 .. got * k], 0..) |v, i| {
+            const want = sampleValue(total + i / k, channels[i % k]);
+            if (v != want) {
+                std.debug.print("poll {d}: frame {d} channel {d} is {d}, expected {d}\n", .{ poll, total + i / k, i % k, v, want });
+                return error.TestUnexpectedResult;
+            }
+        }
+        total += got;
+    }
+    // Every whole frame the 1401 had sampled by the last query was fetched, once. No time
+    // passes inside `next` on this clock.
+    const elapsed: u128 = @intCast(rig.clock.now_ns - t_start);
+    const samples: u64 = @intCast(elapsed * 1_000_000 / (@as(u128, div) * std.time.ns_per_s));
+    try testing.expectEqual(samples / k, total);
+    try testing.expectEqual(samples, rig.fake.samplesWritten());
+    // Many times round the buffer, with fetches that went round its end in two pieces.
+    try testing.expect(total > 30 * frames_in_buffer);
+    try testing.expect(wrapped > 30);
+    try testing.expect(empty > 0);
+    try testing.expectEqual(0, rig.fake.kills);
+
+    try stream.stop();
+    try testing.expectEqual(1, rig.fake.kills);
+    try testing.expectError(error.NotRunning, stream.next(out));
+    try stream.stop();
+    try testing.expectEqual(1, rig.fake.kills);
+    try testing.expect((try rig.ced.err()).none());
+}
+
+test "ced1401: continuous sampling on one channel, round the buffer many times, every value checked" {
+    try streamAndCheck(&.{0}, 100, ced1401.huff_max, 1200);
+}
+
+test "ced1401: continuous sampling on three channels, every value checked" {
+    // 1 MHz / 30 kHz rounds to 33 ticks a sample: 10 101.01 Hz a channel, and positions
+    // that fall inside a frame.
+    try streamAndCheck(&.{ 2, 0, 5 }, 33, ced1401.huff_max, 1200);
+}
+
+test "ced1401: continuous sampling when each fetch comes as several blocks" {
+    try streamAndCheck(&.{ 2, 0, 5 }, 33, 100, 600);
+}
+
+test "ced1401: the command that starts continuous sampling" {
+    var rig: Rig = .{};
+    rig.init();
+    // As the prototype: 4 s of 10 kHz on two channels is 40 000 frames of 4 bytes.
+    var stream = try Stream.start(&rig.ced, &.{ 0, 1 }, 10_000, .{ .command_file = &command_file });
+    try testing.expectEqualStrings("ADCMEM,I,2,0,160000,0 1,0,C,2,25", rig.fake.lastStart());
+    try testing.expectEqual(10_000.0, stream.rate);
+    try stream.stop();
+    // Three channels: 4 s at 10 101.01 Hz is 40 404 frames, and the buffer's halves hold
+    // whole frames.
+    stream = try Stream.start(&rig.ced, &.{ 0, 1, 2 }, 10_000, .{});
+    try testing.expectEqualStrings("ADCMEM,I,2,0,242424,0 1 2,0,C,3,11", rig.fake.lastStart());
+    try testing.expectEqual(0, stream.size % 12);
+    try stream.stop();
+    // Not loaded and no file; no channel; a buffer of under two frames.
+    rig.fake.loaded = false;
+    try testing.expectError(error.CommandNotLoaded, Stream.start(&rig.ced, &.{0}, 10_000, .{}));
+    rig.fake.loaded = true;
+    try testing.expectError(error.BadArgument, Stream.start(&rig.ced, &.{}, 10_000, .{}));
+    try testing.expectError(error.BadArgument, Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 0.0001 }));
+    try testing.expectEqual(2, rig.fake.starts);
+}
+
+test "ced1401: a stalled reader is an overrun, and sampling is killed" {
+    var rig: Rig = .{};
+    rig.init();
+    var out: [1000]i16 = undefined;
+    // A 100 ms buffer: 1000 frames.
+    var stream = try Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 0.1, .command_file = &command_file });
+    var total: u64 = 0;
+
+    // 89 ms between queries is inside the 90%.
+    rig.clock.advanceMs(89);
+    try testing.expectEqual(890, try stream.next(&out));
+    for (out[0..890], 0..) |v, i| try testing.expectEqual(sampleValue(total + i, 0), v);
+    total += 890;
+    rig.clock.advanceMs(89);
+    try testing.expectEqual(890, try stream.next(&out));
+    for (out[0..890], 0..) |v, i| try testing.expectEqual(sampleValue(total + i, 0), v);
+    try testing.expectEqual(0, rig.fake.kills);
+
+    // 91 ms is not, though the 1401 has not yet gone all the way round.
+    const fetches = rig.fake.tohosts;
+    rig.clock.advanceMs(91);
+    try testing.expectError(error.Overrun, stream.next(&out));
+    try testing.expectEqual(1, rig.fake.kills);
+    try testing.expectEqual(fetches, rig.fake.tohosts);
+    try testing.expectError(error.NotRunning, stream.next(&out));
+    try testing.expectEqual(1, rig.fake.kills);
+
+    // A long stall, the case the rule is for: the 1401 went round more than once, so what
+    // a fetch would bring is not what follows the last frame fetched.
+    stream = try Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 0.1 });
+    rig.clock.advanceMs(150);
+    try testing.expectError(error.Overrun, stream.next(&out));
+    try testing.expectEqual(2, rig.fake.kills);
+}
+
+test "ced1401: less room than data: the oldest frames first, the rest counted against the overrun" {
+    var rig: Rig = .{};
+    rig.init();
+    var out: [64]i16 = undefined;
+    // A 50 ms buffer: 500 frames, so the limit is 450 unfetched.
+    var stream = try Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 0.05, .command_file = &command_file });
+    var total: u64 = 0;
+
+    // 200 frames waiting, room for 64: four calls with no time between them drain it.
+    rig.clock.advanceMs(20);
+    for ([_]usize{ 64, 64, 64, 8, 0 }) |want| {
+        const got = try stream.next(&out);
+        try testing.expectEqual(want, got);
+        for (out[0..got], 0..) |v, i| try testing.expectEqual(sampleValue(total + i, 0), v);
+        total += got;
+    }
+    try testing.expectEqual(0, stream.behind);
+
+    // 300 arrive and 64 are taken: 236 left behind. 20 ms later 200 more: 436, inside the
+    // limit. 64 taken: 372 behind. 10 ms later 100 more: 472, over it, though only 10 ms
+    // passed since the last query.
+    rig.clock.advanceMs(30);
+    try testing.expectEqual(64, try stream.next(&out));
+    for (out[0..64], 0..) |v, i| try testing.expectEqual(sampleValue(total + i, 0), v);
+    total += 64;
+    try testing.expectEqual(236 * 2, stream.behind);
+    rig.clock.advanceMs(20);
+    try testing.expectEqual(64, try stream.next(&out));
+    for (out[0..64], 0..) |v, i| try testing.expectEqual(sampleValue(total + i, 0), v);
+    try testing.expectEqual(372 * 2, stream.behind);
+    rig.clock.advanceMs(10);
+    try testing.expectError(error.Overrun, stream.next(&out));
+    try testing.expectEqual(1, rig.fake.kills);
+
+    // Room for less than a frame takes nothing and is no error.
+    var out3: [2]i16 = undefined;
+    stream = try Stream.start(&rig.ced, &.{ 0, 1, 2 }, 10_000, .{ .buffer_s = 0.05 });
+    rig.clock.advanceMs(20);
+    try testing.expectEqual(0, try stream.next(&out3));
+    try stream.stop();
+}
+
+test "ced1401: a block request for another area, beyond the area, or unexpected is an error" {
+    var rig: Rig = .{};
+    rig.init();
+    var area: [100]u8 = undefined;
+
+    // No block is expected.
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 0, 4 }));
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x09, 0, 4 }));
+
+    rig.ced.area = .{ .to_host = &area };
+    // Area 1, and area 7.
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x18, 0, 4 }));
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x78, 0, 4 }));
+    // Beyond the area: 20 bytes from 90, 101 from 0 (0x80 0x65 is 101), and far beyond.
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 90, 20 }));
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 0, 0x80, 0x65 }));
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }));
+    // The other way than expected, and a code that is neither.
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x09, 0, 4 }));
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x07, 0, 4 }));
+    // Cut short.
+    try testing.expectError(error.BadBlockRequest, rig.ced.serveBlock(&.{0x1b}));
+    try testing.expectError(error.BadBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08 }));
+    try testing.expectError(error.BadBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 0 }));
+    try testing.expectError(error.BadBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 0, 0x80 }));
+    rig.ced.area = .{ .to_1401 = &area };
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x08, 0, 4 }));
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.serveBlock(&.{ 0x1b, 0x09, 99, 2 }));
+    rig.ced.area = .none;
+    // Nothing was moved for any of them.
+    try testing.expectEqual(0, rig.ced.blocks);
+    try testing.expectEqual(0, rig.fake.block_in_calls);
+    try testing.expectEqual(0, rig.fake.blocks_done);
+
+    // The same from the fake, through TOHOST: another area, then two bytes beyond.
+    rig.fake.request_area = 1;
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.tohost(0, &area));
+    rig.fake.request_area = 0;
+    rig.fake.request_extra = 2;
+    try testing.expectError(error.UnexpectedBlockRequest, rig.ced.tohost(0, &area));
+    rig.fake.request_extra = 0;
+    try testing.expectEqual(0, rig.fake.block_in_calls);
+    try testing.expect(rig.ced.area == .none);
+
+    // And in a stream: the error ends it and sampling is killed.
+    var out: [100]i16 = undefined;
+    var stream = try Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 0.1, .command_file = &command_file });
+    rig.clock.advanceMs(5);
+    rig.fake.request_area = 3;
+    try testing.expectError(error.UnexpectedBlockRequest, stream.next(&out));
+    try testing.expectEqual(1, rig.fake.kills);
+    try testing.expectError(error.NotRunning, stream.next(&out));
+}
+
+test "ced1401: a block that does not come is an error, after the wait" {
+    var rig: Rig = .{};
+    rig.init();
+    var area: [100]u8 = undefined;
+
+    // The 1401 asks for the block and then sends nothing.
+    rig.fake.withhold_blocks = true;
+    var t0 = rig.clock.now_ns;
+    try testing.expectError(error.BlockStalled, rig.ced.tohost(0, &area));
+    try testing.expect(rig.clock.now_ns - t0 >= 5 * std.time.ns_per_s);
+    rig.fake.withhold_blocks = false;
+
+    // The 1401 does not ask at all (here: the memory asked for is beyond what it has).
+    rig.fake.memtop = 50;
+    t0 = rig.clock.now_ns;
+    try testing.expectError(error.TohostStalled, rig.ced.tohost(0, &area));
+    try testing.expect(rig.clock.now_ns - t0 >= 5 * std.time.ns_per_s);
+    try testing.expect(!(try rig.ced.err()).none());
+}
