@@ -443,8 +443,16 @@ pub const Patch = struct {
         for (self.mean) |*m| m.* /= n;
     }
 
-    fn windowDone(self: *Patch, meter: *const testpulse.Meter, r: *const testpulse.Result) void {
+    fn windowDone(self: *Patch, meter: *const testpulse.Meter, from_meter: *const testpulse.Result) void {
         _ = meter;
+        var taken = from_meter.*;
+        // Switched off here: the window that was being averaged when the pulse stopped
+        // holds some pulses and some flat periods, and measures neither.
+        if (!self.on) {
+            taken.ok = false;
+            taken.fit_ok = false;
+        }
+        const r = &taken;
         self.result = r.*;
         self.windows += 1;
         const point: Point = .{ .sample = self.next, .mohm = if (r.ok) @floatCast(r.resistance_mohm) else std.math.nan(f32) };
@@ -1320,6 +1328,13 @@ test "stop all stimulation: the button and F12 ask for off every time, and F12 i
     try testing.expect(in.keys[0].is('x') and in.keys[1].is('y'));
     try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
     try testing.expect(!p.on);
+    // The window being averaged when the pulse was switched off (the pulses go on a
+    // moment longer, until the 1401 has the command) measures nothing: a dash.
+    rig.feed(0.6);
+    try testing.expect(!p.result.?.ok);
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectHas(text, "\u{2013}");
     // After a restart that started no output: off, and nothing asked.
     p.setOn(true);
     p.pulseStopped();
