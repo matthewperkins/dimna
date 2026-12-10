@@ -3,6 +3,16 @@
 //!   dimna-headless [--seconds S] [--16ch A1,B1] [--aux] [--adc] [--leds] [--rate HZ] [--block N]
 //!                  [--record ROOT] [--live-test] [--driver d3xx|usb] [--usb-block BYTES]
 //!                  [--sim 32,16] [--band LOW,HIGH] [--no-dsp] [--probe A1=each,B1=4]
+//!                  [--source board|ced1401] [--config FILE] [--sim ced[:N]]
+//!
+//! --source ced1401 acquires from a CED 1401 instead of the Open Ephys board: its ADC inputs
+//! as the `[ced1401]` and `[[ced1401.channel]]` tables of --config FILE say (ced_config.zig;
+//! with no file, ADC 0 at 10 kHz). --rate then sets the rate for each channel, over the
+//! file's. --sim ced is the same with a simulated 1401 and no hardware (ced:N: N inputs, 0
+//! to N-1, in place of the file's channels). The board's options (--band, --aux, --leds,
+//! --live-test ...) mean nothing to a 1401. An overrun (the 1401's buffer written over
+//! before it was fetched) is a read error, treated as below; with --sim ced,
+//! `DIMNA_TEST_CED_STALL=<at s>,<for s>` makes one.
 //!
 //! --sim runs from simulated headstages (channels each) instead of the board: no hardware is
 //! touched, and the acquisition thread does not ask for real-time priority.
@@ -83,6 +93,18 @@ const Args = struct {
     /// Simulated headstages (channels each) instead of the board.
     sim: [8]usize = @splat(0),
     num_sim: usize = 0,
+    source: enum { board, ced1401 } = .board,
+    /// `--sim ced` or `ced:N`: a simulated 1401, with N plain channels (0: the config's).
+    sim_ced: ?usize = null,
+    /// `--config`: the file whose `[ced1401]` tables describe the 1401.
+    config: ?[]const u8 = null,
+    /// `--rate` was given (for a 1401 it then goes over the config's rate).
+    rate_given: bool = false,
+
+    /// No hardware is used.
+    fn simulated(self: *const Args) bool {
+        return self.num_sim > 0 or self.sim_ced != null;
+    }
 };
 
 fn parseArgs(args: []const [:0]const u8) !Args {
@@ -104,6 +126,15 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             a.seconds = try std.fmt.parseFloat(f64, try next(args, &i, arg));
         } else if (std.mem.eql(u8, arg, "--rate")) {
             a.settings.sample_rate = try std.fmt.parseInt(u32, try next(args, &i, arg), 10);
+            a.rate_given = true;
+        } else if (std.mem.eql(u8, arg, "--source")) {
+            const name = try next(args, &i, arg);
+            a.source = if (std.mem.eql(u8, name, "board")) .board else if (std.mem.eql(u8, name, "ced1401")) .ced1401 else {
+                log.err("--source: '{s}' is not board or ced1401", .{name});
+                return error.BadArgs;
+            };
+        } else if (std.mem.eql(u8, arg, "--config")) {
+            a.config = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--usb-block")) {
             a.settings.usb_block_bytes = try std.fmt.parseInt(u32, try next(args, &i, arg), 10);
         } else if (std.mem.eql(u8, arg, "--block")) {
@@ -115,6 +146,17 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             a.driver = std.meta.stringToEnum(dimna.board.Driver, name) orelse {
                 log.err("--driver: '{s}' is not d3xx or usb", .{name});
                 return error.BadArgs;
+            };
+        } else if (std.mem.eql(u8, arg, "--sim") and i + 1 < args.len and std.mem.startsWith(u8, args[i + 1], "ced")) {
+            const what = try next(args, &i, arg);
+            a.source = .ced1401;
+            a.sim_ced = if (std.mem.eql(u8, what, "ced")) 0 else blk: {
+                const n = if (std.mem.startsWith(u8, what, "ced:")) std.fmt.parseInt(usize, what[4..], 10) catch 0 else 0;
+                if (n < 1 or n > dimna.ced1401.max_channels) {
+                    log.err("--sim: '{s}' is not ced or ced:N with N from 1 to {d}", .{ what, dimna.ced1401.max_channels });
+                    return error.BadArgs;
+                }
+                break :blk n;
             };
         } else if (std.mem.eql(u8, arg, "--sim")) {
             var it = std.mem.tokenizeScalar(u8, try next(args, &i, arg), ',');
@@ -185,9 +227,19 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (board) |*b| b.close();
     var sim: ?dimna.sim.Sim = null;
     defer if (sim) |*sm| sm.deinit();
-    const source = openSource(init, args, &board, &sim) catch |e| switch (e) {
+    var ced: ?dimna.ced_source.CedSource = null;
+    defer if (ced) |*c| c.close();
+    var command_dir_buf: [600]u8 = undefined;
+    const source = openSource(init, args, &board, &sim, &ced, &command_dir_buf) catch |e| switch (e) {
         error.BoardOpenFailed => return 1,
+        error.BadArgs => return 2,
         else => return e,
+    };
+    if (ced) |*c| if (init.environ_map.get("DIMNA_TEST_CED_STALL")) |v| {
+        var it = std.mem.splitScalar(u8, v, ',');
+        c.stall_at_s = std.fmt.parseFloat(f64, it.first()) catch null;
+        c.stall_s = std.fmt.parseFloat(f64, it.next() orelse "0") catch 0;
+        if (c.stall_at_s) |at| log.info("the 1401's reader stalls {d} s into the run, for {d} s", .{ at, c.stall_s });
     };
     if (sim) |*sm| if (init.environ_map.get("DIMNA_TEST_SIM_FAIL_AT")) |v| {
         var it = std.mem.splitScalar(u8, v, ',');
@@ -209,7 +261,8 @@ pub fn main(init: std.process.Init) !u8 {
     var disk: ?DiskAlarm = null;
     if (args.record_root) |root| disk = DiskAlarm.check(init, args, root, layout) orelse return 2;
 
-    const bs = args.settings.block_samples;
+    // The board's and its simulator's are `args.settings`'; a 1401's goes with its rate.
+    const bs = source.settings().block_samples;
     // The ring absorbs consumer stalls: 30 s when recording (disk), else 2 s.
     const ring_s: f64 = if (args.record_root != null) 30.0 else 2.0;
     const slots: usize = @intFromFloat(@ceil(ring_s * layout.sample_rate / @as(f64, @floatFromInt(bs))));
@@ -218,7 +271,7 @@ pub fn main(init: std.process.Init) !u8 {
     const me = ring.addConsumer().?;
     var rec: ?*dimna.record.Recorder = null;
     if (args.record_root) |root| {
-        rec = createRecorder(gpa, io, &ring, root, layout, source, if (board) |*b| b else null, "", null, args.probes) catch return 1;
+        rec = createRecorder(gpa, io, &ring, root, layout, source, "", null, args.probes) catch return 1;
     }
     var health: dimna.types.Health = .{};
     var acq: dimna.acquisition.Acquisition = .{
@@ -254,7 +307,6 @@ pub fn main(init: std.process.Init) !u8 {
         .timing = .{ .period_ns = 1e9 / layout.sample_rate },
         .layout = layout,
         .record_root = args.record_root,
-        .board = if (board) |*b| b else null,
         .reopen = .init(.{}, Io.Clock.awake.now(io).nanoseconds),
     };
     try acq.start();
@@ -266,13 +318,53 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (soak.rec) |r| soak.closeRecording(r, null);
     soak.carry();
+    if (ced) |*c| {
+        std.debug.print("1401: {d} fetches in the last run, the largest of {d} frames\n", .{ c.fetches, c.largest_fetch });
+        // Left idle: its status and its error codes, read after sampling was stopped.
+        if (c.ced.status()) |st| {
+            if (c.ced.err()) |e| {
+                std.debug.print("1401: status ({d},{d}), ERR {d},{d}\n", .{ st.state, st.err, e.code, e.detail });
+                if (st.state != 0 or !e.none()) soak.rec_ok = false;
+            } else |e| log.err("the 1401 did not answer ERR at the end: {t}", .{e});
+        } else |e| log.err("the 1401's status could not be read at the end: {t}", .{e});
+    }
     return summarize(&soak, layout, run_ms, failed, live.ok, soak.rec_ok);
 }
 
 /// Opens the simulator (`--sim`) or the board, applies the settings, and returns the source,
 /// which points into `board` or `sim`. error.BoardOpenFailed has been logged already.
-fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.sim.Sim) !dimna.source.Source {
+fn openSource(
+    init: std.process.Init,
+    args: Args,
+    board: *?Board,
+    sim: *?dimna.sim.Sim,
+    ced: *?dimna.ced_source.CedSource,
+    command_dir_buf: []u8,
+) !dimna.source.Source {
     const io = init.io;
+    if (args.source == .ced1401) {
+        var config = try cedConfig(init, args);
+        if (args.rate_given) config.sample_rate = @floatFromInt(args.settings.sample_rate);
+        if (args.sim_ced) |n| if (n > 0) config.setPlainChannels(n);
+        ced.* = .{
+            .gpa = init.gpa,
+            .io = io,
+            .config = config,
+            .backend = if (args.sim_ced != null) .fake else .device,
+            .command_dir = config.commandDir(command_dir_buf, init.environ_map.get("HOME")),
+        };
+        const c = &ced.*.?;
+        c.open() catch |e| {
+            log.err("could not open the 1401: {t}. {s}", .{ e, dimna.ced_source.advice(e) });
+            ced.* = null;
+            return error.BoardOpenFailed;
+        };
+        log.info("{s}{s}: {d} channel(s) at {d:.4} Hz each (asked for {d}), clock {t} / {d} / {d}", .{
+            if (args.sim_ced != null) "simulated " else "", c.modelName(), c.nch,         c.sampleRate(),
+            config.sample_rate,                             config.clock,  c.divider.pre, c.divider.cnt,
+        });
+        return .{ .ced = c };
+    }
     if (args.num_sim > 0) {
         sim.* = try dimna.sim.Sim.init(init.gpa, io, args.sim[0..args.num_sim]);
         try sim.*.?.applySettings(args.settings);
@@ -300,7 +392,33 @@ fn openSource(init: std.process.Init, args: Args, board: *?Board, sim: *?dimna.s
     return .{ .board = &board.*.? };
 }
 
+/// The `[ced1401]` tables of `--config`, or the defaults with no file. error.BadArgs has
+/// been logged.
+fn cedConfig(init: std.process.Init, args: Args) !dimna.ced_config.Config {
+    const path = args.config orelse return .{ .num_channels = 0 };
+    const arena = init.arena.allocator();
+    const text = Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(1 << 20)) catch |e| {
+        log.err("--config: {s} could not be read: {t}", .{ path, e });
+        return error.BadArgs;
+    };
+    var toml_diag: dimna.toml.Diagnostics = .{};
+    const doc = dimna.toml.parse(arena, text, &toml_diag) catch |e| {
+        log.err("--config: {s}, line {d}: {t}", .{ path, toml_diag.line, e });
+        return error.BadArgs;
+    };
+    var diag: dimna.ced_config.Diagnostics = .{};
+    return dimna.ced_config.read(doc, &diag) catch {
+        log.err("--config: {s}: {s}", .{ path, diag.message() });
+        return error.BadArgs;
+    };
+}
+
 fn logLayout(layout: dimna.types.Layout) void {
+    for (layout.adc_channels, 0..) |c, i| {
+        if (c.scaled()) {
+            log.info("channel {d}: \"{s}\", ADC input {d}, {d} {s} per volt", .{ i + 1, c.name, c.input, c.signal_per_volt, c.signal_units });
+        } else log.info("channel {d}: \"{s}\", ADC input {d}, in volts", .{ i + 1, c.name, c.input });
+    }
     for (layout.headstageSlice()) |h| {
         log.info("headstage {s}: {s}, {d} ch from channel {d}", .{
             dimna.types.headstage_names[h.slot],
@@ -323,22 +441,34 @@ fn createRecorder(
     root: []const u8,
     layout: dimna.types.Layout,
     source: dimna.source.Source,
-    board: ?*const Board,
     start_text: []const u8,
     continues: ?dimna.record.Info.Continues,
     probes: dimna.probe.Probes,
 ) !*dimna.record.Recorder {
-    return dimna.record.Recorder.create(gpa, io, ring, root, .{
+    var info: dimna.record.Info = .{
         .start_text = start_text,
         .continues = continues,
         .probes = probes,
         .layout = layout,
-        .settings = source.settings(),
-        .gateware = if (board) |b| b.fw else @splat(0),
-        .board_id = if (board) |b| b.device_id else 0,
-        .cable_delay = if (board) |b| b.cable_delay else @splat(0),
-        .board_kind = if (board != null) "Open Ephys acquisition board (ECP5, FT600, ONI)" else "simulated",
-    }) catch |e| {
+    };
+    switch (source) {
+        .board => |b| {
+            info.settings = b.settings;
+            info.gateware = b.fw;
+            info.board_id = b.device_id;
+            info.cable_delay = b.cable_delay;
+            info.board_kind = "Open Ephys acquisition board (ECP5, FT600, ONI)";
+        },
+        .sim => |sm| {
+            info.settings = sm.settings;
+            info.board_kind = "simulated";
+        },
+        .ced => |c| {
+            info.board_kind = c.boardKind();
+            info.ced1401 = c.recordInfo();
+        },
+    }
+    return dimna.record.Recorder.create(gpa, io, ring, root, info) catch |e| {
         log.err("could not create the recording under '{s}': {t}", .{ root, e });
         return e;
     };
@@ -355,7 +485,7 @@ const DiskAlarm = struct {
     /// with less than the reserve free, or one of --seconds that needs more than the rest.
     fn check(init: std.process.Init, args: Args, root: []const u8, layout: dimna.types.Layout) ?DiskAlarm {
         const test_gb: ?f64 = if (init.environ_map.get("DIMNA_TEST_DISK_RESERVE_GB")) |v| std.fmt.parseFloat(f64, v) catch null else null;
-        const reserve = dimna.disk.reserveFrom(test_gb, args.num_sim > 0);
+        const reserve = dimna.disk.reserveFrom(test_gb, args.simulated());
         const rate = dimna.disk.bytesPerSecond(layout);
         const free = dimna.disk.freeBytesNear(root) orelse {
             log.warn("disk: the free space at {s} is not known; not watched", .{root});
@@ -574,7 +704,6 @@ const Soak = struct {
     ring_peak: usize = 0,
     layout: dimna.types.Layout,
     record_root: ?[]const u8,
-    board: ?*const Board,
     reopen: dimna.reopen.Reopen,
     carried: Carried = .{},
     /// Samples this consumer had seen when the present recording began.
@@ -807,7 +936,7 @@ const Soak = struct {
             self.reopen.read_error orelse error.AcquisitionEnded,
             self.last_path_buf[0..self.last_path_len],
         }) catch "after a read error";
-        const r = createRecorder(self.gpa, self.io, self.ring, root, self.layout, self.acq.source, self.board, text, .{
+        const r = createRecorder(self.gpa, self.io, self.ring, root, self.layout, self.acq.source, text, .{
             .path = self.last_path_buf[0..self.last_path_len],
             .end_sample = self.last_end_sample,
             .last_wall_ns = self.last_wall_ns,
