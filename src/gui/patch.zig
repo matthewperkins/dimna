@@ -156,6 +156,9 @@ pub const Patch = struct {
     zoom: i32 = 0,
     centre_pa: f64 = 0,
 
+    /// The most columns (or joined points) a single pulse is drawn in, this frame.
+    sweep_cols: usize = 512,
+
     /// The pointer in pixels, a press of the left button not yet acted on, and the wheel.
     mouse: [2]f32 = .{ -1, -1 },
     click: bool = false,
@@ -618,6 +621,13 @@ pub const Patch = struct {
         if (self.wheel != 0 and inBox(current, self.mouse)) {
             self.zoom = std.math.clamp(self.zoom + @as(i32, if (self.wheel < 0) -1 else 1), -18, 18);
         }
+        // Every quad of the frame goes into one batch, and one that is full drops what
+        // comes after without a word: the single pulses are drawn in no more columns than
+        // leave room for the rest (their mean, the command, the dashes of the scales,
+        // the strip's points and all the text).
+        const room = (batch.vertices.len - batch.len) / 6;
+        const rest = 1500 + 3 * @as(usize, @intFromFloat(current[2]));
+        self.sweep_cols = std.math.clamp((room -| rest) / sweeps_shown, 16, @min(1024, @as(usize, @intFromFloat(current[2]))));
         self.drawCurrent(batch, current, line_h);
         batch.rect(0, command[1], col_x, 1, divider);
         self.drawCommand(batch, command, line_h);
@@ -673,7 +683,7 @@ pub const Patch = struct {
         dim[3] = 70;
         for (0..self.sweep_count) |k| {
             const s = self.sweeps[((self.sweep_head + k) % sweeps_shown) * self.period ..][0..self.period];
-            view.trace(batch, s, 512, 1, dim);
+            view.trace(batch, s, self.sweep_cols, 1, dim);
         }
         if (self.sweep_count > 0) view.trace(batch, self.mean, @intFromFloat(r[2]), 1.5, traceColour(0));
 
@@ -1068,6 +1078,8 @@ const TestRig = struct {
     /// The next sample to make, and where the pulse's periods count from.
     n: i64 = 0,
     origin: i64 = 0,
+    /// Quads in the last frame drawn.
+    quads: usize = 0,
 
     const v_per_count = 5.0 / 32768.0;
 
@@ -1149,9 +1161,14 @@ const TestRig = struct {
 
     /// Draws a frame of 1400 by 870 and returns it as text (the caller frees it).
     fn draw(self: *TestRig) ![]u8 {
+        return self.drawAt(1400, 870);
+    }
+
+    fn drawAt(self: *TestRig, w: u32, h: u32) ![]u8 {
         var batch: font.Batch = .{ .font = &self.face, .vertices = self.vertices };
-        self.patch.draw(&batch, 1400, 870, &self.notes, self.n);
-        self.patch.drawStop(&batch, 1400);
+        self.patch.draw(&batch, w, h, &self.notes, self.n);
+        self.patch.drawStop(&batch, w);
+        self.quads = batch.len / 6;
         // A full batch drops quads silently.
         try testing.expect(batch.len + 6 <= self.vertices.len);
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -1586,4 +1603,41 @@ test "when dimna starts the pulse is off and nothing is asked of the 1401; the t
     rig.feed(1.2);
     try testing.expectEqual(1, p.lag);
     try testing.expect(p.command[p.pre - 1] < 2.5 and p.command[p.pre] > 2.5);
+}
+
+test "a long pulse on a wide scale: the traces never take the room the text needs" {
+    // As it was found: whole cell, the step 50 ms, the current's scale widened until the
+    // transients show whole. Sixteen sweeps of 512 columns each, none of them clipped
+    // away any more, filled the batch, and what is drawn after them (the Cell column)
+    // lost its text.
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .ra = 10, .rm = 505, .cm = 34, .noise = 10 };
+    rig.patch.stage = .whole_cell;
+    const p = &rig.patch;
+    rig.feed(1.0);
+    testing.allocator.free(try rig.draw());
+    const cx = p.cell_box[0] + 40;
+    const cy = p.cell_box[1] + 300;
+    for (0..2) |_| rig.keyAt('=', cx, cy);
+    try testing.expectEqual(50.0, p.duration_ms);
+    _ = rig.take().?;
+    rig.feed(6.0);
+    try testing.expectEqual(sweeps_shown, p.sweep_count);
+    // The wheel, until 500 pA of transient fits.
+    while (p.halfRange() < 1000) {
+        var in: Input = .{ .scroll_y = 15 };
+        p.input(&in, p.current_box[0] + 100, p.current_box[1] + 100);
+        testing.allocator.free(try rig.draw());
+    }
+    for ([_][2]u32{ .{ 1400, 870 }, .{ 1920, 1080 }, .{ 3840, 2160 } }) |size| {
+        const text = try rig.drawAt(size[0], size[1]);
+        defer testing.allocator.free(text);
+        // Everything of the Cell column, which is drawn after the traces.
+        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "5 mV", "50 ms", "Stop test pulse   F12" }) |string| try TestRig.expectHas(text, string);
+        try TestRig.expectHas(text, "250 mV on DAC 0; its limit is 300 mV (6 mV at the cell)");
+        // And room to spare.
+        try testing.expect(rig.quads + 500 <= rig.vertices.len / 6);
+    }
 }

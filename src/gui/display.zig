@@ -26,6 +26,8 @@ const Panel = panels_mod.Panel;
 const log = std.log.scoped(.dimna);
 
 pub const max_text_vertices = 72 * 1024;
+/// The same for the patch display, whose traces are drawn into the text's batch.
+pub const patch_text_vertices = 4 * max_text_vertices;
 
 /// Per panel: two dividers, the target bar, and the sweep cursor's two.
 pub const max_fills = 5 * panels_mod.max_panels;
@@ -2151,8 +2153,9 @@ pub const Text = struct {
         // The key summary's fixed-width glyphs, in the same atlas (before it is uploaded).
         f.addMono("monospace") catch |e| log.warn("no fixed-width font ({t}): the key summary uses '{s}'", .{ e, args.font });
         self.font = f;
-        const vertices = gpa.alloc(font.Vertex, max_text_vertices) catch return;
-        gpu.createText(f.atlas, font.atlas_size, max_text_vertices) catch |e| {
+        const count: usize = if (args.source == .ced1401 and args.ced.test_pulse != null) patch_text_vertices else max_text_vertices;
+        const vertices = gpa.alloc(font.Vertex, count) catch return;
+        gpu.createText(f.atlas, font.atlas_size, count) catch |e| {
             log.warn("text setup failed ({t}): the display has no text", .{e});
             gpa.free(vertices);
             return;
