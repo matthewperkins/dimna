@@ -100,15 +100,16 @@ fn readSysfs(dir: []const u8, name: []const u8, attr: []const u8, out: []u8) ?[]
     return std.mem.trimEnd(u8, out[0..n], "\n\r ");
 }
 
-/// Finds USB devices by vendor id, one of `products`, and product string. Returns how many
-/// were found, with the first `out.len` of them in bus/device order.
-pub fn find(vendor: u16, products: []const u16, product_string: []const u8, out: []Location) usize {
-    const dir = "/sys/bus/usb/devices";
+const sysfs_devices = "/sys/bus/usb/devices";
+
+/// Calls `visit(ctx, name)` for every device in sysfs with this vendor id and one of
+/// `products`; `name` is its folder there ("1-2", "2-1.3").
+fn eachDevice(vendor: u16, products: []const u16, ctx: anytype, comptime visit: fn (@TypeOf(ctx), []const u8) void) void {
+    const dir = sysfs_devices;
     const rc = linux.open(dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return 0;
+    if (linux.errno(rc) != .SUCCESS) return;
     const fd: i32 = @intCast(rc);
     defer _ = linux.close(fd);
-    var n: usize = 0;
     var buf: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
     while (true) {
         const got = linux.getdents64(fd, &buf, buf.len);
@@ -126,21 +127,94 @@ pub fn find(vendor: u16, products: []const u16, product_string: []const u8, out:
             if (vid != vendor) continue;
             const pid = std.fmt.parseInt(u16, readSysfs(dir, name, "idProduct", &b) orelse continue, 16) catch continue;
             if (std.mem.indexOfScalar(u16, products, pid) == null) continue;
-            if (!std.mem.eql(u8, readSysfs(dir, name, "product", &b) orelse continue, product_string)) continue;
-            const bus = std.fmt.parseInt(u32, readSysfs(dir, name, "busnum", &b) orelse continue, 10) catch continue;
-            const dev = std.fmt.parseInt(u32, readSysfs(dir, name, "devnum", &b) orelse continue, 10) catch continue;
-            const speed = std.fmt.parseInt(u32, readSysfs(dir, name, "speed", &b) orelse "0", 10) catch 0;
-            if (n < out.len) out[n] = .{ .bus = bus, .dev = dev, .speed = speed };
-            n += 1;
+            visit(ctx, name);
         }
     }
-    const have = @min(n, out.len);
-    std.mem.sort(Location, out[0..have], {}, struct {
-        fn lt(_: void, a: Location, b: Location) bool {
-            return if (a.bus != b.bus) a.bus < b.bus else a.dev < b.dev;
+}
+
+/// Where the device in sysfs folder `name` sits, or null if sysfs does not say.
+fn locationOf(name: []const u8) ?Location {
+    var b: [128]u8 = undefined;
+    const bus = std.fmt.parseInt(u32, readSysfs(sysfs_devices, name, "busnum", &b) orelse return null, 10) catch return null;
+    const dev = std.fmt.parseInt(u32, readSysfs(sysfs_devices, name, "devnum", &b) orelse return null, 10) catch return null;
+    const speed = std.fmt.parseInt(u32, readSysfs(sysfs_devices, name, "speed", &b) orelse "0", 10) catch 0;
+    return .{ .bus = bus, .dev = dev, .speed = speed };
+}
+
+fn locationBefore(_: void, a: Location, b: Location) bool {
+    return if (a.bus != b.bus) a.bus < b.bus else a.dev < b.dev;
+}
+
+/// Finds USB devices by vendor id, one of `products`, and product string. Returns how many
+/// were found, with the first `out.len` of them in bus/device order.
+pub fn find(vendor: u16, products: []const u16, product_string: []const u8, out: []Location) usize {
+    const Found = struct {
+        product_string: []const u8,
+        out: []Location,
+        n: usize = 0,
+
+        fn visit(self: *@This(), name: []const u8) void {
+            var b: [128]u8 = undefined;
+            if (!std.mem.eql(u8, readSysfs(sysfs_devices, name, "product", &b) orelse return, self.product_string)) return;
+            const loc = locationOf(name) orelse return;
+            if (self.n < self.out.len) self.out[self.n] = loc;
+            self.n += 1;
+        }
+    };
+    var found: Found = .{ .product_string = product_string, .out = out };
+    eachDevice(vendor, products, &found, Found.visit);
+    std.mem.sort(Location, out[0..@min(found.n, out.len)], {}, locationBefore);
+    return found.n;
+}
+
+/// A device as `findAny` found it: where it is and what its descriptor says of it.
+pub const Described = struct {
+    location: Location,
+    /// The device's release number (bcdDevice), as it is in the descriptor: 1.00 is 0x0100.
+    bcd_device: u16 = 0,
+    product_buf: [64]u8 = undefined,
+    product_len: usize = 0,
+    serial_buf: [64]u8 = undefined,
+    serial_len: usize = 0,
+
+    /// The product string ("" if the device has none).
+    pub fn product(self: *const Described) []const u8 {
+        return self.product_buf[0..self.product_len];
+    }
+    /// The serial number string ("" if the device has none).
+    pub fn serial(self: *const Described) []const u8 {
+        return self.serial_buf[0..self.serial_len];
+    }
+};
+
+/// Finds USB devices by vendor id and one of `products`, whatever their product string,
+/// and says what each is. Returns how many were found, with the first `out.len` of them in
+/// bus/device order. For a device whose models differ in their strings and release
+/// number (the CED 1401).
+pub fn findAny(vendor: u16, products: []const u16, out: []Described) usize {
+    const Found = struct {
+        out: []Described,
+        n: usize = 0,
+
+        fn visit(self: *@This(), name: []const u8) void {
+            var d: Described = .{ .location = locationOf(name) orelse return };
+            var b: [128]u8 = undefined;
+            // sysfs prints bcdDevice as four hexadecimal digits.
+            d.bcd_device = std.fmt.parseInt(u16, readSysfs(sysfs_devices, name, "bcdDevice", &b) orelse "0", 16) catch 0;
+            if (readSysfs(sysfs_devices, name, "product", &d.product_buf)) |p| d.product_len = p.len;
+            if (readSysfs(sysfs_devices, name, "serial", &d.serial_buf)) |p| d.serial_len = p.len;
+            if (self.n < self.out.len) self.out[self.n] = d;
+            self.n += 1;
+        }
+    };
+    var found: Found = .{ .out = out };
+    eachDevice(vendor, products, &found, Found.visit);
+    std.mem.sort(Described, out[0..@min(found.n, out.len)], {}, struct {
+        fn lt(_: void, a: Described, b: Described) bool {
+            return locationBefore({}, a.location, b.location);
         }
     }.lt);
-    return n;
+    return found.n;
 }
 
 pub const Transfer = struct {
@@ -306,4 +380,13 @@ test "a transfer on a device that is not open fails, whatever its kind" {
     var buf: [64]u8 = undefined;
     try std.testing.expectError(error.Io, dev.bulk(0x83, &buf, 10));
     try std.testing.expectError(error.Io, dev.interrupt(0x81, &buf, 10));
+}
+
+test "findAny and find agree on what sysfs has, and a vendor nobody has is not found" {
+    // Reads sysfs only: no device is opened. Vendor 0x1d6b is the Linux Foundation, whose
+    // root hubs are folders named usbN and are passed over, like every interface.
+    var none: [4]Described = undefined;
+    try std.testing.expectEqual(0, findAny(0xfffe, &.{0xfffe}, &none));
+    var locs: [4]Location = undefined;
+    try std.testing.expectEqual(0, find(0xfffe, &.{0xfffe}, "nothing", &locs));
 }

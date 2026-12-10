@@ -60,5 +60,11 @@ const impl = switch (builtin.os.tag) {
 pub const Error = impl.Error;
 pub const Location = impl.Location;
 pub const find = impl.find;
+/// Linux only so far (elsewhere a use does not compile): `findAny(vendor, products, out)`
+/// finds devices whatever their product string and fills a `Described` for each: its
+/// `Location`, `bcd_device`, `product()` and `serial()`. For `ced_source.zig`, which needs
+/// the 1401's model and serial number.
+pub const Described = if (builtin.os.tag == .linux) impl.Described else void;
+pub const findAny = if (builtin.os.tag == .linux) impl.findAny else {};
 pub const Transfer = impl.Transfer;
 pub const Device = impl.Device;

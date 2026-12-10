@@ -253,15 +253,20 @@ pub fn main(init: std.process.Init) !u8 {
     var args = init.minimal.args.iterate();
     _ = args.skip();
     const look_only = if (args.next()) |a| std.mem.eql(u8, a, "look") else false;
-    const product = "CED Power1401";
-    var locs: [4]usb.Location = undefined;
-    const found = usb.find(ced1401.vendor_id, &.{ced1401.product_id}, product, &locs);
-    print("1401s named \"{s}\" ({x:0>4}:{x:0>4}): {d}\n", .{ product, ced1401.vendor_id, ced1401.product_id, found });
-    if (found != 1) {
+    var found: [4]usb.Described = undefined;
+    const n = usb.findAny(ced1401.vendor_id, &.{ced1401.product_id}, &found);
+    print("1401s ({x:0>4}:{x:0>4}): {d}\n", .{ ced1401.vendor_id, ced1401.product_id, n });
+    if (n != 1) {
         print("this tool wants exactly one\n", .{});
         return 1;
     }
-    print("bus {d} device {d}, {d} Mbit/s\n", .{ locs[0].bus, locs[0].dev, locs[0].speed });
+    const model = ced1401.modelType(found[0].bcd_device);
+    print("\"{s}\", serial {s}, bcdDevice {x:0>4}: type {d}, {s}, command files {s}; bus {d} device {d}, {d} Mbit/s\n", .{
+        found[0].product(),       found[0].serial(),              found[0].bcd_device,   model,
+        ced1401.modelName(model), &ced1401.commandFileExt(model), found[0].location.bus, found[0].location.dev,
+        found[0].location.speed,
+    });
+    const locs = [1]usb.Location{found[0].location};
     var dev = usb.Device.open(locs[0]) catch |e| {
         print("not opened: {s}\n", .{@errorName(e)});
         return 1;
