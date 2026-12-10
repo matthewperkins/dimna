@@ -198,6 +198,10 @@ pub fn keyOf(code: u32, unmod: u32) ?Key {
         124 => .right,
         125 => .down,
         111 => .f12,
+        // The keypad's 7, 8, 9 (a Mac's keypad has no NumLock).
+        89 => .kp7,
+        91 => .kp8,
+        92 => .kp9,
         else => null,
     };
     if (named) |n| return .{ .named = n };

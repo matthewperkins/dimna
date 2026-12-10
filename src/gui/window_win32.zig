@@ -926,6 +926,11 @@ fn keyOf(vk: u32) ?Key {
         w.VK_DOWN => .{ .named = .down },
         // VK_F12.
         0x7B => .{ .named = .f12 },
+        // VK_NUMPAD7 to 9: with NumLock on only. Off, Windows gives Home, Up and PgUp,
+        // which are those keys here too.
+        0x67 => .{ .named = .kp7 },
+        0x68 => .{ .named = .kp8 },
+        0x69 => .{ .named = .kp9 },
         else => charKey(w.MapVirtualKeyW(vk, w.MAPVK_VK_TO_CHAR)),
     };
 }

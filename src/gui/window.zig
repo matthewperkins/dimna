@@ -95,7 +95,9 @@ pub const Key = union(enum) {
     char: u8,
     named: Named,
 
-    pub const Named = enum { escape, enter, backspace, tab, home, end, page_up, page_down, left, up, right, down, f12 };
+    /// `kp7`, `kp8`, `kp9`: the numeric keypad's 7, 8 and 9, as keys (the patch display's
+    /// stage keys), whatever NumLock makes them type. The keypad's other keys are nothing.
+    pub const Named = enum { escape, enter, backspace, tab, home, end, page_up, page_down, left, up, right, down, f12, kp7, kp8, kp9 };
 
     /// From an X keysym; null for a key dimna has no use for.
     pub fn fromKeysym(sym: u32) ?Key {
@@ -115,6 +117,11 @@ pub const Key = union(enum) {
             0xff54 => .{ .named = .down },
             // F12: stop all stimulation (patch.zig).
             0xffc9 => .{ .named = .f12 },
+            // KP_7, KP_8, KP_9, and what the same keys are with NumLock off: KP_Home,
+            // KP_Up, KP_Prior. (Not Home, Up and PgUp of the other keys: 0xff50 and on.)
+            0xffb7, 0xff95 => .{ .named = .kp7 },
+            0xffb8, 0xff97 => .{ .named = .kp8 },
+            0xffb9, 0xff9a => .{ .named = .kp9 },
             else => null,
         };
     }
@@ -199,6 +206,13 @@ test "keys from keysyms: characters, named keys, and nothing for the rest" {
     try expectEqual(Key{ .named = .page_down }, Key.fromKeysym(0xff56).?);
     try expectEqual(Key{ .named = .f12 }, Key.fromKeysym(0xffc9).?);
     try expectEqual(null, Key.fromKeysym(0xffc8)); // F11: not ours
+    // The keypad's 7, 8, 9, with NumLock and without; its other keys are not ours.
+    try expectEqual(Key{ .named = .kp7 }, Key.fromKeysym(0xffb7).?);
+    try expectEqual(Key{ .named = .kp7 }, Key.fromKeysym(0xff95).?);
+    try expectEqual(Key{ .named = .kp8 }, Key.fromKeysym(0xff97).?);
+    try expectEqual(Key{ .named = .kp9 }, Key.fromKeysym(0xff9a).?);
+    try expectEqual(null, Key.fromKeysym(0xffb6));
+    try expectEqual(null, Key.fromKeysym(0xff9b));
     // Shift, a function key, a letter outside ASCII: not ours.
     try expectEqual(null, Key.fromKeysym(0xffe1));
     try expectEqual(null, Key.fromKeysym(0xffbe));

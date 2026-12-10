@@ -83,6 +83,25 @@ pub const Options = struct {
     title: []const u8 = "",
 };
 
+pub const help_title = "Keys of the patch display";
+/// Each key and what it does, as `?` shows them.
+pub const help_keys = [_][2][]const u8{
+    .{ "F12", "stop the test pulse: DAC 0 to 0 V at once (anywhere, also while typing a note)" },
+    .{ "keypad 7", "bath: the pipette's resistance large, and a note \"in bath ...\"" },
+    .{ "keypad 8", "seal: the seal's resistance large, and a note \"on the cell\"" },
+    .{ "keypad 9", "whole cell: Ra, Rm, Cm large, and a note \"whole cell Ra ...\"" },
+    .{ "", "(the keypad's keys, with NumLock on or off; not the digits above the letters)" },
+    .{ "p", "test pulse off / on                  } only with the pointer over" },
+    .{ "[  ]", "amplitude down / up 1 mV             } the Cell column (the blue" },
+    .{ "-  =", "the step's duration down / up        } bar along its top)" },
+    .{ "wheel", "over the current: its scale" },
+    .{ "/", "type a note (Enter saves)" },
+    .{ "`", "stamp the first draft note" },
+    .{ "1 - 9", "stamp a preset note (the digits above the letters)" },
+    .{ "?", "these keys" },
+    .{ "Ctrl+Q or Esc", "quit (while recording: asks first)" },
+};
+
 const Point = struct { sample: i64, mohm: f32 };
 
 /// A box of the last frame drawn, for the pointer (x, y, w, h).
@@ -407,7 +426,14 @@ pub const Patch = struct {
         self.mouse = .{ px, py };
         if (in.clicks > 0) self.click = true;
         self.wheel += @floatCast(in.scroll_y);
-        if (!self.cellFocused() or in.ctrl or in.alt) return;
+        if (in.ctrl or in.alt) return;
+        // The stage keys write a note and change no output: they need no focus.
+        for (in.keys[0..in.num_keys]) |k| {
+            if (k.isNamed(.kp7)) self.setStage(.bath);
+            if (k.isNamed(.kp8)) self.setStage(.seal);
+            if (k.isNamed(.kp9)) self.setStage(.whole_cell);
+        }
+        if (!self.cellFocused()) return;
         for (in.keys[0..in.num_keys]) |k| {
             if (k.is('p')) self.setOn(!self.on);
             if (k.is('[')) self.stepAmplitude(-1);
@@ -645,6 +671,30 @@ pub const Patch = struct {
 
     /// The stop button, at the right of the top bar. Returns nothing; a press on it (kept
     /// by `input`, and looked at here before `draw` forgets it) stops the pulse.
+    /// The patch display's keys, over its middle (`?`): in English only.
+    pub fn drawHelp(self: *const Patch, batch: *font.Batch, width: u32, height: u32) void {
+        _ = self;
+        const line_h = @round(batch.font.line_height);
+        const pad: f32 = 12;
+        var key_w: f32 = 0;
+        var what_w: f32 = batch.font.width(help_title);
+        for (help_keys) |k| {
+            key_w = @max(key_w, batch.font.width(k[0]));
+            what_w = @max(what_w, batch.font.width(k[1]));
+        }
+        const w = key_w + 24 + what_w + 2 * pad;
+        const h = @as(f32, @floatFromInt(help_keys.len + 2)) * line_h + 2 * pad;
+        const x0 = @round(@max(0, (@as(f32, @floatFromInt(width)) - w) / 2));
+        const y0 = @round(@max(0, (@as(f32, @floatFromInt(height)) - h) / 2));
+        batch.rect(x0, y0, w, h, theme.help_backing);
+        _ = batch.text(x0 + pad, y0 + pad, help_title, theme.help_title);
+        for (help_keys, 0..) |k, i| {
+            const y = y0 + pad + @as(f32, @floatFromInt(i + 2)) * line_h;
+            _ = batch.text(x0 + pad, y, k[0], theme.help_key);
+            _ = batch.text(x0 + pad + key_w + 24, y, k[1], theme.help_text);
+        }
+    }
+
     pub fn drawStop(self: *Patch, batch: *font.Batch, width: u32) void {
         const line_h = @round(batch.font.line_height);
         if (line_h <= 0) return;
@@ -1640,4 +1690,48 @@ test "a long pulse on a wide scale: the traces never take the room the text need
         // And room to spare.
         try testing.expect(rig.quads + 500 <= rig.vertices.len / 6);
     }
+}
+
+test "the keypad's 7, 8 and 9 are the stage buttons, wherever the pointer is; the key summary is the patch display's own" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.0);
+    testing.allocator.free(try rig.draw());
+    const p = &rig.patch;
+    const named = struct {
+        fn press(patch: *Patch, key: @import("window.zig").Key.Named, x: f32, y: f32, ctrl: bool) void {
+            var in: Input = .{ .ctrl = ctrl };
+            in.keys[0] = .{ .named = key };
+            in.num_keys = 1;
+            patch.input(&in, x, y);
+        }
+    }.press;
+    // Over the current's panel, not the Cell column.
+    const x = p.current_box[0] + 50;
+    const y = p.current_box[1] + 50;
+    named(p, .kp8, x, y, false);
+    try testing.expectEqual(Stage.seal, p.stage);
+    try testing.expectEqualStrings("on the cell", p.takeNote().?);
+    named(p, .kp9, x, y, false);
+    try testing.expectEqual(Stage.whole_cell, p.stage);
+    try testing.expectEqualStrings("whole cell", p.takeNote().?);
+    named(p, .kp7, x, y, false);
+    try testing.expectEqual(Stage.bath, p.stage);
+    try testing.expectEqualStrings("in bath 5.00 MOhm", p.takeNote().?);
+    // No output is asked for by any of them; with Ctrl they are not the stage keys; and
+    // the digits that type (above the letters, the notes' presets) are not either.
+    try testing.expect(p.takeRequest() == null);
+    named(p, .kp9, x, y, true);
+    for ("789") |c| rig.keyAt(c, p.cell_box[0] + 40, p.cell_box[1] + 300);
+    try testing.expect(p.stage == .bath and p.takeNote() == null);
+
+    var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
+    p.drawHelp(&batch, 1400, 870);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try display_mod.writeQuads(&out.writer, rig.vertices[0..batch.len]);
+    const text = out.written();
+    for ([_][]const u8{ help_title, "F12", "keypad 7", "keypad 8", "keypad 9", "p", "[  ]", "-  =", "?" }) |string| try TestRig.expectHas(text, string);
+    for (help_keys) |k| try TestRig.expectHas(text, k[1]);
 }

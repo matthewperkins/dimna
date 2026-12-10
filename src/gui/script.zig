@@ -15,7 +15,8 @@
 //!                                   turn has it down, as dragging does), let it go
 //!   rclick, crclick, mclick         a right click, a Ctrl+right click, a middle click
 //!   type=TEXT                       typed text
-//!   enter, esc, tab, backspace, space, left, right, pgup, pgdn, home, end, f12
+//!   enter, esc, tab, backspace, space, left, right, pgup, pgdn, home, end, f12,
+//!   kp7, kp8, kp9 (the keypad's)
 //!   stage=bath, stage=seal, stage=whole_cell   the patch display's stage buttons
 //!   pulse=on, pulse=off             its test pulse buttons
 //!   or keys such as "]]==" (any of [ ] - = r m f t s a n l / ` 1-9 , . ' q, A for
@@ -93,9 +94,9 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             }
         } else if (std.mem.eql(u8, what, "pulse=on") or std.mem.eql(u8, what, "pulse=off")) {
             if (display.patch) |pt| pt.setOn(what[7] == 'n');
-        } else if (std.mem.eql(u8, what, "f12")) {
+        } else if (std.mem.eql(u8, what, "f12") or std.mem.eql(u8, what, "kp7") or std.mem.eql(u8, what, "kp8") or std.mem.eql(u8, what, "kp9")) {
             if (in.num_keys < in.keys.len) {
-                in.keys[in.num_keys] = .{ .named = .f12 };
+                in.keys[in.num_keys] = .{ .named = std.meta.stringToEnum(@import("window.zig").Key.Named, what).? };
                 in.num_keys += 1;
             }
         } else if (std.mem.eql(u8, what, "space") or std.mem.eql(u8, what, "home") or std.mem.eql(u8, what, "end") or

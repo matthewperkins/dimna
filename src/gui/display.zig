@@ -1263,7 +1263,10 @@ pub const Display = struct {
         if (status.valid and o.line_h > 0) statusReadout(&o, status, width, height);
         if (self.patch == null and self.set.len > 1) targetBar(&o, self.set.items[self.target].pixelRect(width, height));
         if (o.band_tip) |p| bandTip(&o, p, self.pointer_fx * @as(f64, @floatFromInt(width)), self.pointer_fy * @as(f64, @floatFromInt(height)), width);
-        if (self.help and o.line_h > 0) helpPanel(&o, width, height);
+        if (self.help and o.line_h > 0) {
+            // The keys of what is showing: the patch display has its own.
+            if (self.patch) |pt| pt.drawHelp(batch, width, height) else helpPanel(&o, width, height);
+        }
         // Over everything but the splash: an alarm's bar does not hide it.
         if (self.patch) |pt| pt.drawStop(batch, width);
         if (status.splash) |s| if (o.line_h > 0) splashBox(&o, s, width, height);
@@ -4415,6 +4418,22 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     const stop = patch.takeRequest().?;
     try testing.expect(!patch.on and !stop.on and stop.kill);
     try testing.expect(st.notes.editing);
+    // The key summary (`?`): the patch display's own while it shows, with its keys and
+    // none of the panels'; the board's summary is as it was.
+    st.display.help = true;
+    text = try frameText(gpa, st);
+    try testing.expect(lineWith(text, "text", patch_mod.help_title) != null);
+    try testing.expect(lineWith(text, "text", "keypad 7") != null);
+    try testing.expect(lineWith(text, "text", i18n.textOfIn(.en, .help_triggered_toggle)) == null);
+    gpa.free(text);
+    st.display.patch = null;
+    text = try frameText(gpa, st);
+    try testing.expect(lineWith(text, "text", patch_mod.help_title) == null);
+    try testing.expect(lineWith(text, "text", "keypad 7") == null);
+    try testing.expect(lineWith(text, "text", i18n.textOfIn(.en, .help_triggered_toggle)) != null);
+    gpa.free(text);
+    st.display.patch = &patch;
+    st.display.help = false;
     // A panel's keys do nothing to the panels behind the patch display.
     const scale = st.display.set.items[0].scale;
     _ = st.display.applyInput(keyInput(']'));
