@@ -16,6 +16,8 @@
 //!   rclick, crclick, mclick         a right click, a Ctrl+right click, a middle click
 //!   type=TEXT                       typed text
 //!   enter, esc, tab, backspace, space, left, right, pgup, pgdn, home, end, f12
+//!   stage=bath, stage=seal, stage=whole_cell   the patch display's stage buttons
+//!   pulse=on, pulse=off             its test pulse buttons
 //!   or keys such as "]]==" (any of [ ] - = r m f t s a n l / ` 1-9 , . ' q, A for
 //!   Shift+a, and ? for Shift+/ typing "?"). ';' separates steps, so the ';' key itself
 //!   cannot be scripted.
@@ -83,6 +85,14 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
                     .backspace };
                 in.num_keys += 1;
             }
+        } else if (std.mem.startsWith(u8, what, "stage=")) {
+            // The patch display's stage buttons, as a press on one.
+            const patch = @import("patch.zig");
+            if (display.patch) |pt| {
+                if (std.meta.stringToEnum(patch.Stage, what[6..])) |stage| pt.setStage(stage);
+            }
+        } else if (std.mem.eql(u8, what, "pulse=on") or std.mem.eql(u8, what, "pulse=off")) {
+            if (display.patch) |pt| pt.setOn(what[7] == 'n');
         } else if (std.mem.eql(u8, what, "f12")) {
             if (in.num_keys < in.keys.len) {
                 in.keys[in.num_keys] = .{ .named = .f12 };

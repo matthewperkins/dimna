@@ -60,6 +60,9 @@ pub const Settings = struct {
     /// command channel.
     pa_per_count: f64,
     mv_per_count: f64,
+    /// The least step of the command, in mV at the cell, that is taken for a pulse: under
+    /// it, what moves the command channel is its noise.
+    min_step_mv: f64 = 0.2,
     /// Samples after the step left out of the fit.
     fit_skip: usize = 3,
     /// Where the step is, in samples after the first sample on which the command is high.
@@ -126,7 +129,10 @@ pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settin
     r.noise_pa = rms(base, r.holding_pa);
     r.step_pa = mean(current[steady_at..][0..steady_n]) - r.holding_pa;
     r.step_mv = mean(command[steady_at..][0..steady_n]) - mean(command[0 .. pre - 2]);
-    if (!(r.step_mv > 0) or !(r.step_pa > 0)) return r;
+    // A square pulse: its two levels are nearly as far apart as the command ever goes. A
+    // flat command's noise is not (a spike crosses the middle; the levels are one).
+    if (!(r.step_mv >= s.min_step_mv) or !(r.step_mv >= 0.5 * (hi - lo))) return r;
+    if (!(r.step_pa > 0)) return r;
     r.ok = true;
     r.resistance_mohm = r.step_mv / r.step_pa * 1000;
 
@@ -617,6 +623,32 @@ test "a transient not over within the step is not fitted" {
     defer meter.deinit(testing.allocator);
     try testing.expect(got.results[0].ok and !got.results[0].fit_ok);
     try testing.expect(std.math.isNan(got.results[0].access_mohm) and std.math.isNan(got.results[0].capacitance_pf));
+}
+
+test "a flat command with noise on it is not a pulse" {
+    // The pulse switched off, as the rig's command channel then reads: around -13 counts,
+    // a few counts of noise, now and then a spike of ten. Nothing is measured from it.
+    var meter = try Meter.init(testing.allocator, .{ .settings = (Synth{}).settings(), .period = 400, .channels = 2, .current_index = 0, .command_index = 1 });
+    defer meter.deinit(testing.allocator);
+    var got: Collected = .{};
+    var frames: [2 * 4000]i16 = undefined;
+    var i: usize = 0;
+    while (i < 120_000) : (i += 4000) {
+        for (0..4000) |k| {
+            const n = i + k;
+            frames[2 * k] = @intFromFloat(@round(-6 + 30 * gaussian(n)));
+            frames[2 * k + 1] = @intFromFloat(@round(-13 + 2.5 * gaussian(n + 1_000_000) + @as(f64, if (n % 397 == 0) 10 else 0)));
+        }
+        meter.feed(&frames, &got, Collected.add);
+    }
+    try testing.expect(got.n >= 5);
+    for (got.results[0..got.n]) |r| try testing.expect(!r.ok and !r.fit_ok);
+    // A step under the least that is a pulse (0.1 mV at 20 mV/V is 33 counts): not one.
+    const tiny: Synth = .{ .step_mv = 0.1 };
+    got = .{};
+    var m2 = try run(tiny, 30 * 400, 25, &got);
+    defer m2.deinit(testing.allocator);
+    try testing.expect(!got.results[0].ok);
 }
 
 test "no pulse, a seal, and a command that misses a beat" {

@@ -19,8 +19,8 @@
 //!
 //! bath, seal and whole cell are the experimenter's word for where the pipette is: nothing
 //! here detects it. A press chooses the numbers shown large (bath: the pipette's
-//! resistance; seal: the seal's; whole cell: access and membrane resistance and the
-//! capacitance) and writes a note with the value of that moment, as a typed note is
+//! resistance; seal: the seal's; whole cell: access resistance, membrane resistance (the
+//! total less the access) and capacitance) and writes a note with the value of that moment, as a typed note is
 //! written.
 //!
 //! What changes an output:
@@ -591,8 +591,8 @@ pub const Patch = struct {
             const y_step = view.y(m.holding_pa + m.step_pa);
             dashed(batch, r[0], r[2], y_hold, theme.text_dim);
             dashed(batch, r[0], r[2], y_step, theme.text_dim);
-            _ = batch.label(r[0] + 10, y_hold + 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{m.holding_pa}) catch "", theme.text_dim);
-            _ = batch.label(r[0] + 10, y_step - line_h - 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{m.holding_pa + m.step_pa}) catch "", theme.text_dim);
+            _ = batch.label(r[0] + 10, y_hold + 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{unsigned0(m.holding_pa, 0.05)}) catch "", theme.text_dim);
+            _ = batch.label(r[0] + 10, y_step - line_h - 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{unsigned0(m.holding_pa + m.step_pa, 0.05)}) catch "", theme.text_dim);
             const bx = @min(x_end + 24, r[0] + r[2] - 150);
             batch.rect(bx, @min(y_hold, y_step), 1, @abs(y_hold - y_step) + 1, theme.text_bright);
             _ = batch.label(bx + 8, (y_hold + y_step) / 2 - line_h / 2, std.fmt.bufPrint(&buf, "{d:.1} pA for {d:.2} mV", .{ m.step_pa, m.step_mv }) catch "", theme.text_bright);
@@ -728,15 +728,15 @@ pub const Patch = struct {
             },
             .whole_cell => {
                 const fit = fitted(r);
-                const yb = readout(batch, x, y, "access resistance", if (fit) |m| ohms(&bufs[0], m.access_mohm) else .none, true);
-                _ = readout(batch, x + col_w, y, "membrane resistance", if (fit) |m| ohms(&bufs[1], m.resistance_mohm - m.access_mohm) else .none, true);
-                _ = readout(batch, x + 2 * col_w, y, "capacitance", if (fit) |m| .init(std.fmt.bufPrint(&bufs[2], "{d:.1}", .{m.capacitance_pf}) catch "", "pF") else .none, true);
+                const yb = readout(batch, x, y, "Ra  access", if (fit) |m| ohms(&bufs[0], m.access_mohm) else .none, true);
+                _ = readout(batch, x + col_w, y, "Rm  membrane", if (fit) |m| ohms(&bufs[1], m.resistance_mohm - m.access_mohm) else .none, true);
+                _ = readout(batch, x + 2 * col_w, y, "Cm  capacitance", if (fit) |m| .init(std.fmt.bufPrint(&bufs[2], "{d:.1}", .{m.capacitance_pf}) catch "", "pF") else .none, true);
                 y = yb;
             },
         }
         // Smaller: what holds at every stage.
         y += 6;
-        const hold: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[0], "{d:.1}", .{m.holding_pa}) catch "", "pA") else .none;
+        const hold: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[0], "{d:.1}", .{unsigned0(m.holding_pa, 0.05)}) catch "", "pA") else .none;
         const noise: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[1], "{d:.2}", .{m.noise_pa}) catch "", "pA") else .none;
         const yb = readout(batch, x, y, "holding current", hold, false);
         _ = readout(batch, x + col_w, y, "noise, rms", noise, false);
@@ -824,6 +824,11 @@ fn readout(batch: *font.Batch, x: f32, y: f32, label: []const u8, value: Value, 
             return ny + @round(f.bigLineHeight());
         },
     }
+}
+
+/// `v`, or 0 when it would print as "-0.0" (nearer 0 than `half_step`).
+fn unsigned0(v: f64, half_step: f64) f64 {
+    return if (@abs(v) < half_step) 0 else v;
 }
 
 /// A resistance as a number and "MΩ" or "GΩ": three figures.
@@ -1116,7 +1121,7 @@ test "bath: the pipette's resistance large, the levels marked, a point on the st
     try TestRig.expectHas(text, "pipette resistance");
     try TestRig.expectHas(text, "5.00");
     try TestRig.expectHas(text, "M?");
-    try testing.expect(!TestRig.has(text, "access resistance") and !TestRig.has(text, "seal resistance"));
+    try testing.expect(!TestRig.has(text, "Ra  access") and !TestRig.has(text, "seal resistance"));
     try TestRig.expectHas(text, "holding current");
     try TestRig.expectHas(text, "noise, rms");
     // 1638 counts of command are 4.9988 mV: 999.8 pA through 5 megohms.
@@ -1172,9 +1177,9 @@ test "seal: gigohms and nothing to fit; whole cell then shows dashes until there
     try rig.press(&rig.patch.stage_boxes[2]);
     try testing.expectEqualStrings("whole cell", rig.patch.takeNote().?);
     text = try rig.draw();
-    try TestRig.expectHas(text, "access resistance");
-    try TestRig.expectHas(text, "membrane resistance");
-    try TestRig.expectHas(text, "capacitance");
+    try TestRig.expectHas(text, "Ra  access");
+    try TestRig.expectHas(text, "Rm  membrane");
+    try TestRig.expectHas(text, "Cm  capacitance");
     var dashes: usize = 0;
     var at: usize = 0;
     while (std.mem.indexOfPos(u8, text, at, " \"\u{2013}\"\n")) |i| : (at = i + 1) dashes += 1;
@@ -1377,4 +1382,41 @@ test "the wheel over the current's panel changes its scale by 1-2-5 steps" {
     try testing.expectEqual(1.0, stepValue(0));
     try testing.expectEqual(50.0, stepValue(5));
     try testing.expectEqual(2000.0, stepValue(10));
+}
+
+test "a frame of each stage, written out when DIMNA_PATCH_FRAME_OUT names a file (for looking at the layout)" {
+    const path = std.c.getenv("DIMNA_PATCH_FRAME_OUT") orelse return;
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const stages = [_]struct { cell: Cell, stage: Stage, note: []const u8 }{
+        .{ .cell = .{ .rm = 5, .noise = 8 }, .stage = .bath, .note = "in bath 5.00 MOhm" },
+        .{ .cell = .{ .rm = 2000, .noise = 0.6 }, .stage = .seal, .note = "on the cell" },
+        .{ .cell = .{ .ra = 10, .rm = 505, .cm = 34, .noise = 10 }, .stage = .whole_cell, .note = "whole cell Ra 10.0 MOhm" },
+    };
+    for (stages) |s| {
+        rig.cell = s.cell;
+        rig.patch.stage = s.stage;
+        rig.notes.stamp(rig.n, s.note, "");
+        rig.feed(20);
+        var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
+        rig.patch.mouse = .{ 1000, 400 };
+        rig.patch.draw(&batch, 1400, 870, &rig.notes, rig.n);
+        rig.patch.drawStop(&batch, 1400);
+        try out.writer.print("frame {t}\n", .{s.stage});
+        var q: usize = 0;
+        while (q < batch.len / 6) : (q += 1) {
+            const v = rig.vertices[q * 6 ..][0..6];
+            const glyph: i64 = if (v[0].uv[0] * font.atlas_size < 8) -1 else @intFromFloat(v[0].uv[0] * font.atlas_size - 8);
+            try out.writer.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+                v[0].pos[0],    v[0].pos[1],    v[1].pos[0],    v[1].pos[1],    v[2].pos[0], v[2].pos[1], v[5].pos[0], v[5].pos[1],
+                v[0].colour[0], v[0].colour[1], v[0].colour[2], v[0].colour[3], glyph,
+            });
+        }
+    }
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
 }
