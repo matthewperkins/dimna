@@ -572,7 +572,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     };
     // The detection thresholds: from the view file; the display keeps them from then on
     // (and across a restart).
-    pl.init(dimna.thresholds.Thresholds.read(args.views_doc)) catch |e| return if (e == error.BadPanels) 2 else e;
+    try pl.init(dimna.thresholds.Thresholds.read(args.views_doc));
     // Stops acquisition, the audio monitor and the tiles, then frees the ring. It runs
     // after the recording below is closed, which reads the ring to its end.
     defer pl.deinit();
@@ -639,6 +639,14 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         "Not shown: panel {s}: no such headstage or channels in this run",
         .{display.skipped_buf[0..display.skipped_len]},
         "the config: {s}",
+        .{config_path},
+    );
+    // The config's panels refused (a key that does not fit what is connected): the
+    // default layout is what shows, and it is said here as well as on the terminal.
+    if (display.refused_len > 0) panels_notice.set(
+        "The config's panels are not shown: {s}",
+        .{display.refused_buf[0..display.refused_len]},
+        "This is the default layout. Correct or remove that table in {s}",
         .{config_path},
     );
     if (top_cut) |cut| display.top_cut = .{ .x0 = cut[0], .x1 = cut[1], .bottom = cut[2] };

@@ -64,9 +64,14 @@ the control window's Board section restarts acquisition, looking at the ports ag
 brings it in; so does starting dimna again. A panel
 whose headstage is not connected in this run, or whose `aux` or `adc` is not acquired, is
 left out and the others stay where they were put; a notice over the display and the log
-say which. With all of them left out, there is one panel per headstage. A source that is
-no such name, or a rect outside the display, is a mistake dimna does not start with: it
-says which panel and why. Each panel is
+say which. With all of them left out, there is one panel per headstage. A table dimna
+cannot use as it is does not stop it either: a key that does not fit what is connected in
+this run (a `trigger_channel`, or a row in `hide`, `raw_rows`, `car_ref` or
+`car_subtract`, beyond the rows the headstage has: panels left over from another setup),
+or a mistake (a source that is no such name, a rect outside the display). Then none of
+the config's panels are shown: dimna starts with its default layout, one panel per
+headstage, and says which table and why in a warning on the terminal (and in the log)
+and in a notice over the display for the first seconds. Each panel is
 titled with what it shows (`A1`; `A` when the port has one headstage; `all`, `AUX`, `ADC`,
 `TTL`; not the config's `name`), its time base and its scale per row, and its rows are
 numbered as on the headstage. The bottom right corner shows the latency and frame rate of

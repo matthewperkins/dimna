@@ -417,6 +417,10 @@ pub const Display = struct {
     /// there in this run (`panels.Diagnostics.skipped`); for a notice.
     skipped_buf: [160]u8 = undefined,
     skipped_len: usize = 0,
+    /// Why the config's panels are not what is shown (the default layout is), naming
+    /// the table; empty when they are (`makeDisplay`).
+    refused_buf: [200]u8 = undefined,
+    refused_len: usize = 0,
     /// The panels as configured, for `r` (reset).
     initial: panels_mod.Set,
     /// The channel in focus (chosen by a click on its tile or its row), if any.
@@ -2104,12 +2108,46 @@ fn targetBar(o: *Output, r: panels_mod.Rect) void {
     o.nf += 1;
 }
 
-/// The panels for this run: from the config, or one per headstage.
-pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) ?Display {
+/// Which `[[panel]]` table of the config a refusal of `panels.fromConfig` is about, with
+/// its name and source as the config has them: "[[panel]] table 2 ("Port B", source
+/// "B1")". "the [[panel]] tables" when the message names none.
+pub fn panelTableName(buf: []u8, doc: dimna.toml.Document, message: []const u8) []const u8 {
+    const prefix = "panel ";
+    const general = "the [[panel]] tables";
+    if (!std.mem.startsWith(u8, message, prefix)) return general;
+    const end = std.mem.indexOfScalarPos(u8, message, prefix.len, ':') orelse return general;
+    const n = std.fmt.parseInt(usize, message[prefix.len..end], 10) catch return general;
+    if (n < 1 or n > doc.count("panel")) return general;
+    var w: std.Io.Writer = .fixed(buf);
+    w.print("[[panel]] table {d}", .{n}) catch return general;
+    const name = doc.string("panel", n - 1, "name");
+    const source = doc.string("panel", n - 1, "source");
+    if (name != null or source != null) {
+        w.writeAll(" (") catch {};
+        if (name) |v| w.print("\"{s}\"", .{v}) catch {};
+        if (name != null and source != null) w.writeAll(", ") catch {};
+        if (source) |v| w.print("source \"{s}\"", .{v}) catch {};
+        w.writeAll(")") catch {};
+    }
+    return w.buffered();
+}
+
+/// The panels for this run: from the config, or one per headstage. A config whose panels
+/// cannot be used as they are (a key that does not fit what is connected in this run: a
+/// row that the headstage does not have; or a mistake in a table) does not stop dimna:
+/// the default layout is shown in their place, the reason is logged as a warning (on the
+/// terminal) naming the table, and kept in `Display.refused` for a notice over the display.
+pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) Display {
     var diag: panels_mod.Diagnostics = .{};
-    var set = panels_mod.fromConfig(args.doc, layout, &diag) catch {
-        log.err("config: {s}", .{diag.message()});
-        return null;
+    var refused_buf: [320]u8 = undefined;
+    var refused: []const u8 = "";
+    var set = panels_mod.fromConfig(args.doc, layout, &diag) catch blk: {
+        var table_buf: [200]u8 = undefined;
+        const table = panelTableName(&table_buf, args.doc, diag.message());
+        refused = std.fmt.bufPrint(&refused_buf, "{s}: {s}", .{ table, diag.message() }) catch refused_buf[0..0];
+        log.warn("config: {s} cannot be used in this run: {s}. None of the config's panels are shown: dimna starts with its default layout (a panel for each headstage). Correct or remove the table to have the config's panels", .{ table, diag.message() });
+        diag = .{};
+        break :blk panels_mod.default(layout, .scroll);
     };
     if (diag.skipped().len > 0) log.warn("config: not shown, since what they show is not there in this run: panel {s}", .{diag.skipped()});
     if (diag.ttl_added) log.info("config: no headstage is connected and the config has no TTL panel: one was added where the headstages' panels would be", .{});
@@ -2133,6 +2171,8 @@ pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) ?Display {
     var display: Display = .init(set);
     display.skipped_len = diag.skipped().len;
     @memcpy(display.skipped_buf[0..display.skipped_len], diag.skipped());
+    display.refused_len = @min(refused.len, display.refused_buf.len);
+    @memcpy(display.refused_buf[0..display.refused_len], refused[0..display.refused_len]);
     return display;
 }
 
@@ -4438,4 +4478,77 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     const scale = st.display.set.items[0].scale;
     _ = st.display.applyInput(keyInput(']'));
     try testing.expectEqual(scale, st.display.set.items[0].scale);
+}
+
+test "panels of the config that do not fit what is connected do not stop dimna: the default layout, and the table named" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // One headstage of 16 channels at A1, where the config was written for 64.
+    var l: dimna.types.Layout = .{ .sample_rate = 30000, .hw_clock_hz = 50e6 };
+    l.headstages[0] = .{ .slot = 0, .chip = "RHD2132", .num_channels = 16, .first_channel = 0, .has_bno = false };
+    l.num_headstages = 1;
+    l.num_electrodes = 16;
+    const cases = [_]struct { text: []const u8, refused: []const u8 }{
+        .{
+            .text =
+            \\[[panel]]
+            \\name = "TTL"
+            \\source = "ttl"
+            \\rect = [0, 0.75, 1, 0.25]
+            \\[[panel]]
+            \\name = "Port A, 64 channels"
+            \\source = "A1"
+            \\rect = [0, 0, 1, 0.75]
+            \\mode = "triggered"
+            \\trigger_channel = 40
+            ,
+            .refused = "[[panel]] table 2 (\"Port A, 64 channels\", source \"A1\"): panel 2: trigger_channel is a row of the panel, 1 to 16",
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nhide = [17, 18]",
+            .refused = "[[panel]] table 1 (source \"A1\"): panel 1: hide lists rows of the panel, 1 to 16",
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\ncar = true\ncar_ref = [1, 2, 33]",
+            .refused = "[[panel]] table 1 (source \"A1\"): panel 1: car_ref lists rows of the panel, 1 to 16",
+        },
+        // A mistake that is not about the hardware is treated the same.
+        .{
+            .text = "[[panel]]\nname = \"left\"\nsource = \"A1\"\nrect = [0, 0, 2, 1]",
+            .refused = "[[panel]] table 1 (\"left\", source \"A1\"): panel 1: rect [0, 0, 2, 1] is not inside the display (fractions 0..1)",
+        },
+        .{
+            .text = "[[panel]]\nsource = \"Z9\"\nrect = [0, 0, 1, 1]",
+            .refused = "[[panel]] table 1 (source \"Z9\"): panel 1: source \"Z9\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"",
+        },
+    };
+    const want = panels_mod.default(&l, .scroll);
+    for (cases) |c| {
+        var args: Args = .{};
+        args.doc = try dimna.toml.parse(a, c.text, null);
+        const d = makeDisplay(args, &l);
+        try testing.expectEqualStrings(c.refused, d.refused_buf[0..d.refused_len]);
+        // What is shown is the default layout, whole.
+        try testing.expectEqual(want.len, d.set.len);
+        for (want.items[0..want.len], d.set.items[0..d.set.len]) |*w, *p| {
+            try testing.expectEqualStrings(w.name(), p.name());
+            try testing.expectEqual(w.place, p.place);
+            try testing.expectEqual(w.rows, p.rows);
+            try testing.expectEqual(panels_mod.Mode.scroll, p.mode);
+        }
+    }
+    // Panels that fit: shown, nothing refused. A headstage that is not there is left out
+    // as before, which is not a refusal.
+    var args: Args = .{};
+    args.doc = try dimna.toml.parse(a, "[[panel]]\nname = \"mine\"\nsource = \"A1\"\nrect = [0, 0, 1, 0.5]\ntrigger_channel = 16\n[[panel]]\nsource = \"B1\"\nrect = [0, 0.5, 1, 0.5]", null);
+    const d = makeDisplay(args, &l);
+    try testing.expectEqual(0, d.refused_len);
+    try testing.expectEqual(1, d.set.len);
+    try testing.expectEqualStrings("mine", d.set.items[0].name());
+    try testing.expectEqualStrings("2 (\"B1\")", d.skipped_buf[0..d.skipped_len]);
+    // A message that names no table.
+    var buf: [100]u8 = undefined;
+    try testing.expectEqualStrings("the [[panel]] tables", panelTableName(&buf, args.doc, "9 panels; at most 8"));
+    try testing.expectEqualStrings("the [[panel]] tables", panelTableName(&buf, args.doc, "panel 7: no such"));
 }

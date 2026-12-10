@@ -63,12 +63,12 @@ pub const Pipeline = struct {
     tiles_win: ?*tiles_mod.Tiles = null,
 
     /// Puts the pipeline together for the source as it is configured now, the display with
-    /// `thresholds`. Starts nothing. `error.BadPanels`: the config's panels do not fit the
-    /// source (already reported).
+    /// `thresholds`. Starts nothing. Panels of the config that do not fit the source do
+    /// not stop it: the default panels are shown, and `Display.refused` says why.
     pub fn init(self: *Pipeline, thresholds: dimna.thresholds.Thresholds) !void {
         var audio: dimna.audio.Settings = .{};
         audio.volume_db = self.args.volume_db;
-        try self.assemble(null, audio, thresholds, true);
+        try self.assemble(null, audio, thresholds);
     }
 
     /// Stops the threads and frees everything.
@@ -146,7 +146,7 @@ pub const Pipeline = struct {
         // something else now, so the sound goes back to the first channel. The thresholds
         // are kept as they are, channel by channel (as the tile window's view is).
         const old_set = self.display.set;
-        try self.assemble(&old_set, self.display.audio, self.display.thresholds, false);
+        try self.assemble(&old_set, self.display.audio, self.display.thresholds);
         log.info("restarted: {d} channels ({d} electrode) at {d} Hz", .{ self.nch, self.layout.num_electrodes, self.fs });
         try self.run();
         return refused;
@@ -168,21 +168,20 @@ pub const Pipeline = struct {
             return error.LayoutChanged;
         }
         const old_set = self.display.set;
-        try self.assemble(&old_set, self.display.audio, self.display.thresholds, false);
+        try self.assemble(&old_set, self.display.audio, self.display.thresholds);
         log.info("opened again: {d} channels ({d} electrode) at {d} Hz", .{ self.nch, self.layout.num_electrodes, self.fs });
     }
 
     /// Makes every part for the source's present layout, then replaces the old ones.
     /// `carry`: the panels as they were, whose hand-set values are kept where the new
-    /// panels correspond. `strict`: panels that do not fit the source are an error
-    /// (start-up); otherwise the default panels take their place (a restart must go on).
+    /// panels correspond. Panels of the config that do not fit the source are replaced
+    /// by the default panels (`makeDisplay`).
     /// `thresholds`: the detection thresholds the new display starts with.
     fn assemble(
         self: *Pipeline,
         carry: ?*const dimna.panels.Set,
         audio: dimna.audio.Settings,
         thresholds: dimna.thresholds.Thresholds,
-        strict: bool,
     ) !void {
         const gpa = self.gpa;
         const layout = self.source.layout();
@@ -196,8 +195,7 @@ pub const Pipeline = struct {
         errdefer scratch.deinit(gpa);
         var blk = try dimna.types.Block.init(gpa, nch, bs);
         errdefer blk.deinit(gpa);
-        var display = display_mod.makeDisplay(self.args.*, &layout) orelse
-            if (strict) return error.BadPanels else Display.init(dimna.panels.default(&layout, .scroll));
+        var display = display_mod.makeDisplay(self.args.*, &layout);
         if (carry) |old| session.carryOver(&display.set, old);
         // The longest time base plus a margin, so new samples never overwrite what is drawn.
         // A sweep shows two passes: the buckets, and the feed's raw copy for refiltering,
