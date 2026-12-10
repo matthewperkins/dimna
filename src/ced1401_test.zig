@@ -143,9 +143,16 @@ test "ced1401: a command is loaded when it is not there, and not again when it i
     try testing.expectEqual(1, rig.fake.cloads);
     try testing.expectEqual(1, rig.fake.blocks_done);
 
-    // Only ADCMEM is on the allowed list.
+    // The two other command files are loaded the same way, each once.
+    try testing.expectError(error.CommandNotLoaded, rig.ced.load("MEMDAC", null));
+    try testing.expect(try rig.ced.load("MEMDAC", &command_file));
+    try testing.expect(rig.fake.memdac_loaded and !rig.fake.digtim_loaded);
+    try testing.expect(try rig.ced.load("DIGTIM", &command_file));
+    try testing.expect(!try rig.ced.load("DIGTIM", null));
+    try testing.expectEqual(3, rig.fake.cloads);
+    // Nothing else is on the allowed list.
     const sent = rig.fake.chars_received;
-    try testing.expectError(error.NotAllowed, rig.ced.load("MEMDAC", &command_file));
+    try testing.expectError(error.NotAllowed, rig.ced.load("ADCBST", &command_file));
     try testing.expectError(error.NotAllowed, rig.ced.load("RESET", null));
     try testing.expectEqual(sent, rig.fake.chars_received);
 }
@@ -495,4 +502,191 @@ test "ced1401: a block that does not come is an error, after the wait" {
     try testing.expectError(error.TohostStalled, rig.ced.tohost(0, &area));
     try testing.expect(rig.clock.now_ns - t0 >= 5 * std.time.ns_per_s);
     try testing.expect(!(try rig.ced.err()).none());
+}
+
+// --- outputs ---------------------------------------------------------------------------
+
+test "ced1401: DAC 0 is refused beyond the limit, which starts at 0, before a byte is sent" {
+    var rig: Rig = .{};
+    rig.init();
+    // No limit set: only 0 V may be sent.
+    try testing.expectError(error.DacLimit, rig.ced.dac0(1));
+    try testing.expectError(error.DacLimit, rig.ced.dac0(-0.1));
+    try testing.expectEqual(0, rig.fake.chars_received);
+    try testing.expectEqual(0, try rig.ced.dac0(0));
+    try testing.expectEqual(1, rig.fake.dac_writes);
+
+    rig.ced.dac_limit_mv = 300;
+    try testing.expectEqual(5000, try rig.ced.readDacRange());
+    // 250 mV of 5000 is 1638 of 32768.
+    try testing.expectEqual(1638, try rig.ced.dac0(250));
+    try testing.expectEqual(-1966, try rig.ced.dac0(-300));
+    try testing.expectEqual(1966, rig.fake.dac_peak);
+    const sent = rig.fake.chars_received;
+    try testing.expectError(error.DacLimit, rig.ced.dac0(300.5));
+    try testing.expectError(error.DacLimit, rig.ced.dac0(-5000));
+    try testing.expectError(error.DacLimit, rig.ced.dac0(std.math.nan(f64)));
+    try testing.expectEqual(sent, rig.fake.chars_received);
+    try testing.expect(rig.ced.withinLimit(1966) and rig.ced.withinLimit(-1966));
+    try testing.expect(!rig.ced.withinLimit(1967) and !rig.ced.withinLimit(-32768));
+    try testing.expectEqual(0, rig.fake.forbidden);
+}
+
+test "ced1401: a waveform with one sample beyond the limit is not written; MEMDAC plays only a checked waveform" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.fake.loaded = true;
+    rig.fake.memdac_loaded = true;
+    rig.ced.dac_limit_mv = 300;
+    var wave: [400]i16 = @splat(0);
+    for (wave[0..200]) |*v| v.* = 1638;
+    // Nothing written yet: nothing to play.
+    try testing.expectError(error.NoWaveform, rig.ced.startMemdac(0, .C, true, 2, 25));
+    wave[399] = 1967;
+    const sent = rig.fake.chars_received;
+    try testing.expectError(error.DacLimit, rig.ced.uploadWaveform(0, &wave));
+    try testing.expectEqual(sent, rig.fake.chars_received);
+    try testing.expectEqual(0, rig.fake.to1401s);
+    wave[399] = -1966;
+    try rig.ced.uploadWaveform(0, &wave);
+    try testing.expectEqual(1, rig.fake.to1401s);
+    try testing.expectEqual(1638, std.mem.readInt(i16, rig.fake.ram[0..2], .little));
+    try testing.expectEqual(-1966, std.mem.readInt(i16, rig.fake.ram[798..800], .little));
+    try testing.expectEqual(ced1401.Region{ .start = 0, .size = 800 }, rig.ced.wave.?);
+    // Lowering the limit afterwards: the next upload of the same is refused.
+    rig.ced.dac_limit_mv = 200;
+    try testing.expectError(error.DacLimit, rig.ced.uploadWaveform(0, &wave));
+    try testing.expect(rig.ced.wave != null);
+    // Sampling into the waveform's memory is refused: MEMDAC would play the samples.
+    try testing.expectError(error.NoWaveform, Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 1 }));
+    try testing.expectError(error.NoWaveform, Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 1, .base = 798 }));
+    try testing.expectEqual(0, rig.fake.starts);
+    var s = try Stream.start(&rig.ced, &.{0}, 10_000, .{ .buffer_s = 1, .base = 800 });
+    try s.stop();
+    try rig.ced.startMemdac(0, .C, true, 2, 25);
+    try testing.expectEqualStrings("MEMDAC,I,2,0,800,0,0,CT,2,25", rig.fake.lastMemdac());
+}
+
+/// A 5 mV pulse as the rig has it: 250 mV at the DAC for the first half of 400 points.
+fn pulseWave(wave: *[400]i16) void {
+    for (wave, 0..) |*v, i| v.* = if (i < 200) 1638 else 0;
+}
+
+test "ced1401: a waveform for ever and sampling, started together: every frame, round the buffer many times" {
+    var rig: Rig = .{};
+    rig.init();
+    // Nothing loaded: the three commands are loaded first, since loading undoes EVENT.
+    rig.fake.loopback = .{ .rs_mohm = 0, .rm_mohm = 500 };
+    rig.ced.dac_limit_mv = 300;
+    var wave: [400]i16 = undefined;
+    pulseWave(&wave);
+    var loaded_now: [3]bool = @splat(false);
+    var stream = try ced1401.startTogether(&rig.ced, &.{ 0, 1 }, 20_000, &wave, .{
+        .buffer_s = 0.5,
+        .files = .{ .adcmem = &command_file, .memdac = &command_file, .digtim = &command_file },
+        .loaded_now = &loaded_now,
+    });
+    try testing.expectEqual([3]bool{ true, true, true }, loaded_now);
+    try testing.expectEqual(3, rig.fake.cloads);
+    try testing.expectEqual(24, rig.fake.event_d);
+    try testing.expectEqualStrings("MEMDAC,I,2,0,800,0,0,CT,2,25", rig.fake.lastMemdac());
+    try testing.expectEqualStrings("ADCMEM,I,2,131072,40000,0 1,0,CT,5,5", rig.fake.lastStart());
+    try testing.expectEqual(131072, stream.base);
+    // Only E3 and E4 were named in DIGTIM's slices: no digital output of the front panel.
+    try testing.expectEqual(24, rig.fake.digtim_bits);
+    try testing.expectEqual(0, rig.fake.forbidden);
+    try testing.expect((try rig.ced.err()).none());
+
+    // 5 mV on 500 megohms is 10 pA, 0.005 V at 2000 pA/V: 33 counts (32.77).
+    var out: [2 * 4000]i16 = undefined;
+    var frame: usize = 0;
+    while (frame < 60_000) {
+        rig.clock.advanceMs(20);
+        const n = try stream.next(&out);
+        for (0..n) |i| {
+            const want = wave[(frame + i) % 400];
+            const cur: i16 = if (want != 0) 33 else 0;
+            if (out[2 * i + 1] != want or out[2 * i] != cur) {
+                std.debug.print("frame {d}: command {d} (want {d}), current {d} (want {d})\n", .{ frame + i, out[2 * i + 1], want, out[2 * i], cur });
+                return error.TestUnexpectedResult;
+            }
+        }
+        frame += n;
+    }
+    // The position is counted from the buffer's start, wherever the buffer is.
+    try testing.expect(stream.max_position <= stream.size);
+    try testing.expect(rig.fake.tohosts > 100);
+
+    try ced1401.stopTogether(&rig.ced, &stream);
+    try testing.expectEqual(1, rig.fake.memdac_kills);
+    try testing.expectEqual(1, rig.fake.kills);
+    try testing.expectEqual(0, rig.fake.event_d);
+    try testing.expectEqual(0, rig.fake.dacAt(rig.clock.now_ns));
+    try testing.expectError(error.NotRunning, stream.next(&out));
+    try testing.expect((try rig.ced.err()).none());
+    try testing.expectEqual(0, rig.fake.forbidden);
+}
+
+test "ced1401: started together, nothing is sent if the waveform is beyond the limit; an error stops everything" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.fake.loaded = true;
+    rig.fake.memdac_loaded = true;
+    rig.fake.digtim_loaded = true;
+    var wave: [400]i16 = undefined;
+    pulseWave(&wave);
+    // The limit not set, then set too low.
+    try testing.expectError(error.DacLimit, ced1401.startTogether(&rig.ced, &.{ 0, 1 }, 20_000, &wave, .{}));
+    rig.ced.dac_limit_mv = 249;
+    try testing.expectError(error.DacLimit, ced1401.startTogether(&rig.ced, &.{ 0, 1 }, 20_000, &wave, .{}));
+    try testing.expectEqual(0, rig.fake.chars_received);
+
+    // The 1401 refuses the table (here: DIGTIM not loaded and no file): what was started
+    // is killed and the DAC is sent to 0.
+    rig.ced.dac_limit_mv = 300;
+    rig.fake.digtim_loaded = false;
+    try testing.expectError(error.CommandNotLoaded, ced1401.startTogether(&rig.ced, &.{ 0, 1 }, 20_000, &wave, .{}));
+    try testing.expectEqual(0, rig.fake.memdac_starts);
+    rig.fake.digtim_loaded = true;
+    rig.fake.memtop = 150_000; // too little for the buffer: ADCMEM refuses, ERR is not 0,0
+    try testing.expectError(error.DeviceError, ced1401.startTogether(&rig.ced, &.{ 0, 1 }, 20_000, &wave, .{ .buffer_s = 4 }));
+    try testing.expectEqual(1, rig.fake.memdac_starts);
+    try testing.expectEqual(1, rig.fake.memdac_kills);
+    try testing.expectEqual(0, rig.fake.event_d);
+    try testing.expectEqual(0, rig.fake.dacAt(rig.clock.now_ns));
+    try testing.expectEqual(0, rig.fake.digtim_runs);
+}
+
+test "ced1401 fake: the model cell's current is a series resistance into R and C, to the count" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.fake.loaded = true;
+    rig.fake.memdac_loaded = true;
+    rig.fake.digtim_loaded = true;
+    const cell: fake_ced.Loopback = .{ .rs_mohm = 10, .rm_mohm = 500, .cm_pf = 33 };
+    rig.fake.loopback = cell;
+    rig.ced.dac_limit_mv = 300;
+    var wave: [400]i16 = undefined;
+    pulseWave(&wave);
+    var stream = try ced1401.startTogether(&rig.ced, &.{ 0, 1 }, 20_000, &wave, .{ .buffer_s = 1 });
+    rig.clock.advanceMs(100);
+    var out: [2 * 2000]i16 = undefined;
+    const n = try stream.next(&out);
+    try testing.expect(n >= 1600);
+    // I(t) = dV / (Rs + Rm) + dV * (1/Rs - 1/(Rs + Rm)) * exp(-t / tau), tau = Cm * (Rs || Rm),
+    // from the frame the command rises on (the DAC moves as channel 0 of that frame is taken).
+    const dv = 1638.0 * 5.0 / 32768.0 * 20.0; // mV
+    const tau = cell.tau();
+    try testing.expectApproxEqAbs(323.5e-6, tau, 0.1e-6);
+    for ([_]usize{ 0, 1, 2, 5, 10, 40, 199 }) |k| {
+        const t = @as(f64, @floatFromInt(k)) / 20_000.0;
+        const pa = dv / 510.0 * 1000.0 + dv * (1.0 / 10.0 - 1.0 / 510.0) * 1000.0 * @exp(-t / tau);
+        const counts = @round(pa / 2000.0 / 5.0 * 32768.0);
+        // The second pass (frame 400 on) is the periodic state: the same to a count.
+        try testing.expectApproxEqAbs(counts, @as(f64, @floatFromInt(out[2 * k])), 0.51);
+        try testing.expectApproxEqAbs(counts, @as(f64, @floatFromInt(out[2 * (400 + k)])), 1.01);
+    }
+    // The falling edge: the same transient the other way, about nothing.
+    try testing.expect(out[2 * 200] < -1500 and out[2 * 399] == 0);
+    try ced1401.stopTogether(&rig.ced, &stream);
 }

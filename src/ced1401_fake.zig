@@ -29,8 +29,30 @@
 //!   that commands sent while a block is unfinished are kept and executed after it (they
 //!   were seen not to be executed during it; nothing is known about after). That a 1401
 //!   ever asks for one `TOHOST` as several blocks is not known: `tohost_chunk` is there so
-//!   that the driver's handling of it can be tested. `ADCMEM,S;` and a start address other
-//!   than 0 are not imitated (error 253,1).
+//!   that the driver's handling of it can be tested. `ADCMEM,S;` is not imitated (error
+//!   253,1).
+//!
+//! Outputs (2026-12-10), as far as `ced1401.startTogether` needs them:
+//!
+//! - Seen on the Power1401 (the prototype's tests ced_timed_output_test.py and
+//!   ced_testpulse_test.py): `TO1401` asking for one block to the 1401 and `TOHOST` then
+//!   reading the same bytes back; `DGAIN,M,0;` -> 5000; `MEMDAC` and `ADCMEM` with a T
+//!   after the clock letter waiting, and both starting when a `DIGTIM` slice with mask 24
+//!   and state 24 ends, if `EVENT,D,24;` was sent and `DIGTIM,OB;`; a slice taking effect
+//!   at its END; `MEMDAC` with a repeat count of 0 playing for ever; `ADCMEM,P;` counting
+//!   from the buffer's start wherever the buffer is; loading any command undoing `EVENT`;
+//!   `DIGTIM,CT` (start on E2) never starting.
+//! - Guessed: that the DAC holds its last value after `MEMDAC,K;`; the replies of
+//!   `MEMDAC,?;` (1 while armed or playing, else 0); the error for a table that is full or
+//!   not booked (253,1). `DIGTIM,?;` and the `S` and `P` forms are not imitated. The DAC
+//!   moves on the tick a frame begins, with no delay (on the Power1401 the step showed two
+//!   samples later on a looped-back input).
+//! - `loopback` connects DAC 0 to ADC inputs as the rig's patch does: one input reads the
+//!   DAC itself, another the current of a model cell clamped to the DAC's command (a
+//!   series resistance into a resistance and a capacitance in parallel), with noise that
+//!   is a function of the sample's number. The current is exact for the first pass of a
+//!   waveform from rest and for the periodic steady state, which every later pass is
+//!   taken to be (true when the model's time constant is short beside the waveform).
 //!
 //! It never sleeps on its own: where the 1401 would keep the host waiting (nothing to
 //! read), it calls `clock.sleep` for the time the host said it would wait.
@@ -56,6 +78,49 @@ pub fn waveValue(sample: u64, channel: u8) i16 {
     const phase = @as(f64, @floatFromInt(sample % 10_000)) / 10_000.0;
     const v = 3000.0 * @sin(2.0 * std.math.pi * (5.0 + k) * phase) + @as(f64, @floatFromInt(sample % 7)) - 3.0 + 100.0 * k;
     return @intFromFloat(v);
+}
+
+/// DAC 0 looped back to ADC inputs through a model cell in voltage clamp.
+pub const Loopback = struct {
+    /// The ADC input that reads DAC 0 itself (the same counts: both span the same range).
+    command_adc: u8 = 1,
+    /// The ADC input that reads the amplifier's current output.
+    current_adc: u8 = 0,
+    /// Millivolts of command at the cell per volt at the DAC, and pA per volt at the ADC.
+    command_mv_per_v: f64 = 20,
+    pa_per_v: f64 = 2000,
+    /// The cell: `rs` megohms in series with `rm` megohms and `cm` picofarads in parallel.
+    /// `rs` or `cm` 0: a resistor of `rm`.
+    rs_mohm: f64 = 10,
+    rm_mohm: f64 = 500,
+    cm_pf: f64 = 33,
+    /// A current that flows whatever the command, in pA.
+    offset_pa: f64 = 0,
+    /// Gaussian noise on the current, rms in pA.
+    noise_pa: f64 = 0,
+
+    fn resistor(self: *const Loopback) bool {
+        return self.rs_mohm <= 0 or self.cm_pf <= 0;
+    }
+    /// The time constant in seconds: Cm * (Rs || Rm).
+    pub fn tau(self: *const Loopback) f64 {
+        return self.cm_pf * 1e-12 * (self.rs_mohm * self.rm_mohm / (self.rs_mohm + self.rm_mohm)) * 1e6;
+    }
+};
+
+/// A number from a normal distribution (mean 0, sd 1) that is a function of `n`.
+pub fn gaussian(n: u64) f64 {
+    var x = n +% 0x9e3779b97f4a7c15;
+    var u: [2]f64 = undefined;
+    for (&u) |*v| {
+        x +%= 0x9e3779b97f4a7c15;
+        var z = x;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        z ^= z >> 31;
+        v.* = (@as(f64, @floatFromInt(z >> 11)) + 0.5) / 9007199254740992.0;
+    }
+    return @sqrt(-2.0 * @log(u[0])) * @cos(2.0 * std.math.pi * u[1]);
 }
 
 /// A clock a test moves by hand. `sleep` moves it too, so code that waits makes time pass.
@@ -100,6 +165,38 @@ pub const FakeCed = struct {
     request_area: u3 = 0,
     /// What the ADC gives: `sampleValue` (every value can be checked) or `waveValue`.
     signal: enum { counter, wave } = .counter,
+    /// DAC 0 patched to ADC inputs (null: nothing is; every input gives `signal`).
+    loopback: ?Loopback = null,
+    /// `MEMDAC` and `DIGTIM` are in the 1401 (`loaded` is `ADCMEM`).
+    memdac_loaded: bool = false,
+    digtim_loaded: bool = false,
+    /// The command a bare name last asked for and did not find: what the next `CLOAD` loads.
+    wanted: enum { adcmem, memdac, digtim } = .adcmem,
+    /// The start of user memory, as written by `TO1401`.
+    ram: [ram_len]u8 = @splat(0),
+    /// DAC 0: its value while no waveform plays (before one, and after it was killed).
+    dac0: i16 = 0,
+    /// Every value `DAC,0,...` set, counted, and the largest size of any.
+    dac_writes: usize = 0,
+    dac_peak: u16 = 0,
+    /// Commands for DAC 1 or the digital outputs that reached the fake (the driver must
+    /// never send one), and every digital output bit a `DIGTIM` slice named.
+    forbidden: usize = 0,
+    digtim_bits: u16 = 0,
+    to1401s: usize = 0,
+    memdac_starts: usize = 0,
+    memdac_kills: usize = 0,
+    digtim_runs: usize = 0,
+    last_memdac: [96]u8 = undefined,
+    last_memdac_len: usize = 0,
+    playing: ?Playing = null,
+    /// `EVENT,D`: the events not taken from the connector (24: E3 and E4 come from DIGTIM).
+    event_d: u8 = 0,
+    digtim: Digtim = .{},
+    /// The cell's potential at the start of each point of the waveform, in mV: the first
+    /// pass from rest, and the periodic steady state.
+    vm_first: [ced.max_wave_samples]f32 = undefined,
+    vm_steady: [ced.max_wave_samples]f32 = undefined,
     /// User memory in bytes, as `MEMTOP,?;` reports it (the Power1401 on the rig).
     memtop: usize = 268_043_876,
 
@@ -141,8 +238,38 @@ pub const FakeCed = struct {
     transfer: Transfer = .none,
     sampling: ?Sampling = null,
 
+    pub const ram_len = 65_536 + 256;
+
+    /// A waveform `MEMDAC` plays (or waits to play).
+    const Playing = struct {
+        /// Where it is in `ram`, and its points.
+        start: usize,
+        n: u64,
+        /// 0: for ever.
+        repeats: u64,
+        tick_hz: u64,
+        div: u64,
+        /// Waiting for E3.
+        armed: bool,
+        t_start: i128,
+        killed_ns: ?i128 = null,
+        /// The DAC before it began.
+        before: i16,
+    };
+
+    const Digtim = struct {
+        booked: usize = 0,
+        slices: [8]Slice = undefined,
+        n: usize = 0,
+        /// `OB`: its outputs are the digital outputs and the internal events.
+        events: bool = false,
+        const Slice = struct { mask: u16, state: u16, count: u64 };
+    };
+
     const Transfer = union(enum) {
         none,
+        /// `TO1401`: the next address, and the bytes still to come.
+        to1401: struct { address: usize, left: usize },
         /// `CLOAD`: so many bytes of image still to come.
         load: usize,
         tohost: struct {
@@ -167,7 +294,98 @@ pub const FakeCed = struct {
         t_start: i128,
         /// Samples written when `ADCMEM,K;` came.
         killed_at: ?u64 = null,
+        /// Where the buffer begins in user memory.
+        base: usize = 0,
+        /// Waiting for E4.
+        armed: bool = false,
     };
+
+    pub fn lastMemdac(self: *const FakeCed) []const u8 {
+        return self.last_memdac[0..self.last_memdac_len];
+    }
+
+    /// DAC 0's value at `t_ns` of the clock.
+    pub fn dacAt(self: *const FakeCed, t_ns: i128) i16 {
+        const p = self.playing orelse return self.dac0;
+        if (p.armed or t_ns < p.t_start) return p.before;
+        if (p.killed_ns) |k| {
+            if (t_ns >= k) return self.dac0;
+        }
+        return self.wavePoint(&p, self.pointAt(&p, t_ns).index);
+    }
+
+    const Point = struct { index: u64, pass: u64, into_ns: i128 };
+
+    /// Which point of the waveform is out at `t_ns` (at or after its start), in which pass,
+    /// and for how long it has been.
+    fn pointAt(self: *const FakeCed, p: *const Playing, t_ns: i128) Point {
+        _ = self;
+        const elapsed: u128 = @intCast(t_ns - p.t_start);
+        const point_ns: u128 = @as(u128, p.div) * std.time.ns_per_s / p.tick_hz;
+        var k: u64 = @intCast(elapsed / point_ns);
+        var into: i128 = @intCast(elapsed % point_ns);
+        if (p.repeats != 0 and k >= p.n * p.repeats) {
+            // Played out: the last point stays.
+            into += @intCast((k - (p.n * p.repeats - 1)) * point_ns);
+            k = p.n * p.repeats - 1;
+        }
+        return .{ .index = k % p.n, .pass = k / p.n, .into_ns = into };
+    }
+
+    fn wavePoint(self: *const FakeCed, p: *const Playing, index: u64) i16 {
+        const at = p.start + 2 * @as(usize, @intCast(index));
+        return std.mem.readInt(i16, self.ram[at..][0..2], .little);
+    }
+
+    fn commandMv(l: *const Loopback, v: i16) f64 {
+        return @as(f64, @floatFromInt(v)) * 5.0 / 32768.0 * l.command_mv_per_v;
+    }
+
+    /// The model cell's potential at the start of every point: the first pass from the
+    /// state the DAC's value before it had settled to, and the pass that repeats itself.
+    fn settle(self: *FakeCed, p: *const Playing) void {
+        const l = &(self.loopback orelse return);
+        if (l.resistor()) return;
+        const share = l.rm_mohm / (l.rs_mohm + l.rm_mohm);
+        const decay = @exp(-(@as(f64, @floatFromInt(p.div)) / @as(f64, @floatFromInt(p.tick_hz))) / l.tau());
+        var vm = commandMv(l, p.before) * share;
+        const n: usize = @intCast(p.n);
+        for (0..64) |pass| {
+            const table = if (pass == 0) &self.vm_first else &self.vm_steady;
+            const began = vm;
+            for (0..n) |k| {
+                table[k] = @floatCast(vm);
+                const settled = commandMv(l, self.wavePoint(p, k)) * share;
+                vm = settled + (vm - settled) * decay;
+            }
+            if (pass > 0 and @abs(vm - began) < 1e-9) break;
+        }
+    }
+
+    /// The model cell's current at `t_ns`, as the ADC input reads it, in counts.
+    fn currentAt(self: *const FakeCed, t_ns: i128, number: u64) i16 {
+        const l = &self.loopback.?;
+        const total = l.rs_mohm + l.rm_mohm;
+        var pa: f64 = undefined;
+        const p_opt = self.playing;
+        const moving = if (p_opt) |p| !p.armed and t_ns >= p.t_start and (p.killed_ns == null or t_ns < p.killed_ns.?) else false;
+        if (!moving or l.resistor()) {
+            // Settled (or a resistor): Ohm's law on the DAC's value now.
+            pa = commandMv(l, self.dacAt(t_ns)) / (if (l.resistor()) l.rm_mohm else total) * 1000.0;
+        } else {
+            const p = p_opt.?;
+            const at = self.pointAt(&p, t_ns);
+            const vc = commandMv(l, self.wavePoint(&p, at.index));
+            const vm0: f64 = if (at.pass == 0) self.vm_first[@intCast(at.index)] else self.vm_steady[@intCast(at.index)];
+            const settled = vc * l.rm_mohm / total;
+            const vm = settled + (vm0 - settled) * @exp(-(@as(f64, @floatFromInt(at.into_ns)) / 1e9) / l.tau());
+            pa = (vc - vm) / l.rs_mohm * 1000.0;
+        }
+        pa += l.offset_pa;
+        if (l.noise_pa > 0) pa += l.noise_pa * gaussian(number);
+        const counts = @round(pa / l.pa_per_v / 5.0 * 32768.0);
+        return @intFromFloat(std.math.clamp(counts, -32768, 32767));
+    }
 
     pub fn transport(self: *FakeCed) ced.Transport {
         return .{ .fake = self };
@@ -182,6 +400,7 @@ pub const FakeCed = struct {
     pub fn samplesWritten(self: *const FakeCed) u64 {
         const s = self.sampling orelse return 0;
         if (s.killed_at) |n| return n;
+        if (s.armed) return 0;
         const elapsed: u128 = @intCast(@max(self.clock.now() - s.t_start, 0));
         const n: u64 = @intCast(elapsed * s.tick_hz / (@as(u128, s.div) * std.time.ns_per_s));
         return if (s.repeat) n else @min(n, s.slots);
@@ -263,6 +482,14 @@ pub const FakeCed = struct {
     pub fn blockOut(self: *FakeCed, data: []const u8) usb.Error!void {
         const left = switch (self.transfer) {
             .load => |n| n,
+            .to1401 => |*t| {
+                if (data.len > t.left or t.address + data.len > self.ram.len) return error.Io;
+                @memcpy(self.ram[t.address..][0..data.len], data);
+                t.address += data.len;
+                t.left -= data.len;
+                if (t.left == 0) self.transferDone();
+                return;
+            },
             else => return error.Io,
         };
         if (data.len > left or self.image_len + data.len > self.image.len) return error.Io;
@@ -272,7 +499,13 @@ pub const FakeCed = struct {
             self.transfer = .{ .load = left - data.len };
             return;
         }
-        self.loaded = true;
+        switch (self.wanted) {
+            .adcmem => self.loaded = true,
+            .memdac => self.memdac_loaded = true,
+            .digtim => self.digtim_loaded = true,
+        }
+        // Loading a command undoes the EVENT settings (seen 2026-12-10).
+        self.event_d = 0;
         self.transferDone();
     }
 
@@ -309,7 +542,7 @@ pub const FakeCed = struct {
         return .{ .state = switch (self.transfer) {
             .none => 0,
             .tohost => 2,
-            .load => 3,
+            .load, .to1401 => 3,
         }, .err = 0 };
     }
 
@@ -318,19 +551,32 @@ pub const FakeCed = struct {
     /// The byte at `address` of user memory: the newest sample written to that place, 0
     /// where none has been.
     fn memoryByte(self: *const FakeCed, address: usize) u8 {
-        const s = self.sampling orelse return 0;
-        const slot: u64 = address / 2;
+        const stored: u8 = if (address < self.ram.len) self.ram[address] else 0;
+        const s = self.sampling orelse return stored;
+        if (address < s.base) return stored;
+        const slot: u64 = (address - s.base) / 2;
         const written = self.samplesWritten();
-        if (slot >= s.slots or written <= slot) return 0;
+        if (slot >= s.slots or written <= slot) return stored;
         // The last sample number below `written` that fell on this slot.
         const last = written - 1;
         const number = last - (last - slot) % s.slots;
         const channel = s.channels[@intCast(number % s.k)];
-        const v: u16 = @bitCast(switch (self.signal) {
+        const v: u16 = @bitCast(self.adcValue(&s, number, channel));
+        return if ((address - s.base) % 2 == 0) @truncate(v) else @truncate(v >> 8);
+    }
+
+    /// What the ADC gave for sample `number` (counted over all channels) on input `channel`.
+    fn adcValue(self: *const FakeCed, s: *const Sampling, number: u64, channel: u8) i16 {
+        if (self.loopback) |l| {
+            if (channel == l.command_adc or channel == l.current_adc) {
+                const t_ns = s.t_start + @as(i128, @intCast(@as(u128, number) * s.div * std.time.ns_per_s / s.tick_hz));
+                return if (channel == l.command_adc) self.dacAt(t_ns) else self.currentAt(t_ns, number);
+            }
+        }
+        return switch (self.signal) {
             .counter => sampleValue(number / s.k, channel),
             .wave => waveValue(number / s.k, channel),
-        });
-        return if (address % 2 == 0) @truncate(v) else @truncate(v >> 8);
+        };
     }
 
     fn reply(self: *FakeCed, comptime fmt: []const u8, args: anytype) void {
@@ -388,6 +634,8 @@ pub const FakeCed = struct {
             for (built_in) |b| self.reply("{s},30.0", .{b});
             self.reply("RESET,30.35", .{});
             if (self.loaded) self.reply("ADCMEM,30.8", .{});
+            if (self.memdac_loaded) self.reply("MEMDAC,30.8", .{});
+            if (self.digtim_loaded) self.reply("DIGTIM,30.8", .{});
             self.reply(",", .{});
         } else if (std.mem.eql(u8, command, "MEMTOP,?")) {
             self.reply("{d}", .{self.memtop});
@@ -399,9 +647,61 @@ pub const FakeCed = struct {
             self.cload(f);
         } else if (std.mem.eql(u8, name, "TOHOST") and f.len == 4) {
             self.tohost(f);
+        } else if (std.mem.eql(u8, command, "DGAIN,M,0")) {
+            self.reply("5000", .{});
+        } else if (std.mem.eql(u8, name, "DAC") and f.len == 4 and std.mem.eql(u8, f[1], "0") and std.mem.eql(u8, f[3], "2")) {
+            const v = std.fmt.parseInt(i16, f[2], 10) catch return self.fail(253, 1);
+            // While a waveform plays it has the DAC; the value is what is left after it.
+            self.dac0 = v;
+            self.dac_writes += 1;
+            self.dac_peak = @max(self.dac_peak, @abs(v));
+        } else if (std.mem.eql(u8, name, "DAC") or std.mem.eql(u8, name, "DIG")) {
+            self.forbidden += 1;
+        } else if (std.mem.eql(u8, name, "TO1401") and f.len == 4) {
+            const start = std.fmt.parseInt(usize, f[1], 10) catch return self.fail(253, 1);
+            const size = std.fmt.parseInt(usize, f[2], 10) catch return self.fail(253, 1);
+            if (!std.mem.eql(u8, f[3], "0") or size == 0 or start + size > self.ram.len) return self.fail(253, 1);
+            self.to1401s += 1;
+            self.transfer = .{ .to1401 = .{ .address = start, .left = size } };
+            self.requestBlock(9, 0, size);
+        } else if (std.mem.eql(u8, name, "EVENT") and f.len == 3) {
+            const v = std.fmt.parseInt(u8, f[2], 10) catch return self.fail(253, 1);
+            if (std.mem.eql(u8, f[1], "D")) self.event_d = v;
+        } else if (std.mem.eql(u8, name, "MEMDAC")) {
+            if (!self.memdac_loaded) {
+                self.wanted = .memdac;
+                return self.fail(255, 0);
+            }
+            if (f.len == 1) return;
+            if (std.mem.eql(u8, f[1], "I")) return self.startMemdac(command, f);
+            if (f.len != 2) return self.fail(253, 1);
+            if (std.mem.eql(u8, f[1], "K")) {
+                self.memdac_kills += 1;
+                if (self.playing) |*p| {
+                    if (p.killed_ns == null) {
+                        // The DAC stays where the waveform left it.
+                        self.dac0 = self.dacAt(self.clock.now());
+                        p.killed_ns = self.clock.now();
+                        p.armed = false;
+                    }
+                }
+            } else if (std.mem.eql(u8, f[1], "?")) {
+                const on = if (self.playing) |p| p.killed_ns == null else false;
+                self.reply("{d}", .{@intFromBool(on)});
+            } else self.fail(253, 1);
+        } else if (std.mem.eql(u8, name, "DIGTIM")) {
+            if (!self.digtim_loaded) {
+                self.wanted = .digtim;
+                return self.fail(255, 0);
+            }
+            if (f.len == 1) return;
+            self.digtimCommand(f);
         } else if (std.mem.eql(u8, name, "ADCMEM")) {
             // A command file: unknown to the 1401 until it is loaded.
-            if (!self.loaded) return self.fail(255, 0);
+            if (!self.loaded) {
+                self.wanted = .adcmem;
+                return self.fail(255, 0);
+            }
             if (f.len == 1) return;
             if (std.mem.eql(u8, f[1], "I")) return self.startSampling(command, f);
             if (f.len != 2) return self.fail(253, 1);
@@ -409,6 +709,101 @@ pub const FakeCed = struct {
         } else {
             self.fail(255, 0);
         }
+    }
+
+    /// `MEMDAC,I,2,st,sz,chan,rpts,clock,pre,cnt`
+    fn startMemdac(self: *FakeCed, command: []const u8, f: []const []const u8) void {
+        if (f.len != 10 or !std.mem.eql(u8, f[2], "2")) return self.fail(253, 1);
+        const start = std.fmt.parseInt(usize, f[3], 10) catch return self.fail(253, 1);
+        const size = std.fmt.parseInt(usize, f[4], 10) catch return self.fail(253, 1);
+        if (!std.mem.eql(u8, f[5], "0")) {
+            self.forbidden += 1;
+            return;
+        }
+        const repeats = std.fmt.parseInt(u64, f[6], 10) catch return self.fail(253, 1);
+        const clock = parseClock(f[7]) orelse return self.fail(253, 1);
+        const pre = std.fmt.parseInt(u64, f[8], 10) catch return self.fail(253, 1);
+        const cnt = std.fmt.parseInt(u64, f[9], 10) catch return self.fail(253, 1);
+        if (size == 0 or size % 2 != 0 or size / 2 > ced.max_wave_samples or start + size > self.ram.len or
+            pre < 2 or pre > 65535 or cnt < 2 or cnt > 65535) return self.fail(253, 1);
+        const p: Playing = .{ .start = start, .n = size / 2, .repeats = repeats, .tick_hz = clock.tick_hz, .div = pre * cnt, .armed = clock.armed, .t_start = self.clock.now(), .before = self.dacAt(self.clock.now()) };
+        self.playing = p;
+        self.settle(&p);
+        self.memdac_starts += 1;
+        @memcpy(self.last_memdac[0..command.len], command);
+        self.last_memdac_len = command.len;
+    }
+
+    const ClockField = struct { tick_hz: u64, armed: bool };
+
+    /// "C", "H" or "T", and a T after it for a start that waits for an event.
+    fn parseClock(text: []const u8) ?ClockField {
+        if (text.len < 1 or text.len > 2 or (text.len == 2 and text[1] != 'T')) return null;
+        const tick: u64 = switch (text[0]) {
+            'C' => 1_000_000,
+            'H' => 4_000_000,
+            'T' => 10_000_000,
+            else => return null,
+        };
+        return .{ .tick_hz = tick, .armed = text.len == 2 };
+    }
+
+    fn digtimCommand(self: *FakeCed, f: []const []const u8) void {
+        const d = &self.digtim;
+        const what = f[1];
+        if (std.mem.eql(u8, what, "SI") and f.len == 4) {
+            const size = std.fmt.parseInt(usize, f[3], 10) catch return self.fail(253, 1);
+            d.* = .{ .booked = size / 16, .events = d.events };
+        } else if (std.mem.eql(u8, what, "A") and f.len == 5) {
+            const mask = std.fmt.parseInt(u16, f[2], 10) catch return self.fail(253, 1);
+            const state = std.fmt.parseInt(u16, f[3], 10) catch return self.fail(253, 1);
+            const count = std.fmt.parseInt(u64, f[4], 10) catch return self.fail(253, 1);
+            if (d.n >= d.booked or d.n >= d.slices.len or count < 2) return self.fail(253, 1);
+            d.slices[d.n] = .{ .mask = mask, .state = state, .count = count };
+            d.n += 1;
+            self.digtim_bits |= mask | state;
+        } else if (std.mem.eql(u8, what, "OB")) {
+            d.events = true;
+        } else if (std.mem.eql(u8, what, "OD")) {
+            d.events = false;
+        } else if (std.mem.eql(u8, what, "K")) {
+            d.n = 0;
+        } else if (parseClock(what)) |clock| {
+            if (f.len < 4) return self.fail(253, 1);
+            const pre1 = std.fmt.parseInt(u64, f[2], 10) catch return self.fail(253, 1);
+            const pre2 = std.fmt.parseInt(u64, f[3], 10) catch return self.fail(253, 1);
+            self.digtim_runs += 1;
+            // Waiting for E2: seen never to start (2026-12-10).
+            if (clock.armed) return;
+            const unit_ns: i128 = @intCast(@as(u128, pre1) * pre2 * std.time.ns_per_s / clock.tick_hz);
+            var t = self.clock.now();
+            var e3 = false;
+            var e4 = false;
+            for (d.slices[0..d.n]) |slice| {
+                // A slice's state is out when the slice ends.
+                t += unit_ns * @as(i128, @intCast(slice.count));
+                if (!d.events) continue;
+                const high = slice.mask & slice.state & self.event_d;
+                if (high & 8 != 0 and !e3) {
+                    e3 = true;
+                    if (self.playing) |*p| {
+                        if (p.armed) {
+                            p.armed = false;
+                            p.t_start = t;
+                        }
+                    }
+                }
+                if (high & 16 != 0 and !e4) {
+                    e4 = true;
+                    if (self.sampling) |*s| {
+                        if (s.armed) {
+                            s.armed = false;
+                            s.t_start = t;
+                        }
+                    }
+                }
+            }
+        } else self.fail(253, 1);
     }
 
     fn cload(self: *FakeCed, f: []const []const u8) void {
@@ -444,12 +839,15 @@ pub const FakeCed = struct {
             s.channels[s.k] = std.fmt.parseInt(u8, c, 10) catch return self.fail(253, 1);
         }
         const repeats = std.fmt.parseInt(u32, f[6], 10) catch return self.fail(253, 1);
-        s.tick_hz = if (std.mem.eql(u8, f[7], "C")) 1_000_000 else if (std.mem.eql(u8, f[7], "H")) 4_000_000 else if (std.mem.eql(u8, f[7], "T")) 10_000_000 else return self.fail(253, 1);
+        const clock = parseClock(f[7]) orelse return self.fail(253, 1);
+        s.tick_hz = clock.tick_hz;
+        s.armed = clock.armed;
+        s.base = start;
         const pre = std.fmt.parseInt(u64, f[8], 10) catch return self.fail(253, 1);
         const cnt = std.fmt.parseInt(u64, f[9], 10) catch return self.fail(253, 1);
-        // Start address 0 only; two halves of whole frames (the manual: error 253,1 for an
-        // odd count); one pass or for ever; dividers of 2 to 65535.
-        if (start != 0 or size == 0 or size % (4 * s.k) != 0 or size > self.memtop or repeats > 1 or
+        // Two halves of whole frames (the manual: error 253,1 for an odd count); one pass or
+        // for ever; dividers of 2 to 65535.
+        if (size == 0 or start + size > self.memtop or size % (4 * s.k) != 0 or size > self.memtop or repeats > 1 or
             pre < 2 or pre > 65535 or cnt < 2 or cnt > 65535) return self.fail(253, 1);
         s.slots = size / 2;
         s.repeat = repeats == 0;

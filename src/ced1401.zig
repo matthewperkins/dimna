@@ -29,8 +29,17 @@
 //! - `Ced1401.send` refuses, before a byte is sent, any text that is not made of the
 //!   commands `allowed` knows: reading commands, loading a command into the 1401's RAM, and
 //!   sampling to memory. Nothing that writes the EEPROM or flash (`CONFIG`, `ROM`,
-//!   `WRADR`), nothing that drives an output (`DAC`, `DIG`), and no `RESET`, `CLEAR` or
-//!   `KILL`. A command is added there only with its source in the comment.
+//!   `WRADR`), and no `RESET`, `CLEAR` or `KILL`. A command is added there only with its
+//!   source in the comment.
+//! - Outputs (since 2026-12-10): DAC 0 only, at once (`DAC,0,v,2;`) or as a waveform played
+//!   from 1401 memory (`MEMDAC`), and the internal events E3 and E4 that start `MEMDAC` and
+//!   `ADCMEM` together (`DIGTIM` with mask 24 only). No `DIG,O`, no DAC 1, and no `DIGTIM`
+//!   slice that touches a digital output bit the front panel has (bits 8 and 9: masks 1 and
+//!   2): on the rig one of those triggers a stimulator.
+//! - **The DAC limit** (`Ced1401.dac_limit_mv`, 0 until the caller sets it from the config):
+//!   no value beyond it is sent to the DAC at once, and no waveform with a sample beyond
+//!   it is written to the 1401. `MEMDAC` is only ever told to play the memory the last
+//!   checked waveform was written to, and sampling is refused a buffer that overlaps it.
 //! - `UsbTransport.vendorRequest` refuses any control request but the two above. The
 //!   driver's debug requests (0x50 to 0x5C: peek, poke, ramp) cannot be sent. Tests here and
 //!   in `ft600.zig` check that this file makes no control transfer anywhere else.
@@ -100,6 +109,14 @@ pub const Error = usb.Error || error{
     Overrun,
     /// `Stream.next` after the stream stopped.
     NotRunning,
+    /// A DAC value, or a sample of a waveform, beyond `Ced1401.dac_limit_mv`, or beyond what
+    /// the DAC can give. Nothing was sent.
+    DacLimit,
+    /// No waveform has been written (`uploadWaveform`) for `MEMDAC` to play, or the memory
+    /// asked for overlaps it.
+    NoWaveform,
+    /// The 1401 did not ask for the block `TO1401` should take.
+    To1401Stalled,
 };
 
 // --- time ------------------------------------------------------------------------------
@@ -304,6 +321,17 @@ const Scan = struct {
         while (self.oneOf(set)) {}
         return self.i > start;
     }
+    /// `t` if it is there; true either way.
+    fn optional(self: *Scan, t: []const u8) bool {
+        _ = self.lit(t);
+        return true;
+    }
+    /// From `min` to `max` digits.
+    fn digits(self: *Scan, min: usize, max: usize) bool {
+        const start = self.i;
+        while (self.i - start < max and self.oneOf("0123456789")) {}
+        return self.i - start >= min;
+    }
     /// A decimal number: one or more digits.
     fn number(self: *Scan) bool {
         return self.run("0123456789");
@@ -334,6 +362,19 @@ fn allowedCommand(command: []const u8) bool {
         // use1401.c U14Ld: the bare name, followed by ERR (255 = not loaded). By name on
         // purpose: any name followed by `;` would also let RESET; and KILL; through.
         "ADCMEM;",
+        // The same for the two other command files this driver uses.
+        "MEMDAC;",
+        "DIGTIM;",
+        "DGAIN,M,0;", // manual p.31: DAC 0's full scale in mV (a read)
+        // Manual p.52: DIGTIM's outputs are the digital outputs and the internal events
+        // (OB). Not OD (digital outputs only) or OI.
+        "DIGTIM,OB;",
+        // Manual p.56 (example 11): E3 and E4 taken from DIGTIM instead of the rear
+        // connector (24 = bits 3 and 4), or from the connector again (0); level mode.
+        // Loading any command undoes them.
+        "EVENT,D,0;",
+        "EVENT,D,24;",
+        "EVENT,M,0;",
     };
     for (whole) |w| {
         if (std.mem.eql(u8, command, w)) return true;
@@ -354,11 +395,11 @@ fn allowedCommand(command: []const u8) bool {
     if (s.lit("CLOAD,0,$") and s.run("0123456789ABCDEF") and s.lit(";") and s.end()) return true;
 
     // Manual p.33: ADCMEM,I,2,st,sz,chan[ chan...],rpt,clock,pre,cnt  sampling to 1401
-    // memory. Internal clocks only (C 1 MHz, H 4 MHz, T 10 MHz): the triggered and
-    // external-convert forms are not allowed.
+    // memory. Internal clocks only (C 1 MHz, H 4 MHz, T 10 MHz), which a T after the letter
+    // makes wait for event E4 before they start; the external-convert forms are not allowed.
     s = .{ .s = command };
     if (s.lit("ADCMEM,I,2,") and s.number() and s.lit(",") and s.number() and s.lit(",") and s.channels() and
-        s.lit(",") and s.number() and s.lit(",") and s.oneOf("CHT") and s.lit(",") and s.number() and
+        s.lit(",") and s.number() and s.lit(",") and s.oneOf("CHT") and s.optional("T") and s.lit(",") and s.number() and
         s.lit(",") and s.number() and s.lit(";") and s.end()) return true;
 
     // Manual p.33-34: kill, stop, status, position of ADCMEM's sampling.
@@ -369,6 +410,41 @@ fn allowedCommand(command: []const u8) bool {
     s = .{ .s = command };
     if (s.lit("TOHOST,") and s.number() and s.lit(",") and s.number() and s.lit(",") and s.number() and
         s.lit(";") and s.end()) return true;
+
+    // --- outputs: DAC 0 and the internal events only (see the top of the file) ---
+
+    // Manual p.31: DAC,chan,value,2  DAC 0 to a 16-bit value. Not DAC 1.
+    s = .{ .s = command };
+    if (s.lit("DAC,0,") and s.optional("-") and s.digits(1, 5) and s.lit(",2;") and s.end()) return true;
+
+    // Manual p.21: TO1401,st,sz,area  host memory to 1401 memory by block transfer.
+    s = .{ .s = command };
+    if (s.lit("TO1401,") and s.number() and s.lit(",") and s.number() and s.lit(",0;") and s.end()) return true;
+
+    // Manual p.43: MEMDAC,I,2,st,sz,chan,rpts,clock,pre,cnt  plays 1401 memory to a DAC.
+    // DAC 0 only. rpts 0 is for ever. A T after the clock letter waits for event E3.
+    s = .{ .s = command };
+    if (s.lit("MEMDAC,I,2,") and s.number() and s.lit(",") and s.number() and s.lit(",0,") and s.number() and
+        s.lit(",") and s.oneOf("CHT") and s.optional("T") and s.lit(",") and s.number() and s.lit(",") and
+        s.number() and s.lit(";") and s.end()) return true;
+    s = .{ .s = command };
+    if (s.lit("MEMDAC,") and s.oneOf("KS?P") and s.lit(";") and s.end()) return true;
+
+    // Manual p.52: DIGTIM,SI,st,sz books and zeroes the table of slices (16 bytes each).
+    s = .{ .s = command };
+    if (s.lit("DIGTIM,SI,") and s.number() and s.lit(",") and s.number() and s.lit(";") and s.end()) return true;
+    // DIGTIM,A,mask,state,count  a slice. Mask 24 only: E3 and E4 (output bits 11 and 12).
+    // Never a mask or state with 1 or 2 in it (output bits 8 and 9, the front panel's
+    // Digital Outputs 0 and 1).
+    s = .{ .s = command };
+    if (s.lit("DIGTIM,A,24,") and (s.lit("24,") or s.lit("0,")) and s.number() and s.lit(";") and s.end()) return true;
+    // DIGTIM,clock,pre1,pre2[,repeat]  runs the table. Without the T that waits for E2
+    // (seen not to start on the Power1401, 2026-12-10).
+    s = .{ .s = command };
+    if (s.lit("DIGTIM,") and s.oneOf("CHT") and s.lit(",") and s.number() and s.lit(",") and s.number() and
+        (s.lit(";") or (s.lit(",") and s.number() and s.lit(";"))) and s.end()) return true;
+    s = .{ .s = command };
+    if (s.lit("DIGTIM,") and s.oneOf("?SK") and s.lit(";") and s.end()) return true;
 
     return false;
 }
@@ -553,6 +629,16 @@ pub const Ced1401 = struct {
     /// code (8 to the host, 9 to the 1401), the area, the offset and the size. For a tool
     /// that reports what a 1401 does (tools/ced1401_probe.zig).
     on_block_request: ?*const fn (code: u8, area: u8, offset: usize, size: usize) void = null,
+    /// The most DAC 0 may be asked to give, either sign, in millivolts at its output. 0:
+    /// every output but 0 V is refused. Set by the caller from the config, for what the DAC
+    /// is wired to. Checked on every value sent at once and on every sample of a waveform
+    /// before it is written to the 1401.
+    dac_limit_mv: u32 = 0,
+    /// DAC 0's full scale in millivolts (`readDacRange`; a Power1401's is 5000).
+    dac_range_mv: u32 = 5000,
+    /// The 1401 memory the last checked waveform was written to: the only memory `MEMDAC`
+    /// is told to play.
+    wave: ?Region = null,
 
     /// How long a reply may take, and how long one read of the character endpoint waits.
     const reply_ms = 500;
@@ -695,7 +781,8 @@ pub const Ced1401 = struct {
     /// (`commandFileExt`), from CED's free 1401 installer; it is only looked at when the
     /// command has to be loaded. Returns whether it was loaded now.
     ///
-    /// Only `ADCMEM` is on the allowed list, so only it can be loaded.
+    /// Only `ADCMEM`, `MEMDAC` and `DIGTIM` are on the allowed list, so only they can be
+    /// loaded. Loading any command undoes the 1401's `EVENT` settings.
     pub fn load(self: *Ced1401, name: []const u8, file: ?[]const u8) Error!bool {
         var text: [16]u8 = undefined;
         if (name.len + 1 > text.len) return error.NotAllowed;
@@ -757,16 +844,119 @@ pub const Ced1401 = struct {
         }
     }
 
-    /// `ADCMEM,I,2,0,size,channels,repeats,clock,pre,cnt;`: sampling into `size` bytes of
-    /// 1401 memory from address 0. `repeats` 0 is for ever, round and round (manual p.35).
-    fn startAdcmem(self: *Ced1401, size: usize, channels: []const u8, repeats: u32, clock: ClockSource, div: Divider) Error!void {
+    /// `ADCMEM,I,2,start,size,channels,repeats,clock,pre,cnt;`: sampling into `size` bytes
+    /// of 1401 memory from `start`. `repeats` 0 is for ever, round and round (manual p.35).
+    /// `armed`: it waits for event E4 (a T after the clock letter). Refused if the memory
+    /// overlaps the waveform `MEMDAC` plays.
+    fn startAdcmem(self: *Ced1401, start: usize, size: usize, channels: []const u8, repeats: u32, clock: ClockSource, armed: bool, div: Divider) Error!void {
+        if (self.wave) |w| {
+            if (w.overlaps(.{ .start = start, .size = size })) return error.NoWaveform;
+        }
         var text: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&text);
         // The buffer holds the longest command there is: 32 channels of three digits.
-        w.print("ADCMEM,I,2,0,{d},", .{size}) catch unreachable;
+        w.print("ADCMEM,I,2,{d},{d},", .{ start, size }) catch unreachable;
         for (channels, 0..) |c, i| w.print("{s}{d}", .{ if (i == 0) "" else " ", c }) catch unreachable;
-        w.print(",{d},{t},{d},{d};", .{ repeats, clock, div.pre, div.cnt }) catch unreachable;
+        w.print(",{d},{t}{s},{d},{d};", .{ repeats, clock, if (armed) "T" else "", div.pre, div.cnt }) catch unreachable;
         try self.send(w.buffered());
+    }
+
+    // --- outputs: DAC 0 -------------------------------------------------------------
+
+    /// `DGAIN,M,0;`: DAC 0's full scale in millivolts, kept in `dac_range_mv`.
+    pub fn readDacRange(self: *Ced1401) Error!u32 {
+        var buf: [packet_size]u8 = undefined;
+        const mv = std.fmt.parseInt(u32, try self.queryLine("DGAIN,M,0;", &buf), 10) catch return error.BadReply;
+        if (mv == 0) return error.BadReply;
+        self.dac_range_mv = mv;
+        return mv;
+    }
+
+    /// The 16-bit value that is `mv` millivolts at DAC 0, or `error.DacLimit` if that is
+    /// beyond `dac_limit_mv` or the DAC's range. (0 mV is within any limit.)
+    pub fn dacValue(self: *const Ced1401, mv: f64) error{DacLimit}!i16 {
+        if (!(@abs(mv) <= @as(f64, @floatFromInt(self.dac_limit_mv)))) return error.DacLimit;
+        const v = @round(mv * 32768.0 / @as(f64, @floatFromInt(self.dac_range_mv)));
+        if (v < -32768 or v > 32767) return error.DacLimit;
+        return @intFromFloat(v);
+    }
+
+    /// Whether DAC value `v` is within `dac_limit_mv`.
+    pub fn withinLimit(self: *const Ced1401, v: i16) bool {
+        // |v| * range / 32768 <= limit, in whole numbers.
+        return @as(u64, @abs(@as(i32, v))) * self.dac_range_mv <= @as(u64, self.dac_limit_mv) * 32768;
+    }
+
+    /// Sets DAC 0 to `mv` millivolts, at once (`DAC,0,value,2;`, manual p.31). Refused,
+    /// with nothing sent, beyond `dac_limit_mv`. Returns the value sent.
+    pub fn dac0(self: *Ced1401, mv: f64) Error!i16 {
+        const v = try self.dacValue(mv);
+        var text: [24]u8 = undefined;
+        try self.send(std.fmt.bufPrint(&text, "DAC,0,{d},2;", .{v}) catch unreachable);
+        return v;
+    }
+
+    /// Writes `data` into the 1401's user memory at `start` (`TO1401`, manual p.21), in
+    /// pieces of at most `tohost_max`. Not public: what is written to be played goes
+    /// through `uploadWaveform` and its limit.
+    fn to1401(self: *Ced1401, start: usize, data: []const u8) Error!void {
+        var done: usize = 0;
+        while (done < data.len) {
+            const n = @min(data.len - done, tohost_max);
+            self.area = .{ .to_1401 = data[done..][0..n] };
+            defer self.area = .none;
+            var text: [64]u8 = undefined;
+            try self.send(std.fmt.bufPrint(&text, "TO1401,{d},{d},0;", .{ start + done, n }) catch unreachable);
+            const before = self.blocks;
+            _ = try self.readChars(null, 5000, .{ .blocks = 1 });
+            if (self.blocks == before) return error.To1401Stalled;
+            done += n;
+        }
+    }
+
+    /// Writes a waveform for DAC 0 into 1401 memory at `start`: `samples` are DAC values,
+    /// one per point. Every one is checked against `dac_limit_mv` first; one beyond it is
+    /// `error.DacLimit` and nothing is written. The memory is remembered as the waveform
+    /// (`wave`), and read back and compared: `error.DeviceError` if it differs.
+    pub fn uploadWaveform(self: *Ced1401, start: usize, samples: []const i16) Error!void {
+        if (samples.len == 0 or samples.len > max_wave_samples) return error.BadArgument;
+        for (samples) |v| {
+            if (!self.withinLimit(v)) return error.DacLimit;
+        }
+        self.wave = null;
+        var le: [max_wave_samples]i16 = undefined;
+        @memcpy(le[0..samples.len], samples);
+        toNative(le[0..samples.len]); // its own inverse: to the 1401's byte order
+        const bytes = std.mem.sliceAsBytes(le[0..samples.len]);
+        try self.to1401(start, bytes);
+        var back: [max_wave_samples]i16 = undefined;
+        try self.tohost(start, std.mem.sliceAsBytes(back[0..samples.len]));
+        if (!std.mem.eql(u8, bytes, std.mem.sliceAsBytes(back[0..samples.len]))) return error.DeviceError;
+        self.wave = .{ .start = start, .size = bytes.len };
+    }
+
+    /// `MEMDAC,I,2,st,sz,0,repeats,clock,pre,cnt;` (manual p.43): plays the waveform last
+    /// written by `uploadWaveform`, and only that, on DAC 0, one point every `pre * cnt`
+    /// ticks of `clock`. `repeats` 0: for ever. `armed`: it waits for event E3.
+    pub fn startMemdac(self: *Ced1401, repeats: u32, clock: ClockSource, armed: bool, pre: u32, cnt: u32) Error!void {
+        const w = self.wave orelse return error.NoWaveform;
+        var text: [96]u8 = undefined;
+        try self.send(std.fmt.bufPrint(&text, "MEMDAC,I,2,{d},{d},0,{d},{t}{s},{d},{d};", .{ w.start, w.size, repeats, clock, if (armed) "T" else "", pre, cnt }) catch unreachable);
+    }
+
+    /// Stops every output and what is started with it, and returns DAC 0 to 0 V:
+    /// `MEMDAC,K;` `ADCMEM,K;` `DIGTIM,K;`, the events back to the rear connector
+    /// (`EVENT,D,0;EVENT,M,0;`), then `DAC,0,0,2;`. Every step is tried whatever the ones
+    /// before did; the first error is returned after the last step. A command that is not
+    /// loaded leaves `ERR` at 255: the caller reads `err` afterwards, which clears it.
+    pub fn stopOutputs(self: *Ced1401) Error!void {
+        var first: ?Error = null;
+        for ([_][]const u8{ "MEMDAC,K;", "ADCMEM,K;", "DIGTIM,K;", "EVENT,D,0;", "EVENT,M,0;", "DAC,0,0,2;" }) |text| {
+            self.send(text) catch |e| {
+                if (first == null) first = e;
+            };
+        }
+        if (first) |e| return e;
     }
 
     /// Samples `n` frames into 1401 memory with `ADCMEM`, waits, and fetches them into
@@ -778,7 +968,7 @@ pub const Ced1401 = struct {
         _ = try self.load("ADCMEM", command_file);
         const div = try clockDivider(rate_hz, channels.len, clock);
         const size = 2 * n * channels.len;
-        try self.startAdcmem(size, channels, 1, clock, div);
+        try self.startAdcmem(0, size, channels, 1, clock, false, div);
 
         const t0 = self.clock.now();
         const limit_ns: i128 = @intFromFloat((@as(f64, @floatFromInt(n)) / rate_hz + 5) * ns_per_s);
@@ -804,6 +994,19 @@ pub const Ced1401 = struct {
         return .{ .took_ns = took, .rate = div.rate };
     }
 };
+
+/// A stretch of the 1401's user memory, in bytes.
+pub const Region = struct {
+    start: usize,
+    size: usize,
+
+    pub fn overlaps(a: Region, b: Region) bool {
+        return a.start < b.start + b.size and b.start < a.start + a.size;
+    }
+};
+
+/// The most points in a waveform for `MEMDAC` (`Ced1401.uploadWaveform`).
+pub const max_wave_samples = 16_384;
 
 /// The 1401's samples are little-endian.
 fn toNative(samples: []i16) void {
@@ -844,6 +1047,9 @@ pub const Stream = struct {
     /// The largest position the 1401 has reported, before it is brought to a frame's start.
     max_position: usize = 0,
     running: bool = true,
+    /// Where the buffer begins in the 1401's memory. `ADCMEM,P;` counts from here, not from
+    /// the start of user memory (seen 2026-12-10).
+    base: usize = 0,
 
     pub const Options = struct {
         /// The length of the 1401's circular buffer, in seconds of data.
@@ -851,6 +1057,10 @@ pub const Stream = struct {
         clock: ClockSource = .C,
         /// `ADCMEM`'s command file, as for `Ced1401.load`.
         command_file: ?[]const u8 = null,
+        /// Where the buffer begins in the 1401's memory.
+        base: usize = 0,
+        /// Sampling waits for event E4 (`startTogether`), instead of starting at once.
+        armed: bool = false,
     };
 
     /// Starts sampling `channels` (ADC input numbers) at about `rate_hz` each.
@@ -863,8 +1073,9 @@ pub const Stream = struct {
         if (!(frames >= 2) or frames > 1 << 40) return error.BadArgument;
         var size = @as(usize, @intFromFloat(frames)) * frame;
         size -= size % (2 * frame); // the buffer's halves must hold whole frames
-        try ced.startAdcmem(size, channels, 0, options.clock, div);
+        try ced.startAdcmem(options.base, size, channels, 0, options.clock, options.armed, div);
         return .{
+            .base = options.base,
             .ced = ced,
             .rate = div.rate,
             .channels = channels.len,
@@ -907,12 +1118,12 @@ pub const Stream = struct {
         const samples = out[0 .. take / 2];
         const bytes = std.mem.sliceAsBytes(samples);
         if (self.rd + take <= self.size) {
-            try ced.tohost(self.rd, bytes);
+            try ced.tohost(self.base + self.rd, bytes);
         } else {
             // Round the end of the buffer: two pieces.
             const first = self.size - self.rd;
-            try ced.tohost(self.rd, bytes[0..first]);
-            try ced.tohost(0, bytes[first..]);
+            try ced.tohost(self.base + self.rd, bytes[0..first]);
+            try ced.tohost(self.base, bytes[first..]);
         }
         self.rd = (self.rd + take) % self.size;
         toNative(samples);
@@ -932,6 +1143,94 @@ pub const Stream = struct {
         self.stop() catch {};
     }
 };
+
+// --- an output waveform and sampling, started together ---------------------------------
+
+/// Where things live in the 1401's memory when a waveform plays while sampling runs: the
+/// waveform (at most `max_wave_samples` points), `DIGTIM`'s table of slices (16 bytes
+/// each), and `ADCMEM`'s circular buffer, apart from one another.
+pub const wave_at = 0;
+pub const table_at = 65_536;
+pub const table_size = 64;
+pub const buffer_at = 131_072;
+
+pub const CommandFiles = struct {
+    adcmem: ?[]const u8 = null,
+    memdac: ?[]const u8 = null,
+    digtim: ?[]const u8 = null,
+};
+
+pub const TogetherOptions = struct {
+    buffer_s: f64 = 4.0,
+    clock: ClockSource = .C,
+    files: CommandFiles = .{},
+    /// Which of the three commands were loaded now (they were not in the 1401), for the
+    /// caller to report: ADCMEM, MEMDAC, DIGTIM.
+    loaded_now: ?*[3]bool = null,
+};
+
+/// Plays `wave` (DAC values, one per frame of the sampling) on DAC 0, over and over for
+/// ever, while `channels` are sampled continuously at `rate_hz` each; both start on the
+/// same tick, so point k of the waveform's first pass is frame k of the stream, and they
+/// stay locked (one clock). Returns the stream; `stopTogether` ends both.
+///
+/// How, as it was found to work on a Power1401 (2026-12-10): the three commands are loaded
+/// first (loading undoes `EVENT`); `MEMDAC` and `ADCMEM` are armed with a T after the
+/// clock letter, so they wait for the internal events E3 and E4; `EVENT,D,24;EVENT,M,0;`
+/// takes those events from `DIGTIM`; and `DIGTIM`, run untriggered with outputs `OB`,
+/// raises both in its second slice. (Starting `DIGTIM` itself from E2 did not work.) With
+/// `OB` the slices also move digital output bits 11 and 12 on the rear connector; no
+/// slice here touches any other bit.
+///
+/// Every point of `wave` is checked against `Ced1401.dac_limit_mv` before anything is
+/// sent. On any error everything is stopped and DAC 0 returned to 0 V (`stopOutputs`).
+pub fn startTogether(ced: *Ced1401, channels: []const u8, rate_hz: f64, wave: []const i16, options: TogetherOptions) Error!Stream {
+    if (channels.len == 0 or channels.len > max_channels) return error.BadArgument;
+    if (wave.len == 0 or wave.len > max_wave_samples) return error.BadArgument;
+    for (wave) |v| {
+        if (!ced.withinLimit(v)) return error.DacLimit;
+    }
+    const div = try clockDivider(rate_hz, channels.len, options.clock);
+    // The DAC moves once a frame: the ADC's divider times the channels.
+    const dac = dividerPair(@as(u64, div.pre) * div.cnt * channels.len) orelse return error.NoClockDivider;
+
+    const names = [_][]const u8{ "ADCMEM", "MEMDAC", "DIGTIM" };
+    const files = [_]?[]const u8{ options.files.adcmem, options.files.memdac, options.files.digtim };
+    for (names, files, 0..) |name, file, i| {
+        const now = try ced.load(name, file);
+        if (options.loaded_now) |l| l[i] = now;
+    }
+    errdefer ced.stopOutputs() catch {};
+    _ = try ced.readDacRange();
+    _ = try ced.dac0(0);
+    try ced.uploadWaveform(wave_at, wave);
+    try ced.send("EVENT,D,24;EVENT,M,0;");
+    try ced.startMemdac(0, options.clock, true, dac[0], dac[1]);
+    var stream = try Stream.start(ced, channels, rate_hz, .{
+        .buffer_s = options.buffer_s,
+        .clock = options.clock,
+        .base = buffer_at,
+        .armed = true,
+    });
+    errdefer stream.running = false;
+    var text: [48]u8 = undefined;
+    try ced.send(std.fmt.bufPrint(&text, "DIGTIM,SI,{d},{d};", .{ table_at, table_size }) catch unreachable);
+    // E3 and E4 low, then high (both commands start), then low again.
+    try ced.send("DIGTIM,A,24,0,2;DIGTIM,A,24,24,2;DIGTIM,A,24,0,2;DIGTIM,OB;");
+    const e = try ced.err();
+    if (!e.none()) return error.DeviceError;
+    // 50 microsecond units on the 1 MHz clock: the start is 4 units from now.
+    try ced.send("DIGTIM,C,5,10;");
+    stream.t_prev = ced.clock.now();
+    return stream;
+}
+
+/// Ends what `startTogether` began: the waveform, the sampling and the events, and DAC 0
+/// back at 0 V. `stream` may be over already.
+pub fn stopTogether(ced: *Ced1401, stream: *Stream) Error!void {
+    stream.running = false;
+    try ced.stopOutputs();
+}
 
 // --- tests -----------------------------------------------------------------------------
 // The driver against the fake is tested in ced1401_test.zig.
@@ -959,6 +1258,37 @@ test "allowed list: every form the prototype sends is accepted" {
         "ADCMEM,I,2,0,80000,0 1,0,C,2,25;",
         "ADCMEM,I,2,0,8000,0 1 2 3,0,H,2,20;",
         "ADCMEM,I,2,0,8000,7,0,T,10,4;",
+        "ADCMEM,I,2,131072,160000,0 1,0,CT,5,5;", // armed: waits for E4
+        "ADCMEM,I,2,0,8000,7,0,TT,10,4;",
+        // Outputs: DAC 0 and the internal events.
+        "DGAIN,M,0;",
+        "DAC,0,0,2;",
+        "DAC,0,1638,2;",
+        "DAC,0,-32768,2;",
+        "TO1401,0,800,0;",
+        "TO1401,40000,40000,0;",
+        "MEMDAC;",
+        "DIGTIM;",
+        "MEMDAC,I,2,0,800,0,0,CT,2,25;", // the test pulse: for ever, waits for E3
+        "MEMDAC,I,2,0,4000,0,1,C,2,25;",
+        "MEMDAC,I,2,0,4000,0,3,HT,2,25;",
+        "MEMDAC,K;",
+        "MEMDAC,S;",
+        "MEMDAC,?;",
+        "MEMDAC,P;",
+        "DIGTIM,OB;",
+        "DIGTIM,SI,65536,64;",
+        "DIGTIM,A,24,0,2;",
+        "DIGTIM,A,24,24,2;",
+        "DIGTIM,C,5,10;",
+        "DIGTIM,H,5,10,1;",
+        "DIGTIM,?;",
+        "DIGTIM,S;",
+        "DIGTIM,K;",
+        "EVENT,D,24;",
+        "EVENT,D,0;",
+        "EVENT,M,0;",
+        "EVENT,D,24;EVENT,M,0;",
         "ADCMEM,K;",
         "ADCMEM,S;",
         "ADCMEM,?;",
@@ -1000,17 +1330,15 @@ test "allowed list: everything else is refused" {
         "WRADR,0,1;",
         "WRADR,$100,2 3;",
         "RDADR,0,2;",
-        "TO1401,0,100,0;",
         // Other commands that are files to load, and loading at another offset.
-        "MEMDAC;",
         "ADCBST;",
-        "MEMDAC,I,2,0,100,0,1,C,2,50;",
         "CLOAD,1,$ED0;",
         "CLOAD,0,3792;",
         "CLOAD,0,$ed0;",
         "CLOAD,0,$;",
         // Forms of ADCMEM other than the internal clocks, and its other letters.
-        "ADCMEM,I,2,0,40000,0,1,CT,2,50;",
+        "ADCMEM,I,2,0,40000,0,1,CTT,2,50;",
+        "ADCMEM,I,2,0,40000,0,1,TC,2,50;",
         "ADCMEM,I,2,0,40000,0,1,E,2,50;",
         "ADCMEM,I,1,0,40000,0,1,C,2,50;",
         "ADCMEM,F,2,0,40000,0,1,C,2,50;",
@@ -1057,7 +1385,74 @@ test "allowed list: everything else is refused" {
         "\x1bERR;",
         "ERR\x00;",
     };
-    for (refused) |text| {
+    // Outputs: what is next to each allowed form. DAC 1; a digital output written at once;
+    // a DIGTIM slice whose mask or state has output bit 8 or 9 in it (1 and 2: on the rig
+    // bit 8 triggers a stimulator), or any mask but 24; DIGTIM's other output modes and
+    // its triggered start; events other than E3 and E4, or pulsed, or set by hand.
+    const outputs = [_][]const u8{
+        "DAC,1,0,2;",
+        "DAC,1,100,2;",
+        "DAC,2,0,2;",
+        "DAC,0,100;",
+        "DAC,0,100,1;",
+        "DAC,0,100000,2;",
+        "DAC,0,--5,2;",
+        "DAC,0,,2;",
+        "DAC,0 1,100 100,2;",
+        "DGAIN,M,1;",
+        "DGAIN,G,0;",
+        "DIG,O,1,8;",
+        "DIG,O,0,8;",
+        "DIG,O,1,9;",
+        "DIG,O,255;",
+        "TO1401,0,800,1;",
+        "TO1401,0,800;",
+        "TO1401,0,-800,0;",
+        "MEMDAC,I,2,0,800,1,0,CT,2,25;",
+        "MEMDAC,I,2,0,800,0 1,0,CT,2,25;",
+        "MEMDAC,I,2,0,800,2,1,C,2,25;",
+        "MEMDAC,I,1,0,800,0,1,C,2,25;",
+        "MEMDAC,I,2,0,800,0,1,E,2,25;",
+        "MEMDAC,I,2,0,800,0,1,CTT,2,25;",
+        "MEMDAC,X;",
+        "DIGTIM,A,1,1,2;",
+        "DIGTIM,A,1,0,2;",
+        "DIGTIM,A,2,2,2;",
+        "DIGTIM,A,3,3,2;",
+        "DIGTIM,A,3,0,2;",
+        "DIGTIM,A,25,24,2;",
+        "DIGTIM,A,25,25,2;",
+        "DIGTIM,A,24,25,2;",
+        "DIGTIM,A,24,1,2;",
+        "DIGTIM,A,24,8,2;",
+        "DIGTIM,A,26,24,2;",
+        "DIGTIM,A,27,24,2;",
+        "DIGTIM,A,28,24,2;",
+        "DIGTIM,A,8,8,2;",
+        "DIGTIM,A,255,24,2;",
+        "DIGTIM,A,24,24;",
+        "DIGTIM,A,024,24,2;",
+        "DIGTIM,OD;",
+        "DIGTIM,OI;",
+        "DIGTIM,O;",
+        "DIGTIM,CT,5,10;",
+        "DIGTIM,E,5,10;",
+        "DIGTIM,C,5;",
+        "DIGTIM,SI,65536;",
+        "DIGTIM,SD,65536,64;",
+        "DIGTIM,X;",
+        "EVENT,I,28;",
+        "EVENT,I,24;",
+        "EVENT,D,28;",
+        "EVENT,D,4;",
+        "EVENT,D,1;",
+        "EVENT,D,255;",
+        "EVENT,M,128;",
+        "EVENT,M,24;",
+        "EVENT,T,24;",
+        "EVENT;",
+    };
+    for (refused ++ outputs) |text| {
         testing.expect(!allowed(text)) catch |e| {
             std.debug.print("allowed: {s}\n", .{text});
             return e;
