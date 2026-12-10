@@ -204,7 +204,7 @@ fn start(init: std.process.Init) !u8 {
     const doc = dimna.toml.parse(init.arena.allocator(), config_text, &toml_diag) catch |e| switch (e) {
         error.OutOfMemory => return e,
         error.Syntax => blk: {
-            dimna.config_report.report.warn("line {d} cannot be read: {s}. The line is: {s}   -- The WHOLE file is not used: dimna starts with its defaults, as if there were no config, until that line is corrected", .{
+            dimna.config_report.report.warn("line {d} cannot be read: {s}. The line is: {s}" ++ dimna.config_report.then ++ "The WHOLE file is not used: dimna starts with its defaults, as if there were no config, until that line is corrected", .{
                 toml_diag.line, toml_diag.what(), toml_diag.text(),
             });
             break :blk dimna.toml.Document{ .entries = &.{} };
@@ -662,19 +662,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // What is wrong in the config: the first of it over the display, in whole, with how
     // many more there are on the terminal. (Panels refused and nothing else: the notice
     // above says it.)
-    var config_notice: display_mod.Notice = .{ .seconds_shown = 20 };
-    {
-        const report = &dimna.config_report.report;
-        if (report.count > 0 and !(report.count == 1 and display.refused_len > 0)) {
-            const parts = dimna.config_report.split(report.first(), 150);
-            var more_buf: [64]u8 = undefined;
-            const more: []const u8 = if (report.count > 1)
-                std.fmt.bufPrint(&more_buf, "   (+{d} more: see the terminal)", .{report.count - 1}) catch ""
-            else
-                "";
-            config_notice.set("{s}: {s}", .{ std.fs.path.basename(report.file()), parts[0] }, "{s}{s}", .{ parts[1], more });
-        }
-    }
+    var config_notice: display_mod.Notice = .{};
+    if (!(dimna.config_report.report.count == 1 and display.refused_len > 0)) config_notice = display_mod.configNotice(&dimna.config_report.report);
     if (top_cut) |cut| display.top_cut = .{ .x0 = cut[0], .x1 = cut[1], .bottom = cut[2] };
     const layout = &pl.layout;
     const acq = &pl.acq;

@@ -946,7 +946,7 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
             if (!isHeadstageName(source)) {
                 var hint_buf: [60]u8 = undefined;
                 const hint: []const u8 = if (config_report.closest(source, &source_names)) |name|
-                    std.fmt.bufPrint(&hint_buf, "; did you mean \"{s}\"?", .{name}) catch ""
+                    std.fmt.bufPrint(&hint_buf, " (did you mean \"{s}\"?)", .{name}) catch ""
                 else
                     "";
                 return diag.fail(

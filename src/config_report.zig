@@ -59,11 +59,11 @@ pub fn closest(word: []const u8, names: []const []const u8) ?[]const u8 {
 /// The longest set of names that is listed whole.
 pub const short_list = 10;
 
-/// After a message that `word` is not one of `names`: "; did you mean 'x'?" when one is
+/// After a message that `word` is not one of `names`: " (did you mean 'x'?)" when one is
 /// near, and "; it can be: a, b, c" when they are few. `quote`: the mark put around names
 /// (`'` for keys, `"` for values that are strings in the file).
 pub fn suggest(w: *std.Io.Writer, word: []const u8, names: []const []const u8, quote: u8) void {
-    if (closest(word, names)) |name| w.print("; did you mean {c}{s}{c}?", .{ quote, name, quote }) catch return;
+    if (closest(word, names)) |name| w.print(" (did you mean {c}{s}{c}?)", .{ quote, name, quote }) catch return;
     if (names.len == 0 or names.len > short_list) return;
     w.writeAll("; it can be: ") catch return;
     for (names, 0..) |name, i| w.print("{s}{c}{s}{c}", .{ if (i > 0) ", " else "", quote, name, quote }) catch return;
@@ -155,32 +155,53 @@ pub fn keyMistake(buf: []u8, label: []const u8, e: toml.Entry, keys: []const Key
     return w.buffered();
 }
 
+/// In a warning's text, between the mistake and what dimna does about it: logged as
+/// ". ", and where a notice in the window goes to its second line.
+pub const then = "\x1e\x1e";
+
 /// The warnings of one start.
 pub const Report = struct {
     /// The config file, for the messages. "": said as "the config".
     path: []const u8 = "",
     count: usize = 0,
-    /// The first warning, without the file's name.
-    first_buf: [400]u8 = undefined,
+    /// The first warning, without the file's name: the mistake, then ". " and what dimna
+    /// does about it (if the warning says).
+    first_buf: [640]u8 = undefined,
     first_len: usize = 0,
+    /// Where the mistake ends in it.
+    first_mistake_len: usize = 0,
 
     pub fn first(self: *const Report) []const u8 {
         return self.first_buf[0..self.first_len];
+    }
+
+    /// The first warning's mistake alone, and what is done about it alone ("" if not said).
+    pub fn firstMistake(self: *const Report) []const u8 {
+        return self.first_buf[0..self.first_mistake_len];
+    }
+    pub fn firstConsequence(self: *const Report) []const u8 {
+        return if (self.first_mistake_len + 2 <= self.first_len) self.first_buf[self.first_mistake_len + 2 .. self.first_len] else "";
     }
 
     pub fn file(self: *const Report) []const u8 {
         return if (self.path.len > 0) self.path else "the config";
     }
 
-    /// Logs a warning that begins with the file's name, and counts it.
+    /// Logs a warning that begins with the file's name, and counts it. `fmt`: the
+    /// mistake, then `then`, then what dimna does about it (which may be left out).
     pub fn warn(self: *Report, comptime fmt: []const u8, args: anytype) void {
-        var buf: [600]u8 = undefined;
+        var buf: [640]u8 = undefined;
         // Too long for the buffer: as much as fits.
-        const text: []const u8 = std.fmt.bufPrint(&buf, fmt, args) catch &buf;
+        const raw: []const u8 = std.fmt.bufPrint(&buf, fmt, args) catch &buf;
+        // `then` becomes ". " (the same length, so in place).
+        const text = buf[0..raw.len];
+        const mistake_len = std.mem.indexOf(u8, text, then) orelse text.len;
+        if (mistake_len < text.len) @memcpy(text[mistake_len..][0..then.len], ". ");
         log.warn("{s}: {s}", .{ self.file(), text });
         if (self.count == 0) {
-            self.first_len = @min(text.len, self.first_buf.len);
-            @memcpy(self.first_buf[0..self.first_len], text[0..self.first_len]);
+            self.first_len = text.len;
+            self.first_mistake_len = mistake_len;
+            @memcpy(self.first_buf[0..text.len], text);
         }
         self.count += 1;
     }
@@ -229,12 +250,12 @@ pub fn checkTable(into: *Report, doc: toml.Document, table: []const u8, label: [
             var hint_buf: [400]u8 = undefined;
             var w: std.Io.Writer = .fixed(&hint_buf);
             suggest(&w, e.key, names, '\'');
-            into.warn("line {d}: {s} has no key '{s}' (it is given {s}){s}. The line is ignored: that setting is NOT in force", .{ e.line, where, e.key, value, w.buffered() });
+            into.warn("line {d}: {s} has no key '{s}' (it is given {s}){s}" ++ then ++ "The line is ignored: that setting is NOT in force", .{ e.line, where, e.key, value, w.buffered() });
             given += 1;
             continue;
         };
         if (key.kind != .any and key.kind != Kind.of(e.value)) {
-            into.warn("line {d}: {s}: {s} = {s}: {s} takes {s}, and this is {s}. The line is ignored: that setting is NOT in force", .{
+            into.warn("line {d}: {s}: {s} = {s}: {s} takes {s}, and this is {s}" ++ then ++ "The line is ignored: that setting is NOT in force", .{
                 e.line, where, e.key, value, e.key, key.kind.name(), Kind.of(e.value).name(),
             });
             given += 1;
@@ -281,7 +302,7 @@ test "suggest: the nearest name, and all of them when they are few" {
     var buf: [200]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     suggest(&w, "triggerd", &.{ "scroll", "sweep", "triggered" }, '"');
-    try testing.expectEqualStrings("; did you mean \"triggered\"?; it can be: \"scroll\", \"sweep\", \"triggered\"", w.buffered());
+    try testing.expectEqualStrings(" (did you mean \"triggered\"?); it can be: \"scroll\", \"sweep\", \"triggered\"", w.buffered());
     w = .fixed(&buf);
     suggest(&w, "fast", &.{ "scroll", "sweep", "triggered" }, '"');
     try testing.expectEqualStrings("; it can be: \"scroll\", \"sweep\", \"triggered\"", w.buffered());
@@ -289,7 +310,7 @@ test "suggest: the nearest name, and all of them when they are few" {
     const many = [_][]const u8{ "a1", "b1", "c1", "d1", "e1", "f1", "g1", "h1", "i1", "j1", "k1" };
     w = .fixed(&buf);
     suggest(&w, "a2", &many, '\'');
-    try testing.expectEqualStrings("; did you mean 'a1'?", w.buffered());
+    try testing.expectEqualStrings(" (did you mean 'a1'?)", w.buffered());
     w = .fixed(&buf);
     suggest(&w, "zzzz", &many, '\'');
     try testing.expectEqualStrings("", w.buffered());
@@ -325,7 +346,7 @@ test "checkTable: an unknown key, a wrong kind, a number out of range; each with
     try testing.expectEqual(5, checkTable(&r, doc, "thing", "[[thing]]", true, &keys, &.{"old"}));
     try testing.expectEqual(5, r.count);
     try testing.expectEqualStrings(
-        "line 4: [[thing]] table 2 has no key 'sise' (it is given 4); did you mean 'size'?; it can be: 'size', 'name', 'shape'. The line is ignored: that setting is NOT in force",
+        "line 4: [[thing]] table 2 has no key 'sise' (it is given 4) (did you mean 'size'?); it can be: 'size', 'name', 'shape'. The line is ignored: that setting is NOT in force",
         r.first(),
     );
     // The others, one at a time.
@@ -338,6 +359,13 @@ test "checkTable: an unknown key, a wrong kind, a number out of range; each with
     one = .{};
     try testing.expectEqual(0, checkTable(&one, try toml.parse(arena_state.allocator(), "[t]\nsize = 16\nname = \"a\"\nshape = 1", null), "t", "[t]", false, &keys, &.{}));
     try testing.expectEqualStrings("the config", one.file());
+    // The mistake and what is done about it, apart (for the window's two lines).
+    try testing.expectEqualStrings("line 4: [[thing]] table 2 has no key 'sise' (it is given 4) (did you mean 'size'?); it can be: 'size', 'name', 'shape'", r.firstMistake());
+    try testing.expectEqualStrings("The line is ignored: that setting is NOT in force", r.firstConsequence());
+    one = .{};
+    one.warn("only a mistake", .{});
+    try testing.expectEqualStrings("only a mistake", one.firstMistake());
+    try testing.expectEqualStrings("", one.firstConsequence());
 }
 
 test "split: two lines, cut between words" {

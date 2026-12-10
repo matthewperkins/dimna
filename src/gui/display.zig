@@ -170,6 +170,27 @@ pub const Notice = struct {
     }
 };
 
+/// What is wrong in the config, over the display: the first mistake on the first line
+/// (the file, the line, the key and its value, what may have been meant), what dimna
+/// does about it on the second, with how many more there are on the terminal. Nothing
+/// wrong: a notice that is not shown. In English only, as the log is.
+pub fn configNotice(report: *const dimna.config_report.Report) Notice {
+    var notice: Notice = .{ .seconds_shown = 20 };
+    if (report.count == 0) return notice;
+    var more_buf: [48]u8 = undefined;
+    const more: []const u8 = if (report.count > 1)
+        std.fmt.bufPrint(&more_buf, "(+{d} more on the terminal) ", .{report.count - 1}) catch ""
+    else
+        "";
+    // A mistake too long for its line goes on into the second.
+    const room = notice.line1_buf.len - 4;
+    const name = std.fs.path.basename(report.file());
+    const parts = dimna.config_report.split(report.firstMistake(), room -| (name.len + 2));
+    const then = report.firstConsequence();
+    notice.set("{s}: {s}", .{ name, parts[0] }, "{s}{s}{s}{s}", .{ more, parts[1], if (parts[1].len > 0 and then.len > 0) ". " else "", then });
+    return notice;
+}
+
 /// The display in scroll-back review: where it is looking.
 pub const ReviewView = struct {
     /// The sample at the right edge of every panel in review.
@@ -2176,7 +2197,7 @@ pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) Display {
         refused = panelRefusal(&refused_buf, args.doc, diag.message());
         const consequence = "None of the config's panels are shown: dimna starts with its default layout (a panel for each headstage)";
         if (!panels_reported) {
-            dimna.config_report.report.warn("{s}. {s}", .{ refused, consequence });
+            dimna.config_report.report.warn("{s}" ++ dimna.config_report.then ++ "{s}", .{ refused, consequence });
         } else log.warn("config: {s}. {s}", .{ refused, consequence });
         diag = .{};
         break :blk panels_mod.default(layout, .scroll);
@@ -4558,15 +4579,15 @@ test "panels of the config that do not fit what is connected do not stop dimna: 
         // A name that is nearly one: the one that may have been meant is said (and not used).
         .{
             .text = "[[panel]]\nsource = \"electrode\"\nrect = [0, 0, 1, 1]",
-            .refused = "line 2: [[panel]] table 1 (source \"electrode\"): source = \"electrode\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"; did you mean \"electrodes\"?",
+            .refused = "line 2: [[panel]] table 1 (source \"electrode\"): source = \"electrode\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\" (did you mean \"electrodes\"?)",
         },
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nmode = \"triggerd\"",
-            .refused = "line 4: [[panel]] table 1 (source \"A1\"): mode = \"triggerd\" is not a mode; did you mean \"triggered\"?; it can be: \"scroll\", \"sweep\", \"triggered\"",
+            .refused = "line 4: [[panel]] table 1 (source \"A1\"): mode = \"triggerd\" is not a mode (did you mean \"triggered\"?); it can be: \"scroll\", \"sweep\", \"triggered\"",
         },
         .{
             .text = "mode = \"sweeep\"\n[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]",
-            .refused = "line 1: mode = \"sweeep\" is not a mode; did you mean \"sweep\"?; it can be: \"scroll\", \"sweep\", \"triggered\"",
+            .refused = "line 1: mode = \"sweeep\" is not a mode (did you mean \"sweep\"?); it can be: \"scroll\", \"sweep\", \"triggered\"",
         },
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = \"left half\"",
@@ -4605,4 +4626,20 @@ test "panels of the config that do not fit what is connected do not stop dimna: 
     try testing.expectEqualStrings("the [[panel]] tables: panel 7: no such", panelRefusal(&buf, args.doc, "panel 7: no such"));
     // What was said is in this start's report, for the notice: the first of them.
     try testing.expect(dimna.config_report.report.count >= 1);
+}
+
+test "configNotice: the first mistake on one line, what is done about it on the other" {
+    const report_mod = dimna.config_report;
+    var r: report_mod.Report = .{ .path = "/home/x/.config/dimna/config.toml" };
+    try testing.expectEqual(0, configNotice(&r).line1().len);
+    var none = configNotice(&r);
+    try testing.expect(!none.shown(1));
+    r.warn("line 7: [[panel]] table 1 has no key 'scael' (it is given 400) (did you mean 'scale'?)" ++ report_mod.then ++ "The line is ignored: that setting is NOT in force", .{});
+    var one = configNotice(&r);
+    try testing.expectEqualStrings("config.toml: line 7: [[panel]] table 1 has no key 'scael' (it is given 400) (did you mean 'scale'?)", one.line1());
+    try testing.expectEqualStrings("The line is ignored: that setting is NOT in force", one.line2());
+    try testing.expect(one.shown(1) and one.shown(19 * std.time.ns_per_s) and !one.shown(21 * std.time.ns_per_s));
+    r.warn("another", .{});
+    r.warn("and another", .{});
+    try testing.expectEqualStrings("(+2 more on the terminal) The line is ignored: that setting is NOT in force", configNotice(&r).line2());
 }

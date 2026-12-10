@@ -317,7 +317,7 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
                 var hint_buf: [300]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&hint_buf);
                 report_mod.suggest(&w, e.table, &table_names, '\'');
-                report.warn("line {d}: there is no table '{s}' (the table above this line){s}. Everything in it is ignored: none of it is in force", .{ e.line, e.table, w.buffered() });
+                report.warn("line {d}: there is no table '{s}' (the table above this line){s}" ++ report_mod.then ++ "Everything in it is ignored: none of it is in force", .{ e.line, e.table, w.buffered() });
             }
             continue;
         }
@@ -352,7 +352,7 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             const n = e.value.number;
             if (n >= 0 and n <= audio_out.max_period and n == @floor(n) and audio_out.validPeriod(@intFromFloat(n))) {
                 a.audio_period = @intFromFloat(n);
-            } else report.warn("line {d}: audio_period = {d} is not a power of two from 16 to 1024 frames (16, 32, 64, 128, 256, 512, 1024). The line is ignored: the period stays {d}", .{ e.line, n, a.audio_period });
+            } else report.warn("line {d}: audio_period = {d} is not a power of two from 16 to 1024 frames (16, 32, 64, 128, 256, 512, 1024)" ++ report_mod.then ++ "The line is ignored: the period stays {d}", .{ e.line, n, a.audio_period });
         } else if (std.mem.eql(u8, e.key, "volume_db") and e.value == .number) {
             a.volume_db = std.math.clamp(e.value.number, -60, 12);
             if (a.volume_db != e.value.number) report.warn("line {d}: volume_db = {d} is not from -60 to 12 dB: {d} is used", .{ e.line, e.value.number, a.volume_db });
@@ -390,14 +390,14 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
                 if (w.buffered().len == 0) {
                     if (report_mod.closest(e.key, &panel_key_names)) |name| w.print("; '{s}' is a key of a [[panel]] table: it goes under a [[panel]] line", .{name}) catch {};
                 }
-                report.warn("line {d}: there is no key '{s}' (it is given {s}) outside the tables{s}. The line is ignored: that setting is NOT in force", .{ e.line, e.key, value, w.buffered() });
+                report.warn("line {d}: there is no key '{s}' (it is given {s}) outside the tables{s}" ++ report_mod.then ++ "The line is ignored: that setting is NOT in force", .{ e.line, e.key, value, w.buffered() });
                 continue;
             };
             if (key.kind != report_mod.Kind.of(e.value)) {
-                report.warn("line {d}: {s} = {s}: {s} takes {s}, and this is {s}. The line is ignored: that setting is NOT in force", .{
+                report.warn("line {d}: {s} = {s}: {s} takes {s}, and this is {s}" ++ report_mod.then ++ "The line is ignored: that setting is NOT in force", .{
                     e.line, e.key, value, e.key, key.kind.name(), report_mod.Kind.of(e.value).name(),
                 });
-            } else report.warn("line {d}: {s} = {s} is not from {d} to {d}. The line is ignored: that setting is NOT in force", .{ e.line, e.key, value, key.min orelse 0, key.max orelse 0 });
+            } else report.warn("line {d}: {s} = {s} is not from {d} to {d}" ++ report_mod.then ++ "The line is ignored: that setting is NOT in force", .{ e.line, e.key, value, key.min orelse 0, key.max orelse 0 });
         }
     }
     _ = report_mod.checkTable(report, doc, "panel", "[[panel]]", true, &dimna.panels.config_keys, &dimna.panels.retired_keys);
@@ -420,7 +420,7 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     const settings_before = a.settings;
     dimna.board_config.read(doc, &a.settings, &board_diag) catch {
         a.settings = settings_before;
-        report_mod.report.warn("{s}. The [board] table is not used at all: the board runs with dimna's defaults ({d} Hz, {d} to {d} Hz), unless the command line says otherwise", .{
+        report_mod.report.warn("{s}" ++ report_mod.then ++ "The [board] table is not used at all: the board runs with dimna's defaults ({d} Hz, {d} to {d} Hz), unless the command line says otherwise", .{
             board_diag.message(), a.settings.sample_rate, a.settings.lower_bandwidth, a.settings.upper_bandwidth,
         });
     };
@@ -431,7 +431,7 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     };
     var probe_diag: dimna.probe.Diagnostics = .{};
     a.probes = dimna.probe.read(doc, &probe_diag) catch blk: {
-        report_mod.report.warn("{s}. The [[probe]] tables are not used at all: a recording will not say which channels belong together", .{probe_diag.message()});
+        report_mod.report.warn("{s}" ++ report_mod.then ++ "The [[probe]] tables are not used at all: a recording will not say which channels belong together", .{probe_diag.message()});
         break :blk .{};
     };
     var i: usize = 1;
@@ -833,11 +833,11 @@ test "what is wrong in the config is said with its line, key and value, and what
         // A key of [[panel]] that there is no such thing as: until now not said at all.
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nscael = 400",
-            .says = "line 4: [[panel]] table 1 has no key 'scael' (it is given 400); did you mean 'scale'?" ++ ignored,
+            .says = "line 4: [[panel]] table 1 has no key 'scael' (it is given 400) (did you mean 'scale'?)" ++ ignored,
         },
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\n[[panel]]\nsource = \"B1\"\nrect = [0, 0, 1, 1]\ntriger_channel = 3",
-            .says = "line 7: [[panel]] table 2 has no key 'triger_channel' (it is given 3); did you mean 'trigger_channel'?" ++ ignored,
+            .says = "line 7: [[panel]] table 2 has no key 'triger_channel' (it is given 3) (did you mean 'trigger_channel'?)" ++ ignored,
         },
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\ncolour = \"red\"",
@@ -858,7 +858,7 @@ test "what is wrong in the config is said with its line, key and value, and what
             .says = "line 4: [[panel]] table 1: span_s = 300 is not from 0.05 to 30: the nearest of those is used",
         },
         // Outside the tables.
-        .{ .text = "tiles = true\nfont_pt = 14", .says = "line 2: there is no key 'font_pt' (it is given 14) outside the tables; did you mean 'font_px'?" ++ ignored },
+        .{ .text = "tiles = true\nfont_pt = 14", .says = "line 2: there is no key 'font_pt' (it is given 14) outside the tables (did you mean 'font_px'?)" ++ ignored },
         .{ .text = "font_px = \"14\"", .says = "line 1: font_px = \"14\": font_px takes a number, and this is a text in quotes" ++ ignored },
         .{ .text = "font_px = 140", .says = "line 1: font_px = 140 is not from 6 to 64" ++ ignored },
         .{ .text = "tearing = \"yes\"", .says = "line 1: tearing = \"yes\": tearing takes true or false, and this is a text in quotes" ++ ignored },
@@ -868,15 +868,15 @@ test "what is wrong in the config is said with its line, key and value, and what
         // A table that there is no such thing as: once, with the one that may be meant.
         .{
             .text = "[[panels]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]",
-            .says = "line 2: there is no table 'panels' (the table above this line); did you mean 'panel'?; it can be: 'panel', 'board', 'ttl', 'probe', 'notes', 'ced1401', 'ced1401.channel', 'ced1401.test_pulse'. Everything in it is ignored: none of it is in force",
+            .says = "line 2: there is no table 'panels' (the table above this line) (did you mean 'panel'?); it can be: 'panel', 'board', 'ttl', 'probe', 'notes', 'ced1401', 'ced1401.channel', 'ced1401.test_pulse'. Everything in it is ignored: none of it is in force",
         },
         // The tables nothing else reads key by key.
-        .{ .text = "[ttl]\nline9 = \"x\"", .says = "line 2: [ttl] has no key 'line9' (it is given \"x\"); did you mean 'line1'?; it can be: 'line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8'" ++ ignored },
+        .{ .text = "[ttl]\nline9 = \"x\"", .says = "line 2: [ttl] has no key 'line9' (it is given \"x\") (did you mean 'line1'?); it can be: 'line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8'" ++ ignored },
         .{ .text = "[notes]\npreset1 = 4", .says = "line 2: [notes]: preset1 = 4: preset1 takes a text in quotes, and this is a number" ++ ignored },
         // The board's table: none of it, not the part before the mistake.
         .{
             .text = "[board]\nlower_hz = 300\nsample_rat = 20000",
-            .says = "line 3: [board] has no key 'sample_rat' (it is given 20000); did you mean 'sample_rate'?; it can be: 'sample_rate', 'lower_hz', 'upper_hz', 'dsp', 'dsp_cutoff_hz', 'aux', 'adc', 'leds', 'half_channels'. The [board] table is not used at all: the board runs with dimna's defaults (30000 Hz, 1 to 7500 Hz), unless the command line says otherwise",
+            .says = "line 3: [board] has no key 'sample_rat' (it is given 20000) (did you mean 'sample_rate'?); it can be: 'sample_rate', 'lower_hz', 'upper_hz', 'dsp', 'dsp_cutoff_hz', 'aux', 'adc', 'leds', 'half_channels'. The [board] table is not used at all: the board runs with dimna's defaults (30000 Hz, 1 to 7500 Hz), unless the command line says otherwise",
         },
         .{
             .text = "[board]\nsample_rate = \"20000\"",
