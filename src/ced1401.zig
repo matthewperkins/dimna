@@ -959,6 +959,18 @@ pub const Ced1401 = struct {
         if (first) |e| return e;
     }
 
+    /// Stops the waveform alone (`MEMDAC,K;`) and returns DAC 0 to 0 V; sampling goes on.
+    /// Both are tried; the first error is returned.
+    pub fn stopWaveform(self: *Ced1401) Error!void {
+        var first: ?Error = null;
+        for ([_][]const u8{ "MEMDAC,K;", "DAC,0,0,2;" }) |text| {
+            self.send(text) catch |e| {
+                if (first == null) first = e;
+            };
+        }
+        if (first) |e| return e;
+    }
+
     /// Samples `n` frames into 1401 memory with `ADCMEM`, waits, and fetches them into
     /// `out` (`n * channels.len` values, frame after frame). `n` must be even (the manual:
     /// error 253,1). `command_file` is `ADCMEM`'s command file, as for `load`.

@@ -387,6 +387,17 @@ pub const FakeCed = struct {
         return @intFromFloat(std.math.clamp(counts, -32768, 32767));
     }
 
+    /// Another cell on the headstage, from now: `rs` megohms into `rm` megohms and `cm` pF
+    /// (`rs` or `cm` 0: a resistor of `rm`), with `noise` pA rms. Nothing without `loopback`.
+    pub fn setCell(self: *FakeCed, rs: f64, rm: f64, cm: f64, noise: f64) void {
+        const l = &(self.loopback orelse return);
+        l.rs_mohm = rs;
+        l.rm_mohm = rm;
+        l.cm_pf = cm;
+        l.noise_pa = noise;
+        if (self.playing) |p| self.settle(&p);
+    }
+
     pub fn transport(self: *FakeCed) ced.Transport {
         return .{ .fake = self };
     }

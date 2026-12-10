@@ -37,6 +37,8 @@ pub const Command = union(enum) {
     live: LiveCommand,
     /// Amplifier bandwidth, DSP high-pass, fast settle: reprogrammed without a gap.
     amp: Board.AmpSettings,
+    /// A 1401's test pulse: off without a gap; on with sampling started again.
+    pulse: types.PulseCommand,
 };
 
 pub const Change = enum {
@@ -316,6 +318,26 @@ pub const Acquisition = struct {
                 );
                 break :blk true;
             },
+            .pulse => |p| blk: {
+                const done = self.source.pulse(p) catch |e| {
+                    self.noteFailure(.output, e);
+                    ev = .init(
+                        at(next_sample, t0.nanoseconds, std.Io.Clock.awake.now(self.io).nanoseconds, rate),
+                        "test_pulse_failed",
+                        "{s} {t}",
+                        .{ if (p.on) "on" else "off", e },
+                    );
+                    break :blk false;
+                };
+                const now_sample = at(next_sample, t0.nanoseconds, std.Io.Clock.awake.now(self.io).nanoseconds, rate);
+                ev = if (!done.on)
+                    .init(now_sample, "test_pulse", "off", .{})
+                else if (done.restarted_at) |first|
+                    .init(first, "test_pulse", "on amplitude_mv={d:.4} dac_mv={d:.3} period_samples={d} sampling_restarted gap_samples={d}", .{ done.amplitude_mv, done.dac_mv, done.period_samples, done.gap_samples })
+                else
+                    .init(now_sample, "test_pulse", "on amplitude_mv={d:.4} dac_mv={d:.3} period_samples={d} unchanged", .{ done.amplitude_mv, done.dac_mv, done.period_samples });
+                break :blk true;
+            },
             .live => |l| blk: {
                 const ok = if (self.source.live(l)) true else |e| fail: {
                     self.noteFailure(.output, e);
@@ -535,6 +557,7 @@ test "every field of Settings is in a class, and a live or amplifier change send
             while (acq.commands.pop()) |cmd| switch (cmd) {
                 .amp => |amp| _ = try acq.source.setAmpLive(amp, 0),
                 .live => |l| try acq.source.live(l),
+                .pulse => unreachable,
             };
             if (!std.meta.eql(sim.settings, b)) {
                 std.debug.print("Settings.{s}: class {t}, but the commands sent ({d}) do not give the source the new value\n", .{ name, class, acq.submitted });

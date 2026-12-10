@@ -233,6 +233,28 @@ test "a source that names its ADC channels: the names, and none beyond them" {
     try std.testing.expectEqualStrings("ch 33", board.channelName(&buf, 32));
 }
 
+/// A 1401's test pulse, changed while acquiring (`ced_source.CedSource.setPulse`).
+pub const PulseCommand = struct {
+    /// Off: the waveform is stopped and DAC 0 set to 0 V; sampling goes on.
+    on: bool,
+    /// The step in mV at the cell, and one period (the step for its first half) in ms.
+    amplitude_mv: f64 = 0,
+    period_ms: f64 = 0,
+};
+
+/// What a `PulseCommand` did.
+pub const PulseApplied = struct {
+    on: bool,
+    /// The step as the DAC's nearest value gives it, at the cell and at the DAC.
+    amplitude_mv: f64 = 0,
+    dac_mv: f64 = 0,
+    period_samples: usize = 0,
+    /// Sampling was started again with the pulse: the first sample of the new start, and
+    /// how many sample numbers were passed over for the time nothing was sampled.
+    restarted_at: ?i64 = null,
+    gap_samples: i64 = 0,
+};
+
 /// Commands that may be applied while acquiring (executed by the acquisition thread).
 pub const LiveCommand = union(enum) {
     set_ttl_out: u16,

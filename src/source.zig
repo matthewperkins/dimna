@@ -52,6 +52,13 @@ pub const Source = union(enum) {
             .ced => return error.Unsupported,
         }
     }
+    /// A 1401's test pulse, off or on (see `CedSource.setPulse`).
+    pub fn pulse(self: Source, cmd: types.PulseCommand) !types.PulseApplied {
+        return switch (self) {
+            .ced => |c| try c.setPulse(cmd),
+            else => error.Unsupported,
+        };
+    }
     /// Gap-free amplifier change. The simulator keeps it in its settings, as the board does,
     /// and reports what was asked for.
     pub fn setAmpLive(self: Source, a: Board.AmpSettings, now_ns: i96) !Board.AmpActual {

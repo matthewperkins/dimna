@@ -169,8 +169,15 @@ pub const CedSource = struct {
     outputs_live: bool = false,
     /// Which of ADCMEM, MEMDAC and DIGTIM this program loaded into the 1401.
     loaded_now: [3]bool = @splat(false),
+    /// The waveform is playing (set and read on the thread that reads blocks).
+    pulse_playing: bool = false,
+    /// When frames were last fetched: about when the newest of them was sampled.
+    last_fetch_ns: i128 = 0,
     /// The fake's model cell (megohms, megohms, pF, pA rms), for `--sim ced --test-pulse`.
     fake_cell: [4]f64 = .{ 10, 505, 34, 10 },
+    /// What is on the fake's headstage (any thread may set it; `--sim ced` only).
+    fake_stage: std.atomic.Value(Stage) = .init(.cell),
+    fake_applied: [4]f64 = @splat(-1),
     /// For testing the load: the fake starts without `ADCMEM`.
     fake_unloaded: bool = false,
     /// For testing the overrun: at this second of signal, wait `stall_s` before the next
@@ -401,6 +408,7 @@ pub const CedSource = struct {
                 .dac_limit_mv = self.config.dac_limit_mv,
                 .current = self.adc[self.current_index].name,
                 .command = self.adc[self.command_index].name,
+                .playing = self.pulse_playing,
             } else null,
         };
     }
@@ -430,6 +438,108 @@ pub const CedSource = struct {
         };
     }
 
+    /// What the simulated headstage has on it: `fake_cell`; a pipette in the bath (5
+    /// megohms); a seal (2 gigohms, nothing to fit); or all three in turn: the bath for
+    /// 8 s, a seal forming over 16 s, and the cell from 34 s.
+    pub const Stage = enum(u8) { cell, bath, seal, tour };
+
+    fn stageCell(self: *const CedSource, stage: Stage) [4]f64 {
+        return switch (stage) {
+            .cell => self.fake_cell,
+            .bath => .{ 0, 5, 0, 8 },
+            .seal => .{ 0, 2000, 0, 0.6 },
+            .tour => {
+                // In steps of a tenth of a second.
+                const t = @floor(@as(f64, @floatFromInt(self.next_sample)) / self.divider.rate * 10) / 10;
+                if (t < 8) return self.stageCell(.bath);
+                if (t >= 34) return self.fake_cell;
+                const f = @min(1.0, (t - 8) / 16);
+                return .{ 0, 5 * std.math.pow(f64, 400, f), 0, 8 * std.math.pow(f64, 0.6 / 8.0, f) };
+            },
+        };
+    }
+
+    fn applyFakeCell(self: *CedSource) void {
+        if (self.backend != .fake or self.fake.loopback == null) return;
+        const c = self.stageCell(self.fake_stage.load(.monotonic));
+        if (std.mem.eql(f64, &c, &self.fake_applied)) return;
+        self.fake_applied = c;
+        self.fake.setCell(c[0], c[1], c[2], c[3]);
+    }
+
+    /// The test pulse, changed while sampling. Call it on the thread that reads blocks,
+    /// between blocks.
+    ///
+    /// Off: the waveform is stopped (`MEMDAC,K;`) and DAC 0 set to 0 V. Sampling goes on
+    /// without a gap. Done whether or not the pulse is thought to be playing.
+    ///
+    /// On: the 1401 cannot start a waveform on a tick of sampling that is already under
+    /// way (both wait for one event to begin together), so everything is stopped and
+    /// started again as at `start`, with the new amplitude and period. Samples are not
+    /// taken meanwhile (some tens of ms): the numbers of the samples that follow are moved
+    /// on by that time, as the host's clock measured it (to a few ms), so the recorder
+    /// marks a gap there. A pulse that is playing with these very values is left alone.
+    /// Beyond the DAC's limit, or with a period the 1401 cannot play: refused, and
+    /// nothing is changed.
+    pub fn setPulse(self: *CedSource, cmd: types.PulseCommand) Error!types.PulseApplied {
+        if (!self.test_pulse_on) return error.Unsupported;
+        if (self.stream == null) return error.NotRunning;
+        const p = &self.config.test_pulse.?;
+        if (!cmd.on) {
+            self.pulse_playing = false;
+            try self.ced.stopWaveform();
+            return .{ .on = false };
+        }
+        const points_f = @round(cmd.period_ms / 1000 * self.divider.rate);
+        if (!(points_f >= 64 and points_f <= ced1401.max_wave_samples)) return error.BadTestPulse;
+        const points: usize = @intFromFloat(points_f);
+        if (points % 2 != 0) return error.BadTestPulse;
+        const v = try self.ced.dacValue(cmd.amplitude_mv / p.command_mv_per_v * 1000);
+        const dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
+        var done: types.PulseApplied = .{ .on = true, .amplitude_mv = dac_mv / 1000 * p.command_mv_per_v, .dac_mv = dac_mv, .period_samples = points };
+        if (self.pulse_playing and points == self.wave_len and v == self.wave[0]) return done;
+
+        // From here an error leaves nothing sampling: the next `readBlock` says so.
+        errdefer self.stop() catch {};
+        if (self.stream) |*s| s.running = false;
+        self.stream = null;
+        self.pulse_playing = false;
+        try self.ced.stopOutputs();
+        if (points != self.wave_len) {
+            var meter = try testpulse.Meter.init(self.gpa, .{
+                .settings = self.meter.?.settings,
+                .period = points,
+                .average = self.meter.?.average,
+                .channels = self.nch,
+                .current_index = self.current_index,
+                .command_index = self.command_index,
+            });
+            std.mem.swap(testpulse.Meter, &meter, &self.meter.?);
+            meter.deinit(self.gpa);
+        } else self.meter.?.reset();
+        self.wave_len = points;
+        self.pulse_dac_mv = dac_mv;
+        for (self.wave[0..points], 0..) |*w, i| w.* = if (i < points / 2) v else 0;
+        self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..points], .{
+            .buffer_s = self.config.buffer_s,
+            .clock = self.config.clock,
+        });
+        const now = self.clock.now();
+        // What was fetched and not yet given out is dropped with what was never fetched.
+        const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
+        const since: i64 = @intFromFloat(@round(@as(f64, @floatFromInt(@max(0, now - self.last_fetch_ns))) * 1e-9 * self.divider.rate));
+        const first = fetched + @max(1, since);
+        done.gap_samples = first - self.next_sample;
+        done.restarted_at = first;
+        self.next_sample = first;
+        self.staged_head = 0;
+        self.staged_len = 0;
+        self.pulse_playing = true;
+        self.last_poll_ns = now;
+        self.last_fetch_ns = now;
+        return done;
+    }
+
     /// Starts sampling. Frames are numbered from 0 again.
     pub fn start(self: *CedSource, health: *Health) Error!void {
         health.reset();
@@ -451,12 +561,15 @@ pub const CedSource = struct {
             .clock = self.config.clock,
         });
         std.debug.assert(self.stream.?.size / 2 <= self.staging.len);
+        self.pulse_playing = self.test_pulse_on;
         self.last_poll_ns = self.clock.now();
+        self.last_fetch_ns = self.last_poll_ns;
     }
 
     /// Stops sampling (`ADCMEM,K;`). Nothing if it is not running.
     /// With a test pulse: the pulse too, the events, and DAC 0 back to 0 V.
     pub fn stop(self: *CedSource) Error!void {
+        self.pulse_playing = false;
         if (self.outputs_live) {
             if (self.stream) |*s| s.running = false;
             self.stream = null;
@@ -514,6 +627,7 @@ pub const CedSource = struct {
         // With nothing for this long, something is wrong with the 1401 or its clock.
         const patience_ns: i128 = @intFromFloat(@max(1.0, 4.0 / self.divider.rate) * std.time.ns_per_s);
         const waiting_since = self.clock.now();
+        self.applyFakeCell();
         while (self.staged_head == self.staged_len) {
             if (self.stall_at_s) |at| if (@as(f64, @floatFromInt(self.next_sample)) / self.divider.rate >= at) {
                 self.stall_at_s = null;
@@ -527,6 +641,7 @@ pub const CedSource = struct {
             self.staged_head = 0;
             self.staged_len = got;
             if (got > 0) {
+                self.last_fetch_ns = self.last_poll_ns;
                 self.fetches += 1;
                 self.largest_fetch = @max(self.largest_fetch, got);
             } else if (self.clock.now() - waiting_since > patience_ns) {
@@ -852,4 +967,107 @@ test "a test pulse beyond the limit, or with none set, never reaches the 1401" {
         try testing.expectEqual(0, rig.source.fake.memdac_starts);
         try testing.expectEqual(0, rig.source.fake.dac_peak);
     }
+}
+
+test "the test pulse off and on while sampling: off without a gap, on with sampling started again and the gap numbered" {
+    var rig: PulseRig = .{};
+    try rig.init(300);
+    defer rig.source.close();
+    const src = &rig.source;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try src.start(&rig.health);
+    var next: i64 = 0;
+    while (next < 4000) {
+        try src.readBlock(&blk);
+        try testing.expectEqual(next, blk.first_sample);
+        next += @intCast(blk.len);
+    }
+    // Off: the DAC at 0 from now, and the samples go on, numbered without a break.
+    try testing.expect(!(try src.setPulse(.{ .on = false })).on);
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+    try testing.expect(src.fake.playing == null or src.fake.playing.?.killed_ns != null);
+    const off_from = next;
+    while (next < off_from + 4000) {
+        try src.readBlock(&blk);
+        try testing.expectEqual(next, blk.first_sample);
+        // Whatever was sampled before the stop was fetched within 400 frames; then 0.
+        if (blk.first_sample > off_from + 400) for (0..blk.len) |i| try testing.expectEqual(0, blk.data[2 * i + 1]);
+        next += @intCast(blk.len);
+    }
+    // Off again changes nothing and is not an error.
+    _ = try src.setPulse(.{ .on = false });
+
+    // Beyond the limit (7 mV is 350 mV at the DAC), or a period the 1401 cannot play:
+    // refused, and sampling goes on as it was.
+    try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 7, .period_ms = 20 }));
+    try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 2 }));
+    try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 900 }));
+    try src.readBlock(&blk);
+    try testing.expectEqual(next, blk.first_sample);
+    next += @intCast(blk.len);
+    const starts = src.fake.memdac_starts;
+
+    // On, with 2 mV and 10 ms: everything started again, together.
+    rig.clock.now_ns += 3 * std.time.ns_per_ms;
+    const on = try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 10 });
+    try testing.expect(on.on);
+    try testing.expectEqual(200, on.period_samples);
+    try testing.expectApproxEqAbs(2.0, on.amplitude_mv, 0.002);
+    try testing.expectEqual(starts + 1, src.fake.memdac_starts);
+    try testing.expectEqualStrings("MEMDAC,I,2,0,400,0,0,CT,2,25", src.fake.lastMemdac());
+    // The numbers go on past the samples not taken: more than those fetched, by about
+    // the time since the last fetch.
+    const first = on.restarted_at.?;
+    try testing.expect(first > next and first < next + 2000);
+    try testing.expectEqual(first - next, on.gap_samples);
+    try src.readBlock(&blk);
+    try testing.expectEqual(first, blk.first_sample);
+    // The new pulse is in step with the new start: its first point is the first frame.
+    const v = src.wave[0];
+    try testing.expectEqual(655, v);
+    var n: usize = 0;
+    var at: i64 = first;
+    while (n < 2000) {
+        for (0..blk.len) |i| {
+            const k: usize = @intCast(blk.first_sample - first + @as(i64, @intCast(i)));
+            try testing.expectEqual(src.wave[k % 200], blk.data[2 * i + 1]);
+        }
+        n += blk.len;
+        at += @intCast(blk.len);
+        try src.readBlock(&blk);
+        try testing.expectEqual(at, blk.first_sample);
+    }
+    // The same values again: left alone.
+    const same = try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 10 });
+    try testing.expect(same.restarted_at == null);
+    try testing.expectEqual(starts + 1, src.fake.memdac_starts);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try src.stop();
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+}
+
+test "the simulated headstage: bath, seal and cell, each measured as it is" {
+    var rig: PulseRig = .{};
+    try rig.init(300);
+    defer rig.source.close();
+    const src = &rig.source;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try src.start(&rig.health);
+    const Want = struct { stage: CedSource.Stage, r: f64, fit: bool };
+    for ([_]Want{ .{ .stage = .bath, .r = 5, .fit = false }, .{ .stage = .seal, .r = 2000, .fit = false }, .{ .stage = .cell, .r = 515, .fit = true } }) |want| {
+        src.fake_stage.store(want.stage, .monotonic);
+        const from = rig.n;
+        // Two windows: the first may straddle the change.
+        while (rig.n < from + 2) try src.readBlock(&blk);
+        const r = rig.windows[rig.n - 1];
+        try testing.expect(r.ok);
+        try testing.expectEqual(want.fit, r.fit_ok);
+        try testing.expectApproxEqRel(want.r, r.resistance_mohm, 0.15);
+        rig.n = 0;
+    }
+    // The tour starts in the bath.
+    try testing.expectEqual([4]f64{ 0, 5, 0, 8 }, src.stageCell(.tour));
+    try src.stop();
 }

@@ -139,6 +139,9 @@ pub const Info = struct {
             /// The names of the channels that carry the current and the command.
             current: []const u8,
             command: []const u8,
+            /// It was playing when the recording began. Later changes are lines of
+            /// events.tsv (`test_pulse`).
+            playing: bool = true,
         };
     };
 
@@ -994,11 +997,14 @@ fn writeCed1401(w: *Io.Writer, l: *const types.Layout, ced: *const Info.Ced1401)
     if (ced.test_pulse) |p| {
         try w.print(
             \\
-            \\# A test pulse played on DAC 0 for the whole recording: a square step for the first
-            \\# half of every period, the first at sample 0 (on the command channel it shows
-            \\# within a few samples of that).
+            \\# A test pulse on DAC 0: a square step for the first half of every period. The
+            \\# pulse and the sampling were started on one tick of the 1401's clock, so every
+            \\# period is the same number of samples; where the steps are is on the command
+            \\# channel. Switched off or changed during the recording: `test_pulse` lines of
+            \\# events.tsv (switching it on starts sampling again: a gap).
             \\[ced1401.test_pulse]
             \\dac = 0
+            \\playing_at_start = {}
             \\amplitude_mv = {f}
             \\dac_mv = {f}
             \\period_samples = {d}
@@ -1006,7 +1012,7 @@ fn writeCed1401(w: *Io.Writer, l: *const types.Layout, ced: *const Info.Ced1401)
             \\command_mv_per_v = {f}
             \\dac_limit_mv = {d}
             \\
-        , .{ fmtFloat(@round(p.amplitude_mv * 1e6) / 1e6), fmtFloat(@round(p.dac_mv * 1e6) / 1e6), p.period_samples, fmtFloat(@round(@as(f64, @floatFromInt(p.period_samples)) / l.sample_rate * 1e9) / 1e9), fmtFloat(p.command_mv_per_v), p.dac_limit_mv });
+        , .{ p.playing, fmtFloat(@round(p.amplitude_mv * 1e6) / 1e6), fmtFloat(@round(p.dac_mv * 1e6) / 1e6), p.period_samples, fmtFloat(@round(@as(f64, @floatFromInt(p.period_samples)) / l.sample_rate * 1e9) / 1e9), fmtFloat(p.command_mv_per_v), p.dac_limit_mv });
         try w.writeAll("current = ");
         try tomlStr(w, p.current);
         try w.writeAll("\ncommand = ");
