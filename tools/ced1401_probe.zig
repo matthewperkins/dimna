@@ -28,10 +28,12 @@
 //!                            Sends nothing but that `look`. NEVER RUN: written for a 1401
 //!                            left in state 2 (waiting to send a block), and not tried.
 //!
-//! Run on a Power1401 on 2026-12-09, once: steps 1 to 3 passed. Step 4c, then one TOHOST of
-//! 4 400 000 bytes, failed: the 1401 asked for 205 696 bytes and sent more, the read
-//! overflowed, and the 1401 stayed in state 2. `Ced1401.tohost` has asked for pieces of
-//! 40 000 bytes since; steps 4c and 5 have not run on a 1401 in that form.
+//! Run on a Power1401 (serial 0267). 2026-12-09: steps 1 to 3 passed; step 4c, then one
+//! TOHOST of 4 400 000 bytes, failed: the 1401 asked for 205 696 bytes and sent more, the
+//! read overflowed, and the 1401 stayed in state 2 until it was switched off and on.
+//! `Ced1401.tohost` has asked for pieces of 40 000 bytes since. 2026-12-10, run in full by
+//! the owner's side: the 4.4 MB sweep arrived in pieces of 40 000 bytes, and the stalled
+//! reader got Overrun with sampling stopped. `drain` has still never been run.
 
 const std = @import("std");
 const dimna = @import("dimna");
