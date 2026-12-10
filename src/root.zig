@@ -17,6 +17,7 @@ pub const disk = @import("disk.zig");
 pub const probe = @import("probe.zig");
 pub const events = @import("events.zig");
 pub const toml = @import("toml.zig");
+pub const config_report = @import("config_report.zig");
 pub const panels = @import("panels.zig");
 pub const dsp = @import("dsp.zig");
 pub const feed = @import("feed.zig");
