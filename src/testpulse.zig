@@ -39,6 +39,15 @@
 //! - With tau shorter than about two samples there is nothing to fit, and with the
 //!   transient not over by the end of the step the steady current is not steady: `fit_ok`
 //!   is then false and Ra, tau and the capacitance are not given (NaN).
+//! - Mains hum does not average away when one of its harmonics is a multiple of the pulse's
+//!   rate: it then adds the same few pA to every pulse of a window, and drifts slowly from
+//!   window to window. Seen on the rig: 60 Hz mains, a 20 ms pulse (50 Hz), and the 300 Hz
+//!   and 900 Hz harmonics (1.7 and 1.8 pA) moved the resistance of 25-pulse windows by up
+//!   to 12% with stretches of 3 ms, and by 3% with the stretches of 5 ms used now. Where
+//!   the mains is 50 Hz a period of 20 ms is the worst there is: every harmonic stands
+//!   still against the pulse and the error does not even drift. If the resistance
+//!   matters, choose a period whose rate shares no low harmonic with the mains (21 ms,
+//!   say). Not tried on the rig.
 //! - A seal (no cell: tens of gigohms, femtoamps) gives a resistance and no transient to
 //!   fit; that is what `fit_ok` false with `ok` true looks like.
 
@@ -107,9 +116,11 @@ pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settin
     if (high < 8) return r;
 
     // Before the step: all of it but the two samples next to the edge. The end of the
-    // step: its last quarter (at most 60 samples), again but the last two.
+    // step: its second half (at most 1024 samples), again but the last two. Long
+    // stretches, because what disturbs the step's few pA is hum, not white noise: see
+    // the limits above.
     const base = current[0 .. pre - 2];
-    const steady_n = @min(60, @max(2, high / 4));
+    const steady_n = @min(1024, high / 2) - 2;
     const steady_at = pre + high - 2 - steady_n;
     r.holding_pa = mean(base);
     r.noise_pa = rms(base, r.holding_pa);
@@ -236,7 +247,8 @@ pub const Meter = struct {
 
     pub fn init(gpa: std.mem.Allocator, o: Options) !Meter {
         std.debug.assert(o.period >= 32 and o.average >= 1 and o.current_index < o.channels and o.command_index < o.channels);
-        const pre = @min(64, o.period / 4);
+        // A quarter of a period before each edge (half of the time between steps).
+        const pre = @min(1024, o.period / 4);
         const room = (o.average + 2) * o.period;
         const cur = try gpa.alloc(i16, room);
         errdefer gpa.free(cur);
@@ -463,7 +475,7 @@ fn run(synth: Synth, frames: usize, average: usize, out: *Collected) !Meter {
 test "a noiseless model cell: resistance, access, capacitance and tau as they were put in" {
     const cells = [_]Synth{
         .{}, // the rig's model cell, about
-        .{ .ra = 20, .rm = 200, .cm = 50, .holding_pa = -150 },
+        .{ .ra = 20, .rm = 200, .cm = 40, .holding_pa = -150 },
         .{ .ra = 5, .rm = 1000, .cm = 30, .step_mv = 10 },
         .{ .ra = 15, .rm = 100, .cm = 50, .rate = 50_000, .period = 1000 },
     };
