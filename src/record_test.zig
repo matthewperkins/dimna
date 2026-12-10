@@ -1059,3 +1059,133 @@ test "recorder: meta.toml has the groups and the probe when one is named, and ne
             return failure("meta.toml speaks of groups although no probe was named:\n{s}", .{rec.meta});
     }
 }
+
+test "recorder: a 1401's recording: its channels by name, in volts, with what they carry; no board tables" {
+    const gpa = testing.allocator;
+    const tmp = try TmpRoot.init("ced1401");
+    defer tmp.deinit();
+    // Three inputs, not in order, at a rate that is not a whole number (1 MHz / 33 / 3),
+    // in blocks of 64.
+    const channels = [_]types.AdcChannel{
+        .{ .input = 0, .name = "Im1", .signal = "MultiClamp ch1 membrane current", .signal_units = "pA", .signal_per_volt = 2000 },
+        .{ .input = 5, .name = "Vcmd1", .signal_units = "mV", .signal_per_volt = 20 },
+        .{ .input = 2, .name = "spare \"2\"" },
+    };
+    const n = channels.len;
+    const block = 64;
+    const ced_rate = 1_000_000.0 / 33.0 / 3.0;
+    var ring = try BlockRing.init(gpa, ring_slots, n, block);
+    defer ring.deinit(gpa);
+    const r = try Recorder.create(gpa, testing.io, &ring, tmp.path(), .{
+        .layout = .{
+            .sample_rate = ced_rate,
+            .hw_clock_hz = ced_rate,
+            .source_kind = .ced1401,
+            .adc_v_per_bit = 5.0 / 32768.0,
+            .num_adc = n,
+            .adc_channels = &channels,
+        },
+        .board_kind = "ced-power1401",
+        .ced1401 = .{ .model = "Power1401", .serial = "0267", .monitor = "35", .adc_range_mv = 5000, .clock = "C", .clock_pre = 3, .clock_cnt = 11 },
+    });
+    const path = try dupePath(gpa, r);
+    defer gpa.free(path);
+    try r.start();
+    const blocks = 100;
+    for (0..blocks) |k| {
+        const t0 = Io.Clock.awake.now(testing.io);
+        const b = while (true) {
+            if (ring.writeSlot()) |b| break b;
+            if (t0.untilNow(testing.io, .awake).toMilliseconds() > wait_limit_ms) return error.ProducerHeldUp;
+            try testing.io.sleep(.fromMicroseconds(100), .awake);
+        };
+        b.first_sample = @intCast(k * block);
+        b.len = block;
+        for (0..block) |i| {
+            const sample: i64 = @intCast(k * block + i);
+            for (0..n) |ch| b.data[i * n + ch] = sampleValue(sample, ch);
+            // A 1401 has no clock of its own to report and no digital inputs read: the
+            // sample's number, and no line high.
+            b.hw_time[i] = @intCast(sample);
+            b.ttl[i] = 0;
+        }
+        b.acquired_ns = Io.Clock.awake.now(testing.io).nanoseconds;
+        ring.commit();
+    }
+    try caughtUp(r);
+    const sum = try stop(r);
+    try testing.expectEqual(blocks * block, sum.samples);
+    try testing.expectEqual(0, sum.gaps);
+
+    var rec = try Recording.load(gpa, path);
+    defer rec.deinit();
+    // Every value, in the order of the channels.
+    try testing.expectEqual(blocks * block * n * 2, rec.raw.len);
+    for (0..blocks * block) |row| {
+        for (0..n) |ch| {
+            const got = std.mem.readInt(i16, rec.raw[(row * n + ch) * 2 ..][0..2], .little);
+            if (got != sampleValue(@intCast(row), ch)) return failure("sample {d} channel {d} is {d}", .{ row, ch, got });
+        }
+    }
+    var first: i64 = 0;
+    for (rec.index) |ir| {
+        if (ir.first_sample != first or ir.flags != 0 or ir.board_clock != @as(u64, @intCast(first))) return failure("index record at sample {d}: first {d}, flags {d}, clock {d}", .{ first, ir.first_sample, ir.flags, ir.board_clock });
+        first += ir.n_samples;
+    }
+    try testing.expectEqual(blocks * block, first);
+
+    // What a reader needs, as ced_record.py of the prototype writes it.
+    const wanted = [_][]const u8{
+        "\nsample_rate = 10101.0101",
+        "\nnum_channels = 3\n",
+        "\nname = [\"Im1\", \"Vcmd1\", \"spare \\\"2\\\"\"]\n",
+        "\nkind = [\"adc\", \"adc\", \"adc\"]\n",
+        "\nunits = [\"V\", \"V\", \"V\"]\n",
+        "\nbit_volts = [0.000152587890625, 0.000152587890625, 0.000152587890625]\n",
+        "\nheadstage = [\"\", \"\", \"\"]\n",
+        "\nadc_input = [0, 5, 2]\n",
+        "\nsignal = [\"MultiClamp ch1 membrane current\", \"\", \"\"]\n",
+        "\nsignal_units = [\"pA\", \"mV\", \"\"]\n",
+        "\nsignal_per_volt = [2000.0, 20.0, 0.0]\n",
+        "\n[board]\nkind = \"ced-power1401\"\n\n[ced1401]\nmodel = \"Power1401\"\nserial = \"0267\"\nmonitor = \"35\"\nadc_range_mv = 5000\nsampling_command = \"ADCMEM\"\nclock = \"C\"\nclock_pre = 3\nclock_cnt = 11\n",
+        "\nchannel_skew_s = 0.000033\n",
+        "\n[final]\n",
+    };
+    for (wanted) |text| {
+        if (std.mem.indexOf(u8, rec.meta, text) == null) return failure("meta.toml lacks:{s}\nin:\n{s}", .{ text, rec.meta });
+    }
+    // Nothing of the Open Ephys board: no amplifier band the recording never had.
+    for ([_][]const u8{ "[settings]", "lower_bandwidth", "gateware", "cable_delay", "board_id", "[[headstage]]", "AUX" }) |text| {
+        if (std.mem.indexOf(u8, rec.meta, text) != null) return failure("meta.toml of a 1401 has '{s}':\n{s}", .{ text, rec.meta });
+    }
+    try testing.expectEqual(blocks * block, (try rec.metaInt("final", "samples")).?);
+}
+
+test "recorder: the board's meta.toml has its tables as before, and none of a 1401's" {
+    const gpa = testing.allocator;
+    const tmp = try TmpRoot.init("board-tables");
+    defer tmp.deinit();
+    var ring = try BlockRing.init(gpa, ring_slots, nch, bs);
+    defer ring.deinit(gpa);
+    const r = try Recorder.create(gpa, testing.io, &ring, tmp.path(), testInfo());
+    const path = try dupePath(gpa, r);
+    defer gpa.free(path);
+    try r.start();
+    try produce(&ring, 0, bs);
+    try caughtUp(r);
+    _ = try stop(r);
+    var rec = try Recording.load(gpa, path);
+    defer rec.deinit();
+    const wanted = [_][]const u8{
+        "\nname = [\"CH1\", \"CH2\", \"CH3\", \"CH4\", \"ADC1\"]\n",
+        "\nbit_volts = [0.195, 0.195, 0.195, 0.195, 0.00015258789]\n",
+        "\nheadstage = [\"A1\", \"A1\", \"A1\", \"A1\", \"\"]\n# AUX values are raw - 32768, i.e. the true voltage minus 1.2255 V (as stock).\n\n[[headstage]]\n",
+        "\n[board]\nkind = \"test\"\ngateware = \"2.0.0\"\nboard_id = 0x100\ncable_delay = [0, 0, 0, 0]\n\n[settings]\nlower_bandwidth_hz = 1.0\nupper_bandwidth_hz = 7500.0\ndsp_enabled = true\ndsp_cutoff_hz = 0.5\nacquire_aux = false\nacquire_adc = false\nfast_settle = false\nleds = false\nusb_block_bytes = 8192\nblock_samples = 32\n\n# What the TTL input lines carry",
+    };
+    for (wanted) |text| {
+        if (std.mem.indexOf(u8, rec.meta, text) == null) return failure("meta.toml lacks:{s}\nin:\n{s}", .{ text, rec.meta });
+    }
+    for ([_][]const u8{ "ced1401", "adc_input", "signal" }) |text| {
+        if (std.mem.indexOf(u8, rec.meta, text) != null) return failure("the board's meta.toml has '{s}':\n{s}", .{ text, rec.meta });
+    }
+}

@@ -362,11 +362,16 @@ pub const Acquisition = struct {
 };
 
 /// Whether blocks of `a` and `b` have the same shape and meaning: rate, board clock,
-/// headstages (slot, chip, channels) and the AUX and ADC channels.
+/// headstages (slot, chip, channels), the AUX and ADC channels, and for a source that names
+/// its ADC channels, the inputs they are and their scale.
 pub fn sameShape(a: types.Layout, b: types.Layout) bool {
     if (a.sample_rate != b.sample_rate or a.hw_clock_hz != b.hw_clock_hz or a.num_headstages != b.num_headstages or
         a.num_electrodes != b.num_electrodes or a.num_aux != b.num_aux or a.num_adc != b.num_adc or
-        a.ttl_lines != b.ttl_lines) return false;
+        a.ttl_lines != b.ttl_lines or a.source_kind != b.source_kind or a.adc_v_per_bit != b.adc_v_per_bit or
+        a.adc_channels.len != b.adc_channels.len) return false;
+    for (a.adc_channels, b.adc_channels) |x, y| {
+        if (x.input != y.input) return false;
+    }
     for (a.headstageSlice(), b.headstageSlice()) |x, y| {
         if (x.slot != y.slot or x.num_channels != y.num_channels or x.first_channel != y.first_channel or
             x.has_bno != y.has_bno or !std.mem.eql(u8, x.chip, y.chip)) return false;

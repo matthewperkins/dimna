@@ -80,10 +80,14 @@ pub const IndexRecord = struct {
 /// What goes into meta.toml besides the counts.
 pub const Info = struct {
     layout: types.Layout,
-    settings: types.Settings,
-    gateware: [4]u32,
-    board_id: u32,
-    cable_delay: [4]i32,
+    /// The Open Ephys board's: written as `[settings]`, and with the three after it as
+    /// `[board]`. Not written for a 1401 (`layout.source_kind`), which has `ced1401`.
+    settings: types.Settings = .{},
+    gateware: [4]u32 = @splat(0),
+    board_id: u32 = 0,
+    cable_delay: [4]i32 = @splat(0),
+    /// A CED 1401's: written as `[ced1401]`. The strings are not copied.
+    ced1401: ?Ced1401 = null,
     board_kind: []const u8 = "Open Ephys acquisition board (ECP5, FT600, ONI)",
     /// build.zig.zon's version, and the commit built ("-dirty" when the tree differed from
     /// it; null, and then not in meta.toml, when the build could not know). See build.zig's
@@ -108,6 +112,20 @@ pub const Info = struct {
     /// The recording this one continues after acquisition was restarted (its folder, its
     /// end and when its last block arrived: from its `Summary`), written to `[start]`.
     continues: ?Continues = null,
+
+    /// What is known of the 1401 a recording was made from.
+    pub const Ced1401 = struct {
+        model: []const u8,
+        serial: []const u8 = "",
+        /// The minor revision of its monitor (`INFO,S,28;`).
+        monitor: []const u8 = "",
+        /// The range of its ADC inputs in mV either way (`GAIN,M,0;`).
+        adc_range_mv: u32,
+        /// The clock the samples were timed by (C 1 MHz, H 4 MHz, T 10 MHz) and its two dividers.
+        clock: []const u8,
+        clock_pre: u32,
+        clock_cnt: u32,
+    };
 
     pub const Continues = struct {
         /// Absolute path of the earlier recording's folder (copied).
@@ -725,7 +743,6 @@ fn tomlStr(w: *Io.Writer, s: []const u8) !void {
 
 fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
     const l = &r.info.layout;
-    const st = &r.info.settings;
     try w.writeAll(
         \\# dimna recording. All binary files are little-endian and append-only.
         \\#   samples.i16     int16 [n_samples][num_channels]; physical value = raw * bit_volts
@@ -757,7 +774,13 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
     var n: usize = 0;
     for (0..l.num_electrodes) |i| try listItem(w, &n, "CH", i + 1);
     for (0..l.num_aux) |i| try listItem(w, &n, "AUX", i + 1);
-    for (0..l.num_adc) |i| try listItem(w, &n, "ADC", i + 1);
+    for (0..l.num_adc) |i| {
+        if (i < l.adc_channels.len) {
+            if (n > 0) try w.writeAll(", ");
+            try tomlStr(w, l.adc_channels[i].name);
+            n += 1;
+        } else try listItem(w, &n, "ADC", i + 1);
+    }
     try w.writeAll("]\nkind = [");
     for (0..l.numChannels()) |i| {
         if (i > 0) try w.writeAll(", ");
@@ -776,7 +799,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
         else if (i < l.num_electrodes + l.num_aux)
             types.aux_v_per_bit
         else
-            types.adc_v_per_bit;
+            l.adc_v_per_bit;
         try w.print("{f}", .{fmtFloat(bv)});
     }
     try w.writeAll("]\nheadstage = [");
@@ -788,7 +811,9 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
         }
         try tomlStr(w, name);
     }
-    try w.writeAll("]\n# AUX values are raw - 32768, i.e. the true voltage minus 1.2255 V (as stock).\n");
+    try w.writeAll("]\n");
+    if (l.source_kind == .open_ephys) try w.writeAll("# AUX values are raw - 32768, i.e. the true voltage minus 1.2255 V (as stock).\n");
+    if (l.adc_channels.len > 0) try writeAdcChannels(w, l);
     const probes = &r.info.probes;
     if (probes.len > 0) {
         try w.writeAll("# Channels with the same group number may see the same unit and are to be sorted\n# together (see [[probe]]); -1: nothing is said (no probe named, or not an electrode).\n# A group's number is the index of its first channel.\ngroup = [");
@@ -823,37 +848,11 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
         }
     }
 
-    const fw = r.info.gateware;
     try w.writeAll("\n[board]\nkind = ");
     try tomlStr(w, r.info.board_kind);
-    try w.print(
-        "\ngateware = \"{d}.{d}.{d}\"\nboard_id = 0x{x}\ncable_delay = [{d}, {d}, {d}, {d}]\n",
-        .{
-            fw[0],
-            fw[1],
-            fw[2],
-            r.info.board_id,
-            r.info.cable_delay[0],
-            r.info.cable_delay[1],
-            r.info.cable_delay[2],
-            r.info.cable_delay[3],
-        },
-    );
-    try w.print(
-        "\n[settings]\nlower_bandwidth_hz = {f}\nupper_bandwidth_hz = {f}\ndsp_enabled = {}\ndsp_cutoff_hz = {f}\nacquire_aux = {}\nacquire_adc = {}\nfast_settle = {}\nleds = {}\nusb_block_bytes = {d}\nblock_samples = {d}\n",
-        .{
-            fmtFloat(st.lower_bandwidth),
-            fmtFloat(st.upper_bandwidth),
-            st.dsp_enabled,
-            fmtFloat(st.dsp_cutoff),
-            st.acquire_aux,
-            st.acquire_adc,
-            st.fast_settle,
-            st.leds,
-            st.usb_block_bytes,
-            st.block_samples,
-        },
-    );
+    try w.writeAll("\n");
+    if (l.source_kind == .open_ephys) try writeBoard(w, r);
+    if (r.info.ced1401) |*ced| try writeCed1401(w, l, ced);
 
     try w.writeAll("\n# What the TTL input lines carry, line 1 first (\"\" = not named).\n[ttl]\nline_names = [");
     for (r.info.ttl_names, 0..) |name, i| {
@@ -887,8 +886,12 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
             },
         );
         const se = r.settings_events;
+        try w.writeAll(if (l.source_kind == .open_ephys)
+            "# [settings] holds the values at the start. Each change after it is an events.tsv line\n# of the kind named below; settings_changed is true when there was any.\n"
+        else
+            "# Nothing of this source can be changed during a recording; the counts are here for\n# readers that look for them.\n");
         try w.print(
-            "# [settings] holds the values at the start. Each change after it is an events.tsv line\n# of the kind named below; settings_changed is true when there was any.\nsettings_changed = {}\namplifier_events = {d}\namplifier_failed_events = {d}\nleds_events = {d}\nleds_failed_events = {d}\n# Events that were never written because their queue was full: when not 0, the counts\n# above and events.tsv may be short.\nevents_dropped = {d}\n",
+            "settings_changed = {}\namplifier_events = {d}\namplifier_failed_events = {d}\nleds_events = {d}\nleds_failed_events = {d}\n# Events that were never written because their queue was full: when not 0, the counts\n# above and events.tsv may be short.\nevents_dropped = {d}\n",
             .{ se.any(), se.amplifier, se.amplifier_failed, se.leds, se.leds_failed, r.refusedNow() -| r.refused_at_start },
         );
         if (r.stop_reason_len > 0) {
@@ -897,6 +900,82 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
             try w.writeAll("\n");
         }
     }
+}
+
+/// The rest of `[board]` and the `[settings]` table: the Open Ephys board's.
+fn writeBoard(w: *Io.Writer, r: *const Recorder) !void {
+    const st = &r.info.settings;
+    const fw = r.info.gateware;
+    try w.print(
+        "gateware = \"{d}.{d}.{d}\"\nboard_id = 0x{x}\ncable_delay = [{d}, {d}, {d}, {d}]\n",
+        .{
+            fw[0],
+            fw[1],
+            fw[2],
+            r.info.board_id,
+            r.info.cable_delay[0],
+            r.info.cable_delay[1],
+            r.info.cable_delay[2],
+            r.info.cable_delay[3],
+        },
+    );
+    try w.print(
+        "\n[settings]\nlower_bandwidth_hz = {f}\nupper_bandwidth_hz = {f}\ndsp_enabled = {}\ndsp_cutoff_hz = {f}\nacquire_aux = {}\nacquire_adc = {}\nfast_settle = {}\nleds = {}\nusb_block_bytes = {d}\nblock_samples = {d}\n",
+        .{
+            fmtFloat(st.lower_bandwidth),
+            fmtFloat(st.upper_bandwidth),
+            st.dsp_enabled,
+            fmtFloat(st.dsp_cutoff),
+            st.acquire_aux,
+            st.acquire_adc,
+            st.fast_settle,
+            st.leds,
+            st.usb_block_bytes,
+            st.block_samples,
+        },
+    );
+}
+
+/// The keys of `[channels]` that a source which names its ADC channels adds (allowed
+/// within format version 1; a reader that does not know them ignores them).
+fn writeAdcChannels(w: *Io.Writer, l: *const types.Layout) !void {
+    try w.writeAll("# The ADC input each channel was sampled from, as the device numbers them (-1: not\n# such a channel).\nadc_input = [");
+    for (0..l.numChannels()) |i| {
+        if (i > 0) try w.writeAll(", ");
+        if (l.adcChannel(i)) |a| try w.print("{d}", .{a.input}) else try w.writeAll("-1");
+    }
+    try w.writeAll("]\n# What each channel carries, from the config (\"\" = not said).\nsignal = [");
+    for (0..l.numChannels()) |i| {
+        if (i > 0) try w.writeAll(", ");
+        try tomlStr(w, if (l.adcChannel(i)) |a| a.signal else "");
+    }
+    try w.writeAll("]\n# The physical units of that signal, and how many of them one volt at the input is\n# (0 = not known): signal = raw * bit_volts * signal_per_volt\nsignal_units = [");
+    for (0..l.numChannels()) |i| {
+        if (i > 0) try w.writeAll(", ");
+        try tomlStr(w, if (l.adcChannel(i)) |a| a.signal_units else "");
+    }
+    try w.writeAll("]\nsignal_per_volt = [");
+    for (0..l.numChannels()) |i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{f}", .{fmtFloat(if (l.adcChannel(i)) |a| a.signal_per_volt else 0)});
+    }
+    try w.writeAll("]\n");
+}
+
+/// `[ced1401]`: the device, and how the samples were timed.
+fn writeCed1401(w: *Io.Writer, l: *const types.Layout, ced: *const Info.Ced1401) !void {
+    try w.writeAll("\n[ced1401]\nmodel = ");
+    try tomlStr(w, ced.model);
+    try w.writeAll("\nserial = ");
+    try tomlStr(w, ced.serial);
+    try w.writeAll("\nmonitor = ");
+    try tomlStr(w, ced.monitor);
+    try w.print("\nadc_range_mv = {d}\nsampling_command = \"ADCMEM\"\nclock = ", .{ced.adc_range_mv});
+    try tomlStr(w, ced.clock);
+    try w.print("\nclock_pre = {d}\nclock_cnt = {d}\n", .{ ced.clock_pre, ced.clock_cnt });
+    // One channel is sampled per tick of the clock, in the order of [channels].
+    const skew = 1.0 / (l.sample_rate * @as(f64, @floatFromInt(@max(l.numChannels(), 1))));
+    try w.print("# The channels of a sample are not taken together: one per tick of the clock, in the\n# order of [channels]. Channel k (from 0) is taken k * channel_skew_s after channel 0.\nchannel_skew_s = {f}\n", .{fmtFloat(@round(skew * 1e12) / 1e12)});
 }
 
 fn listItem(w: *Io.Writer, n: *usize, prefix: []const u8, k: usize) !void {

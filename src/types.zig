@@ -121,10 +121,44 @@ pub const HeadstageInfo = struct {
     has_bno: bool,
 };
 
+/// What the stream comes from. It decides which tables a recording's meta.toml has, and
+/// which controls the Board section of the control window shows.
+pub const SourceKind = enum {
+    /// The Open Ephys acquisition board, or its simulator.
+    open_ephys,
+    /// A CED 1401 (`ced_source.zig`), or its fake: ADC channels only, named in the config.
+    ced1401,
+};
+
+/// One analogue input of a source that names its inputs (the CED 1401). The strings are the
+/// source's, and live as long as it does.
+pub const AdcChannel = struct {
+    /// The input's number as the device has it (CED: the number on the front-panel BNC).
+    input: u8,
+    name: []const u8,
+    /// What the input carries ("" = not said), e.g. "MultiClamp ch1 membrane current".
+    signal: []const u8 = "",
+    /// The physical units of that signal, and how many of them one volt at the input is
+    /// (0 = not known): signal = raw * adc_v_per_bit * signal_per_volt.
+    signal_units: []const u8 = "",
+    signal_per_volt: f64 = 0,
+
+    /// Whether the channel is to be shown and read in `signal_units` rather than volts.
+    pub fn scaled(self: *const AdcChannel) bool {
+        return self.signal_units.len > 0 and self.signal_per_volt != 0;
+    }
+};
+
 /// Describes the main continuous stream: electrodes (headstage order), then AUX, then ADC.
 pub const Layout = struct {
     sample_rate: f64,
     hw_clock_hz: f64,
+    source_kind: SourceKind = .open_ephys,
+    /// V per LSB of the ADC channels (the board's by default; a 1401 reports its range).
+    adc_v_per_bit: f64 = adc_v_per_bit,
+    /// The ADC channels one by one, for a source that names them: none (the board, whose
+    /// ADC channels are ADC1 to ADC8 in volts), or `num_adc` of them.
+    adc_channels: []const AdcChannel = &.{},
     headstages: [8]HeadstageInfo = undefined,
     num_headstages: usize = 0,
     num_electrodes: usize = 0,
@@ -139,10 +173,19 @@ pub const Layout = struct {
         return self.headstages[0..self.num_headstages];
     }
 
-    /// An electrode channel by headstage and its number there ("A1-5"), or "ch 37" (the
-    /// channel's number in the stream, from 1) if it is not an electrode. "" if `buf` is
-    /// too short.
+    /// The named ADC channel that stream channel `ch` is, or null: not an ADC channel, or
+    /// the source does not name them.
+    pub fn adcChannel(self: *const Layout, ch: usize) ?*const AdcChannel {
+        const first = self.num_electrodes + self.num_aux;
+        if (ch < first or ch - first >= self.adc_channels.len) return null;
+        return &self.adc_channels[ch - first];
+    }
+
+    /// An electrode channel by headstage and its number there ("A1-5"), an ADC channel the
+    /// source names by that name, or "ch 37" (the channel's number in the stream, from 1).
+    /// "" if `buf` is too short.
     pub fn channelName(self: *const Layout, buf: []u8, ch: usize) []const u8 {
+        if (self.adcChannel(ch)) |a| return std.fmt.bufPrint(buf, "{s}", .{a.name}) catch "";
         for (self.headstageSlice()) |h| {
             if (ch >= h.first_channel and ch < h.first_channel + h.num_channels)
                 return std.fmt.bufPrint(buf, "{s}-{d}", .{ headstage_names[h.slot], ch - h.first_channel + 1 }) catch "";
@@ -166,6 +209,25 @@ test "channel names: electrodes by headstage, the rest by number" {
     try std.testing.expectEqualStrings("ch 62", l.channelName(&buf, 61));
     var short: [3]u8 = undefined;
     try std.testing.expectEqualStrings("", l.channelName(&short, 31));
+}
+
+test "a source that names its ADC channels: the names, and none beyond them" {
+    const named = [_]AdcChannel{
+        .{ .input = 0, .name = "Im1", .signal_units = "pA", .signal_per_volt = 2000 },
+        .{ .input = 5, .name = "Vcmd1" },
+    };
+    const l: Layout = .{ .sample_rate = 20000, .hw_clock_hz = 20000, .source_kind = .ced1401, .num_adc = 2, .adc_channels = &named };
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("Im1", l.channelName(&buf, 0));
+    try std.testing.expectEqualStrings("Vcmd1", l.channelName(&buf, 1));
+    try std.testing.expectEqualStrings("ch 3", l.channelName(&buf, 2));
+    try std.testing.expect(l.adcChannel(0).?.scaled());
+    try std.testing.expect(!l.adcChannel(1).?.scaled());
+    try std.testing.expect(l.adcChannel(2) == null);
+    // The board's layout names none.
+    const board: Layout = .{ .sample_rate = 30000, .hw_clock_hz = 50e6, .num_electrodes = 32, .num_adc = 8 };
+    try std.testing.expect(board.adcChannel(32) == null);
+    try std.testing.expectEqualStrings("ch 33", board.channelName(&buf, 32));
 }
 
 /// Commands that may be applied while acquiring (executed by the acquisition thread).
