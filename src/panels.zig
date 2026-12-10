@@ -38,6 +38,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const toml = @import("toml.zig");
+const config_report = @import("config_report.zig");
 
 pub const max_panels = 16;
 /// Rows that can have a vertical scale of their own (see `Panel.row_gain`).
@@ -590,7 +591,7 @@ pub const retired_keys = [_][]const u8{ "level_uv", "level_auto", "slope" };
 /// What `fromConfig` or `applyViews` found wrong, for the caller's message. The caller
 /// owns it and passes a pointer.
 pub const Diagnostics = struct {
-    buf: [200]u8 = undefined,
+    buf: [320]u8 = undefined,
     len: usize = 0,
     /// Set when a table had one of `retired_keys` (which is not an error): for the caller
     /// to say once that they are no longer used.
@@ -754,11 +755,51 @@ fn parseMode(value: ?toml.Value, what: []const u8, n: usize, diag: *Diagnostics)
     if (v == .string) {
         if (std.meta.stringToEnum(Mode, v.string)) |m| return m;
     }
+    // What it is instead, as written, and the name that may have been meant.
+    var value_buf: [60]u8 = undefined;
+    var hint_buf: [120]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&hint_buf);
+    config_report.suggest(&w, if (v == .string) v.string else "", &mode_names, '"');
     return if (n == 0)
-        diag.fail("{s} must be \"scroll\", \"sweep\" or \"triggered\"", .{what})
+        diag.fail("{s} = {s} is not a mode{s}", .{ what, config_report.valueText(&value_buf, v), w.buffered() })
     else
-        diag.fail("{s} {d}: mode must be \"scroll\", \"sweep\" or \"triggered\"", .{ what, n });
+        diag.fail("{s} {d}: mode = {s} is not a mode{s}", .{ what, n, config_report.valueText(&value_buf, v), w.buffered() });
 }
+
+const mode_names = [_][]const u8{ "scroll", "sweep", "triggered" };
+/// What a panel's `source` can be, for a hint.
+const source_names = types.headstage_names ++ [_][]const u8{ "electrodes", "aux", "adc", "ttl" };
+
+/// The keys of a `[[panel]]` table and what each takes (`config_report.checkTable`).
+/// `.any`: read by code here that says itself what is wrong with it. Besides these, the
+/// `retired_keys` are accepted and do nothing.
+pub const config_keys = [_]config_report.Key{
+    .{ .name = "name", .kind = .string },
+    .{ .name = "source", .kind = .string },
+    .{ .name = "rect", .kind = .any },
+    .{ .name = "lines", .kind = .any },
+    .{ .name = "span_s", .kind = .number, .min = Panel.span_min, .max = Panel.span_max },
+    .{ .name = "scale", .kind = .number },
+    .{ .name = "spacing", .kind = .number, .min = 1, .max = 16 },
+    .{ .name = "mode", .kind = .any },
+    .{ .name = "trigger", .kind = .number },
+    .{ .name = "trigger_channel", .kind = .number },
+    .{ .name = "trigger_source", .kind = .string },
+    .{ .name = "pre_ms", .kind = .number, .min = 0, .max = 1000 },
+    .{ .name = "post_ms", .kind = .number, .min = 0.2, .max = 2000 },
+    .{ .name = "sweeps", .kind = .number, .min = 1, .max = @import("sweeps.zig").max_sweeps },
+    .{ .name = "holdoff_ms", .kind = .number, .min = 0, .max = 1000 },
+    .{ .name = "tint", .kind = .number },
+    .{ .name = "band", .kind = .any },
+    .{ .name = "filtered", .kind = .boolean },
+    .{ .name = "row_scale", .kind = .numbers },
+    .{ .name = "raw_rows", .kind = .any },
+    .{ .name = "raw_scale", .kind = .number },
+    .{ .name = "hide", .kind = .any },
+    .{ .name = "car", .kind = .boolean },
+    .{ .name = "car_ref", .kind = .any },
+    .{ .name = "car_subtract", .kind = .any },
+};
 
 /// The rows a list key of table `table`'s `i`-th element names (numbered from 1 in the
 /// file), or null if the key is not there. A value that is not a list of numbers names no
@@ -791,8 +832,12 @@ fn applyKeys(p: *Panel, doc: toml.Document, table: []const u8, i: usize, diag: *
             p.setTrigSource(.ttl)
         else if (std.mem.eql(u8, v, "spikes"))
             p.setTrigSource(.channel)
-        else
-            return diag.fail("panel {d}: trigger_source must be \"ttl\" or \"spikes\"", .{i + 1});
+        else {
+            var hint_buf: [80]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&hint_buf);
+            config_report.suggest(&w, v, &.{ "ttl", "spikes" }, '"');
+            return diag.fail("panel {d}: trigger_source = \"{s}\" is not a trigger's source{s}", .{ i + 1, v, w.buffered() });
+        }
     }
     if (doc.number(table, i, "tint")) |v| {
         if (v < 1 or v > 8 or v != @floor(v)) return diag.fail("panel {d}: tint is a TTL input line, 1 to 8", .{i + 1});
@@ -898,10 +943,17 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
             .{i + 1},
         );
         const src = resolve(source, layout) orelse {
-            if (!isHeadstageName(source)) return diag.fail(
-                "panel {d}: source \"{s}\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"",
-                .{ i + 1, source },
-            );
+            if (!isHeadstageName(source)) {
+                var hint_buf: [60]u8 = undefined;
+                const hint: []const u8 = if (config_report.closest(source, &source_names)) |name|
+                    std.fmt.bufPrint(&hint_buf, "; did you mean \"{s}\"?", .{name}) catch ""
+                else
+                    "";
+                return diag.fail(
+                    "panel {d}: source = \"{s}\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"{s}",
+                    .{ i + 1, source, hint },
+                );
+            }
             diag.skip(i + 1, source);
             noteFree(&free, &num_free, doc, i);
             continue;
@@ -912,7 +964,13 @@ pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagno
             noteFree(&free, &num_free, doc, i);
             continue;
         }
-        const rect = doc.numbers("panel", i, "rect") orelse return diag.fail("panel {d}: no rect = [x, y, width, height]", .{i + 1});
+        const rect = doc.numbers("panel", i, "rect") orelse {
+            if (doc.get("panel", i, "rect")) |v| {
+                var value_buf: [60]u8 = undefined;
+                return diag.fail("panel {d}: rect = {s} is not a list of four numbers, [x, y, width, height]", .{ i + 1, config_report.valueText(&value_buf, v) });
+            }
+            return diag.fail("panel {d}: no rect = [x, y, width, height]", .{i + 1});
+        };
         if (rect.len != 4) return diag.fail("panel {d}: rect needs 4 numbers, has {d}", .{ i + 1, rect.len });
         if (rect[0] < 0 or rect[1] < 0 or rect[2] <= 0 or rect[3] <= 0 or rect[0] + rect[2] > 1.0001 or rect[1] + rect[3] > 1.0001)
             return diag.fail(
@@ -1637,7 +1695,7 @@ test "two parses with different errors each report their own message" {
         applyViews(&set, try toml.parse(a, "[[view]]\nname = \"P\"\ntrigger_source = \"laser\"", null), &view_diag),
     );
     try testing.expectEqualStrings("panel 1: trigger is a TTL input line, 1 to 8", config_diag.message());
-    try testing.expectEqualStrings("panel 1: trigger_source must be \"ttl\" or \"spikes\"", view_diag.message());
+    try testing.expectEqualStrings("panel 1: trigger_source = \"laser\" is not a trigger's source; it can be: \"ttl\", \"spikes\"", view_diag.message());
     // The top-level mode reaches the default panels through the call, not a global: one
     // config's mode does not carry over to the next.
     var diag: Diagnostics = .{};
@@ -1646,7 +1704,7 @@ test "two parses with different errors each report their own message" {
     // A message too long for the buffer says only "bad panel".
     try testing.expectError(
         error.BadPanel,
-        fromConfig(try toml.parse(a, "[[panel]]\nsource = \"" ++ &@as([200]u8, @splat('x')) ++ "\"\nrect = [0,0,1,1]", null), &l, &diag),
+        fromConfig(try toml.parse(a, "[[panel]]\nsource = \"" ++ &@as([400]u8, @splat('x')) ++ "\"\nrect = [0,0,1,1]", null), &l, &diag),
     );
     try testing.expectEqualStrings("bad panel", diag.message());
 }

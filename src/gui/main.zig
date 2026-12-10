@@ -195,10 +195,20 @@ fn start(init: std.process.Init) !u8 {
     );
     const config_text: []const u8 = Io.Dir.cwd().readFileAlloc(io, config_path, init.arena.allocator(), .limited(1 << 16)) catch "";
     if (config_text.len > 0) log.info("config: {s}", .{config_path});
+    // What is wrong in it is said with the file's name (config_report.zig), on the
+    // terminal as it is found and over the display once there is one.
+    dimna.config_report.report = .{ .path = config_path };
     var toml_diag: dimna.toml.Diagnostics = .{};
-    const doc = dimna.toml.parse(init.arena.allocator(), config_text, &toml_diag) catch {
-        log.err("{s}: syntax error on line {d}", .{ config_path, toml_diag.line });
-        return 2;
+    // A line that cannot be read: what the rest of the file means is not known either
+    // (a table's name may be the line at fault), so none of it is used.
+    const doc = dimna.toml.parse(init.arena.allocator(), config_text, &toml_diag) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.Syntax => blk: {
+            dimna.config_report.report.warn("line {d} cannot be read: {s}. The line is: {s}   -- The WHOLE file is not used: dimna starts with its defaults, as if there were no config, until that line is corrected", .{
+                toml_diag.line, toml_diag.what(), toml_diag.text(),
+            });
+            break :blk dimna.toml.Document{ .entries = &.{} };
+        },
     };
     var args = parseArgs(argv, doc) catch |e| return if (e == error.Help) 0 else 2;
     // PipeWire's quantum to match a period other than the default (audio_alsa.zig,
@@ -649,6 +659,22 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         "This is the default layout. Correct or remove that table in {s}",
         .{config_path},
     );
+    // What is wrong in the config: the first of it over the display, in whole, with how
+    // many more there are on the terminal. (Panels refused and nothing else: the notice
+    // above says it.)
+    var config_notice: display_mod.Notice = .{ .seconds_shown = 20 };
+    {
+        const report = &dimna.config_report.report;
+        if (report.count > 0 and !(report.count == 1 and display.refused_len > 0)) {
+            const parts = dimna.config_report.split(report.first(), 150);
+            var more_buf: [64]u8 = undefined;
+            const more: []const u8 = if (report.count > 1)
+                std.fmt.bufPrint(&more_buf, "   (+{d} more: see the terminal)", .{report.count - 1}) catch ""
+            else
+                "";
+            config_notice.set("{s}: {s}", .{ std.fs.path.basename(report.file()), parts[0] }, "{s}{s}", .{ parts[1], more });
+        }
+    }
     if (top_cut) |cut| display.top_cut = .{ .x0 = cut[0], .x1 = cut[1], .bottom = cut[2] };
     const layout = &pl.layout;
     const acq = &pl.acq;
@@ -1180,7 +1206,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         status.recording = recording.active();
         // One banner at a time: the language's first, then the colour scheme's.
         status.splash = if (nowNs() < splash_until_ns) &splash else null;
-        status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (headstage_notice.shown(nowNs())) &headstage_notice else if (panels_notice.shown(nowNs())) &panels_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
+        status.notice = if (quit_confirm_until_ns > nowNs() and quit_notice.shown(nowNs())) &quit_notice else if (language_notice.shown(nowNs())) &language_notice else if (config_notice.shown(nowNs())) &config_notice else if (headstage_notice.shown(nowNs())) &headstage_notice else if (panels_notice.shown(nowNs())) &panels_notice else if (scheme_notice.shown(nowNs())) &scheme_notice else null;
         status.rec_seconds = recording.seconds(nowNs());
         if (input.num_keys > 0 or input.scroll_x != 0 or input.scroll_y != 0 or input.pinch != 1 or
             display.target != snap_target) snap_dirty = true;

@@ -18,12 +18,13 @@
 const std = @import("std");
 const types = @import("types.zig");
 const toml = @import("toml.zig");
+const config_report = @import("config_report.zig");
 const Settings = types.Settings;
 
 /// What `read` found wrong, for the caller's message. The caller owns it and passes a
 /// pointer.
 pub const Diagnostics = struct {
-    buf: [160]u8 = undefined,
+    buf: [400]u8 = undefined,
     len: usize = 0,
 
     /// After `error.BadBoardConfig`, what was wrong with the `[board]` table.
@@ -45,6 +46,19 @@ pub const Diagnostics = struct {
 pub const sample_rates = [_]u32{ 1000, 1250, 1500, 2000, 2500, 3000, 3333, 5000, 6250, 10000, 12500, 15000, 20000, 25000, 30000 };
 pub const lower_steps = [_]f64{ 0.1, 0.3, 1, 3, 10, 30, 100, 300, 500 };
 pub const upper_steps = [_]f64{ 100, 300, 1000, 3000, 5000, 7500, 10000, 15000, 20000 };
+
+/// The keys of `[board]` and what each takes, for the message about one that is not read.
+pub const config_keys = [_]config_report.Key{
+    .{ .name = "sample_rate", .kind = .number },
+    .{ .name = "lower_hz", .kind = .number },
+    .{ .name = "upper_hz", .kind = .number },
+    .{ .name = "dsp", .kind = .boolean },
+    .{ .name = "dsp_cutoff_hz", .kind = .number },
+    .{ .name = "aux", .kind = .boolean },
+    .{ .name = "adc", .kind = .boolean },
+    .{ .name = "leds", .kind = .boolean },
+    .{ .name = "half_channels", .kind = .string },
+};
 
 /// Applies the `[board]` table of `doc` to `s`. After `error.BadBoardConfig`, `diag` says
 /// what was wrong.
@@ -87,7 +101,10 @@ pub fn read(doc: toml.Document, s: *Settings, diag: *Diagnostics) error{BadBoard
                 } else return diag.fail("line {d}: half_channels: '{s}' is not a headstage (A1 ... D2)", .{ e.line, name });
                 s.rhd2132_16ch[slot] = true;
             }
-        } else return diag.fail("line {d}: unknown [board] key '{s}' or wrong type", .{ e.line, k });
+        } else {
+            var buf: [400]u8 = undefined;
+            return diag.fail("{s}", .{config_report.keyMistake(&buf, "[board]", e, &config_keys)});
+        }
     }
 }
 
@@ -300,12 +317,12 @@ test "two reads with different errors each report their own message" {
     // The text `parseArgs` logs after "config: ".
     try testing.expectError(error.BadBoardConfig, read(try toml.parse(a, "[board]\nspeed = 3", null), &s, &first));
     try testing.expectError(error.BadBoardConfig, read(try toml.parse(a, "\n\n[board]\nsample_rate = 44100", null), &s, &second));
-    try testing.expectEqualStrings("line 2: unknown [board] key 'speed' or wrong type", first.message());
+    try testing.expectEqualStrings("line 2: [board] has no key 'speed' (it is given 3); it can be: 'sample_rate', 'lower_hz', 'upper_hz', 'dsp', 'dsp_cutoff_hz', 'aux', 'adc', 'leds', 'half_channels'", first.message());
     try testing.expectEqualStrings("line 4: sample_rate 44100 is not one the board offers (1000 ... 30000)", second.message());
     // A message too long for the buffer says only which table.
     try testing.expectError(
         error.BadBoardConfig,
-        read(try toml.parse(a, "[board]\nhalf_channels = \"" ++ &@as([150]u8, @splat('x')) ++ "\"", null), &s, &first),
+        read(try toml.parse(a, "[board]\nhalf_channels = \"" ++ &@as([450]u8, @splat('x')) ++ "\"", null), &s, &first),
     );
     try testing.expectEqualStrings("bad [board] table", first.message());
 }

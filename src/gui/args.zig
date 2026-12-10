@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const dimna = @import("dimna");
 const gpu_mod = @import("gpu.zig");
 const audio_out = @import("audio_out.zig");
+const report_mod = dimna.config_report;
 const log = std.log.scoped(.dimna);
 
 /// On a Mac's screen (two pixels to the point) the default 14 px is 7 points. Unless the
@@ -250,15 +251,74 @@ pub const usage =
     \\
 ;
 
+/// The config's top-level keys and what each takes (for the warnings; what each does is
+/// in `applyConfig`).
+pub const top_keys = [_]report_mod.Key{
+    .{ .name = "monitor", .kind = .string },
+    .{ .name = "margin_ms", .kind = .number },
+    .{ .name = "free_ms", .kind = .number },
+    .{ .name = "steady_scroll", .kind = .boolean },
+    .{ .name = "language", .kind = .string },
+    .{ .name = "font", .kind = .string },
+    .{ .name = "font_px", .kind = .number, .min = 6, .max = 64 },
+    .{ .name = "display_font_px", .kind = .number, .min = 6, .max = 64 },
+    .{ .name = "control_font_px", .kind = .number, .min = 6, .max = 64 },
+    .{ .name = "tiles_font_px", .kind = .number, .min = 6, .max = 64 },
+    .{ .name = "tiles", .kind = .boolean },
+    .{ .name = "splash", .kind = .boolean },
+    .{ .name = "audio", .kind = .boolean },
+    .{ .name = "audio_period", .kind = .number },
+    .{ .name = "volume_db", .kind = .number, .min = -60, .max = 12 },
+    .{ .name = "record_dir", .kind = .string },
+    .{ .name = "control", .kind = .boolean },
+    .{ .name = "source", .kind = .string },
+    .{ .name = "mode", .kind = .any },
+    .{ .name = "trace_reach", .kind = .number, .min = 0.5, .max = 64 },
+    .{ .name = "scheme_image", .kind = .string },
+    .{ .name = "scheme_invent", .kind = .boolean },
+    .{ .name = "tearing", .kind = .boolean },
+};
+
+/// The tables the config can have, as they are written.
+pub const table_names = [_][]const u8{ "panel", "board", "ttl", "probe", "notes", dimna.ced_config.table, dimna.ced_config.channel_table, dimna.ced_config.pulse_table };
+
+const ttl_keys = blk: {
+    var keys: [8]report_mod.Key = undefined;
+    for (&keys, 1..) |*k, n| k.* = .{ .name = std.fmt.comptimePrint("line{d}", .{n}), .kind = .string };
+    break :blk keys;
+};
+const notes_keys = blk: {
+    var keys: [9]report_mod.Key = undefined;
+    for (&keys, 1..) |*k, n| k.* = .{ .name = std.fmt.comptimePrint("preset{d}", .{n}), .kind = .string };
+    break :blk keys;
+};
+
 /// Applies the config file's top-level keys to `a`. (`[[panel]]` tables are read later.)
+/// Whatever in the file is not in force as written is a warning in `config_report.report`,
+/// with its line: a key or a table that there is no such thing as (with the name that may
+/// have been meant), a value of the wrong kind, a number out of its range; the same for
+/// the keys of `[[panel]]`, `[ttl]` and `[notes]`, which nothing else checks.
 pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
+    const report = &report_mod.report;
     a.doc = doc;
+    var top_names: [top_keys.len][]const u8 = undefined;
+    for (top_keys, &top_names) |k, *name| name.* = k.name;
+    // The last unknown table warned of: once for the table, not for each of its lines.
+    var warned_table: []const u8 = "";
+    var warned_index: usize = 0;
     for (doc.entries) |e| {
         if (e.table.len != 0) {
-            if (!std.mem.eql(u8, e.table, "panel") and !std.mem.eql(u8, e.table, "board") and
-                !std.mem.eql(u8, e.table, "ttl") and !std.mem.eql(u8, e.table, "probe") and
-                !std.mem.eql(u8, e.table, "notes") and !std.mem.eql(u8, e.table, dimna.ced_config.table) and
-                !std.mem.eql(u8, e.table, dimna.ced_config.channel_table) and !std.mem.eql(u8, e.table, dimna.ced_config.pulse_table)) log.warn("config line {d}: unknown table [{s}]", .{ e.line, e.table });
+            const known = for (table_names) |name| {
+                if (std.mem.eql(u8, e.table, name)) break true;
+            } else false;
+            if (!known and !(std.mem.eql(u8, warned_table, e.table) and warned_index == e.index)) {
+                warned_table = e.table;
+                warned_index = e.index;
+                var hint_buf: [300]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&hint_buf);
+                report_mod.suggest(&w, e.table, &table_names, '\'');
+                report.warn("line {d}: there is no table '{s}' (the table above this line){s}. Everything in it is ignored: none of it is in force", .{ e.line, e.table, w.buffered() });
+            }
             continue;
         }
         if (std.mem.eql(u8, e.key, "monitor") and e.value == .string) {
@@ -292,9 +352,10 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             const n = e.value.number;
             if (n >= 0 and n <= audio_out.max_period and n == @floor(n) and audio_out.validPeriod(@intFromFloat(n))) {
                 a.audio_period = @intFromFloat(n);
-            } else log.warn("config line {d}: audio_period {d} is not a power of two from 16 to 1024 frames; ignored", .{ e.line, n });
+            } else report.warn("line {d}: audio_period = {d} is not a power of two from 16 to 1024 frames (16, 32, 64, 128, 256, 512, 1024). The line is ignored: the period stays {d}", .{ e.line, n, a.audio_period });
         } else if (std.mem.eql(u8, e.key, "volume_db") and e.value == .number) {
             a.volume_db = std.math.clamp(e.value.number, -60, 12);
+            if (a.volume_db != e.value.number) report.warn("line {d}: volume_db = {d} is not from -60 to 12 dB: {d} is used", .{ e.line, e.value.number, a.volume_db });
         } else if (std.mem.eql(u8, e.key, "record_dir") and e.value == .string) {
             a.record_dir = e.value.string;
         } else if (std.mem.eql(u8, e.key, "control") and e.value == .boolean) {
@@ -305,10 +366,8 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             if (std.mem.eql(u8, e.value.string, "ced1401")) a.source = .ced1401;
         } else if (std.mem.eql(u8, e.key, "mode")) {
             // Read with the panels.
-        } else if (std.mem.eql(u8, e.key, "trace_reach") and e.value == .number) {
-            if (e.value.number >= 0.5 and e.value.number <= 64) {
-                a.trace_reach = @floatCast(e.value.number);
-            } else log.warn("config line {d}: trace_reach {d} is not from 0.5 to 64 rows; ignored", .{ e.line, e.value.number });
+        } else if (std.mem.eql(u8, e.key, "trace_reach") and e.value == .number and e.value.number >= 0.5 and e.value.number <= 64) {
+            a.trace_reach = @floatCast(e.value.number);
         } else if (std.mem.eql(u8, e.key, "scheme_image") and e.value == .string) {
             a.scheme_image = e.value.string;
         } else if (std.mem.eql(u8, e.key, "scheme_invent") and e.value == .boolean) {
@@ -317,18 +376,53 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.tearing = e.value.boolean;
             // Windows has one present mode for each (`windowsModes`).
             if (a.tearing) a.present = .immediate else if (builtin.os.tag == .windows) a.present = .fifo;
-        } else log.warn("config line {d}: unknown key '{s}' or wrong type", .{ e.line, e.key });
+        } else {
+            // Not taken: no such key, or one given something it does not take.
+            var value_buf: [80]u8 = undefined;
+            const value = report_mod.valueText(&value_buf, e.value);
+            const key = for (&top_keys) |*k| {
+                if (std.mem.eql(u8, k.name, e.key)) break k;
+            } else {
+                var hint_buf: [200]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&hint_buf);
+                report_mod.suggest(&w, e.key, &top_names, '\'');
+                // A key of a table, written before the first [table] line?
+                if (w.buffered().len == 0) {
+                    if (report_mod.closest(e.key, &panel_key_names)) |name| w.print("; '{s}' is a key of a [[panel]] table: it goes under a [[panel]] line", .{name}) catch {};
+                }
+                report.warn("line {d}: there is no key '{s}' (it is given {s}) outside the tables{s}. The line is ignored: that setting is NOT in force", .{ e.line, e.key, value, w.buffered() });
+                continue;
+            };
+            if (key.kind != report_mod.Kind.of(e.value)) {
+                report.warn("line {d}: {s} = {s}: {s} takes {s}, and this is {s}. The line is ignored: that setting is NOT in force", .{
+                    e.line, e.key, value, e.key, key.kind.name(), report_mod.Kind.of(e.value).name(),
+                });
+            } else report.warn("line {d}: {s} = {s} is not from {d} to {d}. The line is ignored: that setting is NOT in force", .{ e.line, e.key, value, key.min orelse 0, key.max orelse 0 });
+        }
     }
+    _ = report_mod.checkTable(report, doc, "panel", "[[panel]]", true, &dimna.panels.config_keys, &dimna.panels.retired_keys);
+    _ = report_mod.checkTable(report, doc, "ttl", "[ttl]", false, &ttl_keys, &.{});
+    _ = report_mod.checkTable(report, doc, "notes", "[notes]", false, &notes_keys, &.{});
 }
+
+const panel_key_names = blk: {
+    var names: [dimna.panels.config_keys.len][]const u8 = undefined;
+    for (dimna.panels.config_keys, &names) |k, *name| name.* = k.name;
+    break :blk names;
+};
 
 pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     var a: Args = .{};
     applyConfig(&a, doc);
     // The [board] table; command-line options below win over it.
+    // A mistake in it: none of the table is used, rather than the part before the mistake.
     var board_diag: dimna.board_config.Diagnostics = .{};
+    const settings_before = a.settings;
     dimna.board_config.read(doc, &a.settings, &board_diag) catch {
-        log.err("config: {s}", .{board_diag.message()});
-        return error.BadArgs;
+        a.settings = settings_before;
+        report_mod.report.warn("{s}. The [board] table is not used at all: the board runs with dimna's defaults ({d} Hz, {d} to {d} Hz), unless the command line says otherwise", .{
+            board_diag.message(), a.settings.sample_rate, a.settings.lower_bandwidth, a.settings.upper_bandwidth,
+        });
     };
     var ced_diag: dimna.ced_config.Diagnostics = .{};
     a.ced = dimna.ced_config.read(doc, &ced_diag) catch {
@@ -336,9 +430,9 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
         return error.BadArgs;
     };
     var probe_diag: dimna.probe.Diagnostics = .{};
-    a.probes = dimna.probe.read(doc, &probe_diag) catch {
-        log.err("config: {s}", .{probe_diag.message()});
-        return error.BadArgs;
+    a.probes = dimna.probe.read(doc, &probe_diag) catch blk: {
+        report_mod.report.warn("{s}. The [[probe]] tables are not used at all: a recording will not say which channels belong together", .{probe_diag.message()});
+        break :blk .{};
     };
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -728,4 +822,105 @@ test "--source ced1401 and --sim ced: the 1401, as the config's [ced1401] tables
     try std.testing.expectEqual(4, four.ced.num_channels);
     try std.testing.expectEqualStrings("ADC3", four.ced.channels[3].name.get());
     try std.testing.expectEqual(20_000.0, four.ced.sample_rate);
+}
+
+test "what is wrong in the config is said with its line, key and value, and what may have been meant; nothing misspelt is in force" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ignored = ". The line is ignored: that setting is NOT in force";
+    const cases = [_]struct { text: []const u8, says: []const u8 }{
+        // A key of [[panel]] that there is no such thing as: until now not said at all.
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nscael = 400",
+            .says = "line 4: [[panel]] table 1 has no key 'scael' (it is given 400); did you mean 'scale'?" ++ ignored,
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\n[[panel]]\nsource = \"B1\"\nrect = [0, 0, 1, 1]\ntriger_channel = 3",
+            .says = "line 7: [[panel]] table 2 has no key 'triger_channel' (it is given 3); did you mean 'trigger_channel'?" ++ ignored,
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\ncolour = \"red\"",
+            .says = "line 4: [[panel]] table 1 has no key 'colour' (it is given \"red\")" ++ ignored,
+        },
+        // A text where a number goes: not said either, and the default was used.
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nscale = \"400\"",
+            .says = "line 4: [[panel]] table 1: scale = \"400\": scale takes a number, and this is a text in quotes" ++ ignored,
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nfiltered = 1",
+            .says = "line 4: [[panel]] table 1: filtered = 1: filtered takes true or false, and this is a number" ++ ignored,
+        },
+        // Out of range: the nearest is used, as before, and now it is said.
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nspan_s = 300",
+            .says = "line 4: [[panel]] table 1: span_s = 300 is not from 0.05 to 30: the nearest of those is used",
+        },
+        // Outside the tables.
+        .{ .text = "tiles = true\nfont_pt = 14", .says = "line 2: there is no key 'font_pt' (it is given 14) outside the tables; did you mean 'font_px'?" ++ ignored },
+        .{ .text = "font_px = \"14\"", .says = "line 1: font_px = \"14\": font_px takes a number, and this is a text in quotes" ++ ignored },
+        .{ .text = "font_px = 140", .says = "line 1: font_px = 140 is not from 6 to 64" ++ ignored },
+        .{ .text = "tearing = \"yes\"", .says = "line 1: tearing = \"yes\": tearing takes true or false, and this is a text in quotes" ++ ignored },
+        .{ .text = "volume_db = 40", .says = "line 1: volume_db = 40 is not from -60 to 12 dB: 12 is used" },
+        // A panel's key above the first [[panel]] line.
+        .{ .text = "span_s = 2\n[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]", .says = "line 1: there is no key 'span_s' (it is given 2) outside the tables; 'span_s' is a key of a [[panel]] table: it goes under a [[panel]] line" ++ ignored },
+        // A table that there is no such thing as: once, with the one that may be meant.
+        .{
+            .text = "[[panels]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]",
+            .says = "line 2: there is no table 'panels' (the table above this line); did you mean 'panel'?; it can be: 'panel', 'board', 'ttl', 'probe', 'notes', 'ced1401', 'ced1401.channel', 'ced1401.test_pulse'. Everything in it is ignored: none of it is in force",
+        },
+        // The tables nothing else reads key by key.
+        .{ .text = "[ttl]\nline9 = \"x\"", .says = "line 2: [ttl] has no key 'line9' (it is given \"x\"); did you mean 'line1'?; it can be: 'line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8'" ++ ignored },
+        .{ .text = "[notes]\npreset1 = 4", .says = "line 2: [notes]: preset1 = 4: preset1 takes a text in quotes, and this is a number" ++ ignored },
+        // The board's table: none of it, not the part before the mistake.
+        .{
+            .text = "[board]\nlower_hz = 300\nsample_rat = 20000",
+            .says = "line 3: [board] has no key 'sample_rat' (it is given 20000); did you mean 'sample_rate'?; it can be: 'sample_rate', 'lower_hz', 'upper_hz', 'dsp', 'dsp_cutoff_hz', 'aux', 'adc', 'leds', 'half_channels'. The [board] table is not used at all: the board runs with dimna's defaults (30000 Hz, 1 to 7500 Hz), unless the command line says otherwise",
+        },
+        .{
+            .text = "[board]\nsample_rate = \"20000\"",
+            .says = "line 2: [board]: sample_rate = \"20000\": sample_rate takes a number, and this is a text in quotes. The [board] table is not used at all: the board runs with dimna's defaults (30000 Hz, 1 to 7500 Hz), unless the command line says otherwise",
+        },
+        .{
+            .text = "[[probe]]\nheadstage = \"A1\"\ngroup = \"each\"\nx_um = 3",
+            .says = "line 4: [[probe]] has no key 'x_um' (it is given 3); it can be: 'headstage', 'group', 'name'. The [[probe]] tables are not used at all: a recording will not say which channels belong together",
+        },
+    };
+    for (cases) |c| {
+        report_mod.report = .{};
+        const doc = try dimna.toml.parse(arena, c.text, null);
+        const a = try parseArgs(&.{"dimna"}, doc);
+        std.testing.expectEqual(1, report_mod.report.count) catch |e| {
+            std.debug.print("for:\n{s}\nfirst: {s}\n", .{ c.text, report_mod.report.first() });
+            return e;
+        };
+        try std.testing.expectEqualStrings(c.says, report_mod.report.first());
+        // Nothing of a table with a mistake is half in force.
+        const plain: Args = .{};
+        try std.testing.expectEqual(plain.settings.lower_bandwidth, a.settings.lower_bandwidth);
+        try std.testing.expectEqual(plain.settings.sample_rate, a.settings.sample_rate);
+        try std.testing.expectEqual(plain.font_px, a.font_px);
+        try std.testing.expectEqual(0, a.probes.len);
+    }
+    // A config with nothing wrong says nothing; the retired keys are not mistakes.
+    report_mod.report = .{};
+    _ = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena,
+        \\font_px = 14
+        \\mode = "sweep"
+        \\[[panel]]
+        \\source = "A1"
+        \\rect = [0, 0, 1, 1]
+        \\scale = 400
+        \\level_uv = 50
+        \\car_ref = "all"
+        \\hide = [1, 2]
+        \\[ttl]
+        \\line1 = "laser"
+        \\[notes]
+        \\preset1 = "x"
+        \\[board]
+        \\sample_rate = 20000
+    , null));
+    try std.testing.expectEqual(0, report_mod.report.count);
 }

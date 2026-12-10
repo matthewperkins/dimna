@@ -16,6 +16,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const toml = @import("toml.zig");
+const config_report = @import("config_report.zig");
 
 pub const Grouping = union(enum) {
     each,
@@ -95,7 +96,7 @@ pub fn parseGrouping(text: []const u8) ?Grouping {
 
 /// What `read` found wrong: a message for the user.
 pub const Diagnostics = struct {
-    buf: [160]u8 = undefined,
+    buf: [400]u8 = undefined,
     len: usize = 0,
 
     pub fn message(self: *const Diagnostics) []const u8 {
@@ -107,6 +108,13 @@ pub const Diagnostics = struct {
         self.len = text.len;
         return error.BadProbeConfig;
     }
+};
+
+/// The keys of `[[probe]]`, for the message about one that is not read.
+pub const config_keys = [_]config_report.Key{
+    .{ .name = "headstage", .kind = .string },
+    .{ .name = "group", .kind = .any },
+    .{ .name = "name", .kind = .string },
 };
 
 /// The `[[probe]]` tables of a config. On an error nothing is kept: a recording that says
@@ -137,7 +145,10 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadProbeConfig}!Probes
                 if (v < 1 or v > 64 or v != @floor(v))
                     return diag.fail("line {d}: [[probe]] group {d}: a whole number of channels, 1 to 64", .{ e.line, v });
                 grouping = .{ .of = @intFromFloat(v) };
-            } else return diag.fail("line {d}: unknown [[probe]] key '{s}' or wrong type", .{ e.line, e.key });
+            } else {
+                var buf: [300]u8 = undefined;
+                return diag.fail("{s}", .{config_report.keyMistake(&buf, "[[probe]]", e, &config_keys)});
+            }
         }
         if (!any) return out;
         const s = slot orelse return diag.fail("line {d}: [[probe]] without headstage = \"A1\" (... \"D2\")", .{line});
@@ -212,7 +223,7 @@ test "[[probe]] tables: read, and what is refused" {
         .{ .text = "[[probe]]\ngroup = \"each\"", .says = "without headstage" },
         .{ .text = "[[probe]]\nheadstage = \"A1\"\ngroup = \"pairs\"", .says = "use \"each\"" },
         .{ .text = "[[probe]]\nheadstage = \"A1\"\ngroup = 0", .says = "whole number" },
-        .{ .text = "[[probe]]\nheadstage = \"A1\"\ngroup = \"each\"\nx_um = 3", .says = "unknown [[probe]] key" },
+        .{ .text = "[[probe]]\nheadstage = \"A1\"\ngroup = \"each\"\nx_um = 3", .says = "line 4: [[probe]] has no key 'x_um' (it is given 3); it can be: 'headstage', 'group', 'name'" },
         .{ .text = "[[probe]]\nheadstage = \"A1\"\ngroup = \"each\"\n[[probe]]\nheadstage = \"A1\"\ngroup = \"all\"", .says = "two [[probe]] tables" },
     };
     for (bad) |b| {

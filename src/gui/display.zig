@@ -138,8 +138,10 @@ pub const Notice = struct {
     line2_len: usize = 0,
     /// When it goes (ns, the main loop's clock); 0: from the first frame that asks.
     until_ns: i128 = 0,
-
     /// How long it stays.
+    seconds_shown: u32 = seconds,
+
+    /// How long one stays unless it says otherwise.
     pub const seconds = 8;
 
     pub fn set(self: *Notice, comptime f1: []const u8, a1: anytype, comptime f2: []const u8, a2: anytype) void {
@@ -163,7 +165,7 @@ pub const Notice = struct {
     /// Whether it is up at `now_ns`; the first call starts its time.
     pub fn shown(self: *Notice, now_ns: i128) bool {
         if (self.line1_len == 0) return false;
-        if (self.until_ns == 0) self.until_ns = now_ns + seconds * 1_000_000_000;
+        if (self.until_ns == 0) self.until_ns = now_ns + @as(i128, self.seconds_shown) * 1_000_000_000;
         return now_ns < self.until_ns;
     }
 };
@@ -419,7 +421,7 @@ pub const Display = struct {
     skipped_len: usize = 0,
     /// Why the config's panels are not what is shown (the default layout is), naming
     /// the table; empty when they are (`makeDisplay`).
-    refused_buf: [200]u8 = undefined,
+    refused_buf: [400]u8 = undefined,
     refused_len: usize = 0,
     /// The panels as configured, for `r` (reset).
     initial: panels_mod.Set,
@@ -2108,29 +2110,58 @@ fn targetBar(o: *Output, r: panels_mod.Rect) void {
     o.nf += 1;
 }
 
-/// Which `[[panel]]` table of the config a refusal of `panels.fromConfig` is about, with
-/// its name and source as the config has them: "[[panel]] table 2 ("Port B", source
-/// "B1")". "the [[panel]] tables" when the message names none.
-pub fn panelTableName(buf: []u8, doc: dimna.toml.Document, message: []const u8) []const u8 {
-    const prefix = "panel ";
-    const general = "the [[panel]] tables";
-    if (!std.mem.startsWith(u8, message, prefix)) return general;
-    const end = std.mem.indexOfScalarPos(u8, message, prefix.len, ':') orelse return general;
-    const n = std.fmt.parseInt(usize, message[prefix.len..end], 10) catch return general;
-    if (n < 1 or n > doc.count("panel")) return general;
+/// A refusal of `panels.fromConfig` (`message`: "panel 2: trigger_channel is ...") with
+/// where it is in the config: the line of the key it is about, the table by number,
+/// name and source, and the key's value as written:
+/// `line 9: [[panel]] table 2 ("Port B", source "B1"): trigger_channel = 40: trigger_channel is ...`.
+/// What cannot be found is left out.
+pub fn panelRefusal(buf: []u8, doc: dimna.toml.Document, message: []const u8) []const u8 {
+    const report = dimna.config_report;
     var w: std.Io.Writer = .fixed(buf);
-    w.print("[[panel]] table {d}", .{n}) catch return general;
-    const name = doc.string("panel", n - 1, "name");
-    const source = doc.string("panel", n - 1, "source");
-    if (name != null or source != null) {
-        w.writeAll(" (") catch {};
-        if (name) |v| w.print("\"{s}\"", .{v}) catch {};
-        if (name != null and source != null) w.writeAll(", ") catch {};
-        if (source) |v| w.print("source \"{s}\"", .{v}) catch {};
-        w.writeAll(")") catch {};
+    const prefix = "panel ";
+    var rest = message;
+    var table: []const u8 = "";
+    var index: usize = 0;
+    var in_table = false;
+    if (std.mem.startsWith(u8, message, prefix)) blk: {
+        const end = std.mem.indexOfScalarPos(u8, message, prefix.len, ':') orelse break :blk;
+        const n = std.fmt.parseInt(usize, message[prefix.len..end], 10) catch break :blk;
+        if (n < 1 or n > doc.count("panel")) break :blk;
+        table = "panel";
+        index = n - 1;
+        in_table = true;
+        rest = std.mem.trimStart(u8, message[end + 1 ..], " ");
     }
+    // The key the message is about: its first word, if the table has such a key.
+    const word_end = std.mem.indexOfAny(u8, rest, " :") orelse rest.len;
+    const entry = doc.entry(table, index, rest[0..word_end]);
+    if (entry) |e| w.print("line {d}: ", .{e.line}) catch {};
+    if (in_table) {
+        w.print("[[panel]] table {d}", .{index + 1}) catch {};
+        const name = doc.string("panel", index, "name");
+        const source = doc.string("panel", index, "source");
+        if (name != null or source != null) {
+            w.writeAll(" (") catch {};
+            if (name) |v| w.print("\"{s}\"", .{v}) catch {};
+            if (name != null and source != null) w.writeAll(", ") catch {};
+            if (source) |v| w.print("source \"{s}\"", .{v}) catch {};
+            w.writeAll(")") catch {};
+        }
+        w.writeAll(": ") catch {};
+    } else if (entry == null) w.writeAll("the [[panel]] tables: ") catch {};
+    if (entry) |e| {
+        // The value as written, unless the message begins with it already.
+        var value_buf: [80]u8 = undefined;
+        var shown_buf: [160]u8 = undefined;
+        const shown: []const u8 = std.fmt.bufPrint(&shown_buf, "{s} = {s}", .{ e.key, report.valueText(&value_buf, e.value) }) catch "";
+        if (shown.len > 0 and !std.mem.startsWith(u8, rest, shown)) w.print("{s}: ", .{shown}) catch {};
+    }
+    w.writeAll(rest) catch {};
     return w.buffered();
 }
+
+/// The config's panels are reported once, at the first start: a restart makes them anew.
+var panels_reported = false;
 
 /// The panels for this run: from the config, or one per headstage. A config whose panels
 /// cannot be used as they are (a key that does not fit what is connected in this run: a
@@ -2139,16 +2170,18 @@ pub fn panelTableName(buf: []u8, doc: dimna.toml.Document, message: []const u8) 
 /// terminal) naming the table, and kept in `Display.refused` for a notice over the display.
 pub fn makeDisplay(args: Args, layout: *const dimna.types.Layout) Display {
     var diag: panels_mod.Diagnostics = .{};
-    var refused_buf: [320]u8 = undefined;
+    var refused_buf: [600]u8 = undefined;
     var refused: []const u8 = "";
     var set = panels_mod.fromConfig(args.doc, layout, &diag) catch blk: {
-        var table_buf: [200]u8 = undefined;
-        const table = panelTableName(&table_buf, args.doc, diag.message());
-        refused = std.fmt.bufPrint(&refused_buf, "{s}: {s}", .{ table, diag.message() }) catch refused_buf[0..0];
-        log.warn("config: {s} cannot be used in this run: {s}. None of the config's panels are shown: dimna starts with its default layout (a panel for each headstage). Correct or remove the table to have the config's panels", .{ table, diag.message() });
+        refused = panelRefusal(&refused_buf, args.doc, diag.message());
+        const consequence = "None of the config's panels are shown: dimna starts with its default layout (a panel for each headstage)";
+        if (!panels_reported) {
+            dimna.config_report.report.warn("{s}. {s}", .{ refused, consequence });
+        } else log.warn("config: {s}. {s}", .{ refused, consequence });
         diag = .{};
         break :blk panels_mod.default(layout, .scroll);
     };
+    panels_reported = true;
     if (diag.skipped().len > 0) log.warn("config: not shown, since what they show is not there in this run: panel {s}", .{diag.skipped()});
     if (diag.ttl_added) log.info("config: no headstage is connected and the config has no TTL panel: one was added where the headstages' panels would be", .{});
     const retired = "level_uv, level_auto and slope are no longer used (a slope trigger is at its channel's threshold)";
@@ -4503,27 +4536,46 @@ test "panels of the config that do not fit what is connected do not stop dimna: 
             \\mode = "triggered"
             \\trigger_channel = 40
             ,
-            .refused = "[[panel]] table 2 (\"Port A, 64 channels\", source \"A1\"): panel 2: trigger_channel is a row of the panel, 1 to 16",
+            .refused = "line 10: [[panel]] table 2 (\"Port A, 64 channels\", source \"A1\"): trigger_channel = 40: trigger_channel is a row of the panel, 1 to 16",
         },
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nhide = [17, 18]",
-            .refused = "[[panel]] table 1 (source \"A1\"): panel 1: hide lists rows of the panel, 1 to 16",
+            .refused = "line 4: [[panel]] table 1 (source \"A1\"): hide = [17, 18]: hide lists rows of the panel, 1 to 16",
         },
         .{
             .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\ncar = true\ncar_ref = [1, 2, 33]",
-            .refused = "[[panel]] table 1 (source \"A1\"): panel 1: car_ref lists rows of the panel, 1 to 16",
+            .refused = "line 5: [[panel]] table 1 (source \"A1\"): car_ref = [1, 2, 33]: car_ref lists rows of the panel, 1 to 16",
         },
         // A mistake that is not about the hardware is treated the same.
         .{
             .text = "[[panel]]\nname = \"left\"\nsource = \"A1\"\nrect = [0, 0, 2, 1]",
-            .refused = "[[panel]] table 1 (\"left\", source \"A1\"): panel 1: rect [0, 0, 2, 1] is not inside the display (fractions 0..1)",
+            .refused = "line 4: [[panel]] table 1 (\"left\", source \"A1\"): rect = [0, 0, 2, 1]: rect [0, 0, 2, 1] is not inside the display (fractions 0..1)",
         },
         .{
             .text = "[[panel]]\nsource = \"Z9\"\nrect = [0, 0, 1, 1]",
-            .refused = "[[panel]] table 1 (source \"Z9\"): panel 1: source \"Z9\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"",
+            .refused = "line 2: [[panel]] table 1 (source \"Z9\"): source = \"Z9\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"",
+        },
+        // A name that is nearly one: the one that may have been meant is said (and not used).
+        .{
+            .text = "[[panel]]\nsource = \"electrode\"\nrect = [0, 0, 1, 1]",
+            .refused = "line 2: [[panel]] table 1 (source \"electrode\"): source = \"electrode\" is not a headstage (\"A1\" to \"D2\"), \"electrodes\", \"aux\", \"adc\" or \"ttl\"; did you mean \"electrodes\"?",
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]\nmode = \"triggerd\"",
+            .refused = "line 4: [[panel]] table 1 (source \"A1\"): mode = \"triggerd\" is not a mode; did you mean \"triggered\"?; it can be: \"scroll\", \"sweep\", \"triggered\"",
+        },
+        .{
+            .text = "mode = \"sweeep\"\n[[panel]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]",
+            .refused = "line 1: mode = \"sweeep\" is not a mode; did you mean \"sweep\"?; it can be: \"scroll\", \"sweep\", \"triggered\"",
+        },
+        .{
+            .text = "[[panel]]\nsource = \"A1\"\nrect = \"left half\"",
+            .refused = "line 3: [[panel]] table 1 (source \"A1\"): rect = \"left half\" is not a list of four numbers, [x, y, width, height]",
         },
     };
     const want = panels_mod.default(&l, .scroll);
+    dimna.config_report.report = .{};
+    panels_reported = false;
     for (cases) |c| {
         var args: Args = .{};
         args.doc = try dimna.toml.parse(a, c.text, null);
@@ -4549,6 +4601,8 @@ test "panels of the config that do not fit what is connected do not stop dimna: 
     try testing.expectEqualStrings("2 (\"B1\")", d.skipped_buf[0..d.skipped_len]);
     // A message that names no table.
     var buf: [100]u8 = undefined;
-    try testing.expectEqualStrings("the [[panel]] tables", panelTableName(&buf, args.doc, "9 panels; at most 8"));
-    try testing.expectEqualStrings("the [[panel]] tables", panelTableName(&buf, args.doc, "panel 7: no such"));
+    try testing.expectEqualStrings("the [[panel]] tables: 9 panels; at most 8", panelRefusal(&buf, args.doc, "9 panels; at most 8"));
+    try testing.expectEqualStrings("the [[panel]] tables: panel 7: no such", panelRefusal(&buf, args.doc, "panel 7: no such"));
+    // What was said is in this start's report, for the notice: the first of them.
+    try testing.expect(dimna.config_report.report.count >= 1);
 }
