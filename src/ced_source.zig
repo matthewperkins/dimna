@@ -169,6 +169,12 @@ pub const CedSource = struct {
     outputs_live: bool = false,
     /// Which of ADCMEM, MEMDAC and DIGTIM this program loaded into the 1401.
     loaded_now: [3]bool = @splat(false),
+    /// After a read error (`reopen`): sample again with the pulse off, in place of
+    /// refusing (`error.OutputNotRestarted`). The display asks for this: it shows that the
+    /// pulse is off, and the experimenter switches it on again.
+    restart_without_pulse: bool = false,
+    /// `start` plays the pulse (false after such a `reopen`, until `setPulse` turns it on).
+    start_playing: bool = true,
     /// The waveform is playing (set and read on the thread that reads blocks).
     pulse_playing: bool = false,
     /// When frames were last fetched: about when the newest of them was sampled.
@@ -549,9 +555,10 @@ pub const CedSource = struct {
         self.next_sample = 0;
         self.fetches = 0;
         self.largest_fetch = 0;
-        if (self.test_pulse_on) {
-            self.meter.?.reset();
-            self.outputs_live = true;
+        if (self.test_pulse_on) self.meter.?.reset();
+        // With the pulse's commands loaded, whatever is started is stopped as outputs are.
+        self.outputs_live = self.test_pulse_on;
+        if (self.test_pulse_on and self.start_playing) {
             self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.wave_len], .{
                 .buffer_s = self.config.buffer_s,
                 .clock = self.config.clock,
@@ -559,9 +566,11 @@ pub const CedSource = struct {
         } else self.stream = try ced1401.Stream.start(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
+            // Clear of the pulse's waveform and table, where they are.
+            .base = if (self.test_pulse_on) ced1401.buffer_at else 0,
         });
         std.debug.assert(self.stream.?.size / 2 <= self.staging.len);
-        self.pulse_playing = self.test_pulse_on;
+        self.pulse_playing = self.test_pulse_on and self.start_playing;
         self.last_poll_ns = self.clock.now();
         self.last_fetch_ns = self.last_poll_ns;
     }
@@ -600,7 +609,8 @@ pub const CedSource = struct {
         if (self.test_pulse_on) {
             // Nothing puts a signal back on the amplifier's command unasked.
             self.ced.stopOutputs() catch |e| log.err("stopping the 1401's outputs failed: {t}", .{e});
-            return error.OutputNotRestarted;
+            if (!self.restart_without_pulse) return error.OutputNotRestarted;
+            self.start_playing = false;
         }
         if (self.backend == .device) {
             if (self.device_open) {
@@ -1069,5 +1079,39 @@ test "the simulated headstage: bath, seal and cell, each measured as it is" {
     }
     // The tour starts in the bath.
     try testing.expectEqual([4]f64{ 0, 5, 0, 8 }, src.stageCell(.tour));
+    try src.stop();
+}
+
+test "after a read error the display's source samples again with the pulse off, until it is asked for" {
+    var rig: PulseRig = .{};
+    try rig.init(300);
+    defer rig.source.close();
+    const src = &rig.source;
+    src.restart_without_pulse = true;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try src.start(&rig.health);
+    src.stall_at_s = 0.1;
+    src.stall_s = 1.5;
+    const failed = while (true) src.readBlock(&blk) catch |e| break e;
+    try testing.expectEqual(error.Overrun, failed);
+    const starts = src.fake.memdac_starts;
+    try src.reopen();
+    try src.start(&rig.health);
+    try testing.expect(!src.pulse_playing);
+    try testing.expectEqual(starts, src.fake.memdac_starts);
+    var n: usize = 0;
+    while (n < 4000) : (n += blk.len) {
+        try src.readBlock(&blk);
+        for (0..blk.len) |i| try testing.expectEqual(0, blk.data[2 * i + 1]);
+    }
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+    // Asked for: started together again, from the first frame of the new start.
+    const on = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    try testing.expect(on.restarted_at != null);
+    try testing.expectEqual(starts + 1, src.fake.memdac_starts);
+    try src.readBlock(&blk);
+    try testing.expectEqual(on.restarted_at.?, blk.first_sample);
+    try testing.expectEqual(src.wave[0], blk.data[1]);
     try src.stop();
 }

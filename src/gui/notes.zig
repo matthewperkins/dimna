@@ -192,6 +192,12 @@ pub const Notes = struct {
         if (n >= 1 and n <= 9 and self.presets[n - 1].len > 0) self.save(now_sample, self.presets[n - 1].text(), session);
     }
 
+    /// A note the program writes for the user (the patch display's stage buttons): saved
+    /// as a typed one is.
+    pub fn stamp(self: *Notes, sample: i64, text: []const u8, session: []const u8) void {
+        if (text.len > 0) self.save(sample, text, session);
+    }
+
     fn save(self: *Notes, sample: i64, text: []const u8, session: []const u8) void {
         var note: Note = .{ .sample = sample };
         note.set(text);

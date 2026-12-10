@@ -1,0 +1,1380 @@
+//! The patch display: what the display window shows in place of the panels when the source
+//! is a 1401 with a test pulse (`[ced1401.test_pulse]` in the config). The first piece of
+//! patch-clamp work in dimna: sealing onto a cell.
+//!
+//! Left, three panels over one another:
+//!   - the current the pulse draws: the last `sweeps_shown` pulses, dim, and their mean,
+//!     bright, over one period that begins a quarter period before the step; the step is
+//!     washed as dimna washes a pulse; the levels before and during the step are marked;
+//!   - the command, as the command channel reads it, in mV at the cell;
+//!   - the resistance of the last 90 s on a logarithmic scale, one point for every
+//!     measurement (every `average` pulses), with the notes as the panels draw notes.
+//! Right, a column that is always there, with the Cell section: bath | seal | whole cell,
+//! the numbers of that stage, and the test pulse's controls. Along the top a bar with
+//! "stop all stimulation" (F12).
+//!
+//! The numbers are `testpulse.zig`'s, of the mean of `average` pulses; see there for what
+//! they are and where they fail. A number that could not be measured is a dash, never the
+//! last one that could.
+//!
+//! bath, seal and whole cell are the experimenter's word for where the pipette is: nothing
+//! here detects it. A press chooses the numbers shown large (bath: the pipette's
+//! resistance; seal: the seal's; whole cell: access and membrane resistance and the
+//! capacitance) and writes a note with the value of that moment, as a typed note is
+//! written.
+//!
+//! What changes an output:
+//!   - F12, anywhere, also while a note is being typed: stops the test pulse (DAC 0 to
+//!     0 V). It can only stop.
+//!   - the off | on buttons and the two steppers, by the mouse;
+//!   - the keys p ([ ] - =), only while the pointer is over the Cell column, which then
+//!     has the blue bar that marks where keys go (as a panel has). While a note is typed
+//!     no key reaches here at all (`Notes.handle` takes them first; main.zig).
+//!
+//! This file draws and keeps state; it sends nothing. What it wants done is taken from it
+//! each turn by main.zig: `takeRequest` (to the acquisition thread, which alone talks to
+//! the 1401) and `takeNote` (to the notes).
+
+const std = @import("std");
+const dimna = @import("dimna");
+const font = @import("font.zig");
+const theme = @import("theme.zig");
+const ui_mod = @import("ui.zig");
+const notes_mod = @import("notes.zig");
+const Input = @import("window.zig").Input;
+const testpulse = dimna.testpulse;
+const Colour = font.Colour;
+const log = std.log.scoped(.patch);
+
+pub const Stage = enum { bath, seal, whole_cell };
+
+/// Pulses overlaid in the current's panel.
+pub const sweeps_shown = 16;
+/// The resistance strip's span.
+pub const history_s = 90.0;
+/// The step's durations the stepper offers, ms (those the 1401 can play at this rate).
+const durations_ms = [_]f64{ 1, 2, 5, 10, 20, 50, 100, 200 };
+/// The resistance strip's scale, as log10 of megohms: 0.5 megohm to 20 gigohms.
+const log_lo = -0.30103;
+const log_hi = 4.30103;
+
+pub const Options = struct {
+    sample_rate: f64,
+    /// Channels in a frame, and which carry the current and the command.
+    channels: usize,
+    current_index: usize,
+    command_index: usize,
+    pa_per_count: f64,
+    /// mV at the cell for one count of the command channel.
+    mv_per_count: f64,
+    command_mv_per_v: f64,
+    dac_limit_mv: u32,
+    /// The pulse as the run starts it: the step in mV at the cell, and one period in ms.
+    amplitude_mv: f64,
+    period_ms: f64,
+    average: usize = 25,
+    edge_offset: f64 = 0,
+    current_name: []const u8 = "Im",
+    command_name: []const u8 = "Command",
+    /// For the top bar: what is acquired from.
+    title: []const u8 = "",
+};
+
+const Point = struct { sample: i64, mohm: f32 };
+
+/// A box of the last frame drawn, for the pointer (x, y, w, h).
+pub const Box = [4]f32;
+
+pub const Patch = struct {
+    gpa: std.mem.Allocator,
+    /// The options, but for the three texts, which are kept in `name_buf` (the layout
+    /// they come from is made anew on a restart).
+    o: Options,
+    name_buf: [3][96]u8 = undefined,
+    name_len: [3]usize = @splat(0),
+
+    stage: Stage = .bath,
+    /// The pulse as wanted: on or off, the step, and how long it lasts (half a period).
+    on: bool = true,
+    amplitude_mv: f64,
+    duration_ms: f64,
+    /// For the acquisition thread and the notes; taken by main.zig each turn.
+    request: ?dimna.types.PulseCommand = null,
+    note_buf: [notes_mod.max_text]u8 = undefined,
+    note_len: usize = 0,
+
+    /// Samples in a period, and how many of them come before the step in a sweep.
+    period: usize,
+    pre: usize,
+    meter: testpulse.Meter,
+    /// Frames waiting to be cut into sweeps: `len` of them; searched up to `scan`.
+    buf_cur: []i16,
+    buf_cmd: []i16,
+    len: usize = 0,
+    scan: usize = 0,
+    /// The sample after the last one fed.
+    next: i64 = 0,
+    /// The last `sweeps_shown` pulses' current (pA), one period each, the oldest at
+    /// `sweep_head`; their mean; and the newest pulse's command (mV).
+    sweeps: []f32,
+    sweep_head: usize = 0,
+    sweep_count: usize = 0,
+    mean: []f32,
+    command: []f32,
+
+    /// The last measurement; null before the first.
+    result: ?testpulse.Result = null,
+    windows: u64 = 0,
+    /// The resistance while the stage was the bath: the pipette's.
+    pipette_mohm: ?f64 = null,
+    history: [512]Point = undefined,
+    history_head: usize = 0,
+    history_len: usize = 0,
+
+    /// The current panel's scale: half its height in pA as 1-2-5 step `scale_step` (0 is
+    /// 1 pA), found from the measurements, and the wheel's steps on top of it.
+    scale_step: i32 = 5,
+    zoom: i32 = 0,
+    centre_pa: f64 = 0,
+
+    /// The pointer in pixels, a press of the left button not yet acted on, and the wheel.
+    mouse: [2]f32 = .{ -1, -1 },
+    click: bool = false,
+    wheel: f32 = 0,
+    /// Where the last frame put things.
+    cell_box: Box = @splat(0),
+    current_box: Box = @splat(0),
+    stop_box: Box = @splat(0),
+    stage_boxes: [3]Box = @splat(@splat(0)),
+    off_box: Box = @splat(0),
+    on_box: Box = @splat(0),
+    /// Each measurement is written to the log (DIMNA_PATCH_LOG).
+    log_windows: bool = false,
+
+    pub fn init(gpa: std.mem.Allocator, options: Options) !Patch {
+        const o = options;
+        const period: usize = @intFromFloat(@round(o.period_ms / 1000 * o.sample_rate));
+        if (period < 64 or period % 2 != 0) return error.BadTestPulse;
+        var self: Patch = .{
+            .gpa = gpa,
+            .o = o,
+            .amplitude_mv = o.amplitude_mv,
+            .duration_ms = o.period_ms / 2,
+            .period = period,
+            .pre = period / 4,
+            .meter = undefined,
+            .buf_cur = &.{},
+            .buf_cmd = &.{},
+            .sweeps = &.{},
+            .mean = &.{},
+            .command = &.{},
+        };
+        for ([_][]const u8{ o.current_name, o.command_name, o.title }, &self.name_buf, &self.name_len) |name, *buf, *len| {
+            len.* = @min(name.len, buf.len);
+            @memcpy(buf[0..len.*], name[0..len.*]);
+        }
+        self.o.current_name = "";
+        self.o.command_name = "";
+        self.o.title = "";
+        self.meter = try self.makeMeter(period);
+        errdefer self.meter.deinit(gpa);
+        try self.makeBuffers(period);
+        return self;
+    }
+
+    /// The current channel's name (0), the command's (1), the top bar's title (2).
+    fn nameOf(self: *const Patch, which: usize) []const u8 {
+        return self.name_buf[which][0..self.name_len[which]];
+    }
+
+    pub fn deinit(self: *Patch) void {
+        self.meter.deinit(self.gpa);
+        self.freeBuffers();
+    }
+
+    fn makeMeter(self: *const Patch, period: usize) !testpulse.Meter {
+        return testpulse.Meter.init(self.gpa, .{
+            .settings = .{ .sample_rate = self.o.sample_rate, .pa_per_count = self.o.pa_per_count, .mv_per_count = self.o.mv_per_count, .edge_offset = self.o.edge_offset },
+            .period = period,
+            .average = self.o.average,
+            .channels = self.o.channels,
+            .current_index = self.o.current_index,
+            .command_index = self.o.command_index,
+        });
+    }
+
+    fn freeBuffers(self: *Patch) void {
+        self.gpa.free(self.buf_cur);
+        self.gpa.free(self.buf_cmd);
+        self.gpa.free(self.sweeps);
+        self.gpa.free(self.mean);
+        self.gpa.free(self.command);
+    }
+
+    fn makeBuffers(self: *Patch, period: usize) !void {
+        const gpa = self.gpa;
+        const cur = try gpa.alloc(i16, 3 * period);
+        errdefer gpa.free(cur);
+        const cmd = try gpa.alloc(i16, 3 * period);
+        errdefer gpa.free(cmd);
+        const sweeps = try gpa.alloc(f32, sweeps_shown * period);
+        errdefer gpa.free(sweeps);
+        const mean = try gpa.alloc(f32, period);
+        errdefer gpa.free(mean);
+        const command = try gpa.alloc(f32, period);
+        self.freeBuffers();
+        self.buf_cur = cur;
+        self.buf_cmd = cmd;
+        self.sweeps = sweeps;
+        self.mean = mean;
+        self.command = command;
+        @memset(command, 0);
+        self.period = period;
+        self.pre = period / 4;
+        self.len = 0;
+        self.scan = 0;
+        self.sweep_count = 0;
+        self.sweep_head = 0;
+    }
+
+    // ---- What the user asks for ----
+
+    /// The pulse command that the present settings are.
+    fn wanted(self: *const Patch) dimna.types.PulseCommand {
+        return .{ .on = self.on, .amplitude_mv = self.amplitude_mv, .period_ms = 2 * self.duration_ms };
+    }
+
+    /// Stop all stimulation (F12, and the button in the top bar): the test pulse off. Asked
+    /// for again every time, whatever this file believes is playing.
+    pub fn stopAll(self: *Patch) void {
+        self.on = false;
+        self.request = .{ .on = false };
+    }
+
+    pub fn setOn(self: *Patch, on: bool) void {
+        self.on = on;
+        self.request = if (on) self.wanted() else .{ .on = false };
+    }
+
+    /// The pulse is off without having been asked off here (acquisition was restarted
+    /// after a read error, which never starts an output again).
+    pub fn pulseStopped(self: *Patch) void {
+        self.on = false;
+        self.request = null;
+    }
+
+    /// The largest step the DAC's limit allows, in whole mV at the cell.
+    pub fn maxAmplitude(self: *const Patch) f64 {
+        return @floor(@as(f64, @floatFromInt(self.o.dac_limit_mv)) / 1000 * self.o.command_mv_per_v + 1e-9);
+    }
+
+    pub fn stepAmplitude(self: *Patch, by: i32) void {
+        const most = self.maxAmplitude();
+        if (most < 1) return;
+        const to = std.math.clamp(@round(self.amplitude_mv) + @as(f64, @floatFromInt(by)), 1, most);
+        if (to == self.amplitude_mv) return;
+        self.amplitude_mv = to;
+        if (self.on) self.request = self.wanted();
+    }
+
+    fn durationPlayable(self: *const Patch, ms: f64) bool {
+        const points = @round(2 * ms / 1000 * self.o.sample_rate);
+        return points >= 64 and points <= dimna.ced1401.max_wave_samples and @mod(points, 2) == 0;
+    }
+
+    pub fn stepDuration(self: *Patch, by: i32) void {
+        // The next of the list above or below the present one that the 1401 can play.
+        var best: ?f64 = null;
+        for (durations_ms) |d| {
+            if (!self.durationPlayable(d)) continue;
+            if (by > 0 and d > self.duration_ms + 1e-9 and (best == null or d < best.?)) best = d;
+            if (by < 0 and d < self.duration_ms - 1e-9 and (best == null or d > best.?)) best = d;
+        }
+        const to = best orelse return;
+        const period: usize = @intFromFloat(@round(2 * to / 1000 * self.o.sample_rate));
+        var meter = self.makeMeter(period) catch return;
+        self.makeBuffers(period) catch {
+            meter.deinit(self.gpa);
+            return;
+        };
+        self.meter.deinit(self.gpa);
+        self.meter = meter;
+        self.duration_ms = to;
+        self.result = null;
+        if (self.on) self.request = self.wanted();
+    }
+
+    /// The stage the experimenter says the pipette is at, and a note of it with the value
+    /// of the moment (none when there is none).
+    pub fn setStage(self: *Patch, stage: Stage) void {
+        self.stage = stage;
+        var value_buf: [40]u8 = undefined;
+        const r = self.result;
+        var w: std.Io.Writer = .fixed(&self.note_buf);
+        switch (stage) {
+            .bath => {
+                w.writeAll("in bath") catch {};
+                if (measured(r)) |m| w.print(" {s}", .{fmtOhmsAscii(&value_buf, m.resistance_mohm)}) catch {};
+            },
+            .seal => w.writeAll("on the cell") catch {},
+            .whole_cell => {
+                w.writeAll("whole cell") catch {};
+                if (fitted(r)) |m| w.print(" Ra {s}", .{fmtOhmsAscii(&value_buf, m.access_mohm)}) catch {};
+            },
+        }
+        self.note_len = w.buffered().len;
+        if (stage == .bath) {
+            if (measured(r)) |m| self.pipette_mohm = m.resistance_mohm;
+        }
+    }
+
+    pub fn takeRequest(self: *Patch) ?dimna.types.PulseCommand {
+        defer self.request = null;
+        return self.request;
+    }
+
+    /// The note a stage button wrote, once.
+    pub fn takeNote(self: *Patch) ?[]const u8 {
+        if (self.note_len == 0) return null;
+        defer self.note_len = 0;
+        return self.note_buf[0..self.note_len];
+    }
+
+    /// F12 among this turn's keys stops all stimulation, and is taken out of them. For
+    /// main.zig to call before anything else looks at the keys (the notes above all,
+    /// which take every key while one is typed).
+    pub fn takeStopKey(self: *Patch, in: *Input) void {
+        var kept: usize = 0;
+        for (in.keys[0..in.num_keys]) |k| {
+            if (k.isNamed(.f12)) self.stopAll() else {
+                in.keys[kept] = k;
+                kept += 1;
+            }
+        }
+        in.num_keys = kept;
+    }
+
+    /// The pointer is over the Cell column: its keys act.
+    pub fn cellFocused(self: *const Patch) bool {
+        return inBox(self.cell_box, self.mouse);
+    }
+
+    /// This turn's input. `px`, `py`: the pointer, in pixels of the display. F12 is not
+    /// handled here: main.zig takes it before anything else.
+    pub fn input(self: *Patch, in: *const Input, px: f32, py: f32) void {
+        self.mouse = .{ px, py };
+        if (in.clicks > 0) self.click = true;
+        self.wheel += @floatCast(in.scroll_y);
+        if (!self.cellFocused() or in.ctrl or in.alt) return;
+        for (in.keys[0..in.num_keys]) |k| {
+            if (k.is('p')) self.setOn(!self.on);
+            if (k.is('[')) self.stepAmplitude(-1);
+            if (k.is(']')) self.stepAmplitude(1);
+            if (k.is('-')) self.stepDuration(-1);
+            if (k.is('=')) self.stepDuration(1);
+        }
+    }
+
+    // ---- Samples in ----
+
+    /// A block of frames as acquisition gave them, the first being sample `first`.
+    pub fn feed(self: *Patch, first: i64, samples: []const i16, nch: usize) void {
+        if (nch != self.o.channels or samples.len < nch) return;
+        const n = samples.len / nch;
+        if (first != self.next) {
+            // A gap, or a new run: what is waiting does not join what comes. A new run
+            // numbers its samples from 0 again: the strip's points are of another time.
+            self.len = 0;
+            self.scan = 0;
+            self.meter.reset();
+            if (first < self.next) self.history_len = 0;
+        }
+        self.next = first + @as(i64, @intCast(n));
+        self.meter.feed(samples[0 .. n * nch], self, windowDone);
+        var i: usize = 0;
+        while (i < n) {
+            const take = @min(n - i, self.buf_cur.len - self.len);
+            for (0..take) |k| {
+                self.buf_cur[self.len + k] = samples[(i + k) * nch + self.o.current_index];
+                self.buf_cmd[self.len + k] = samples[(i + k) * nch + self.o.command_index];
+            }
+            self.len += take;
+            i += take;
+            self.findSweeps();
+        }
+    }
+
+    /// Cuts the frames waiting into sweeps at the command's rising edges.
+    fn findSweeps(self: *Patch) void {
+        const mid: i32 = @intFromFloat(@max(4, @round(self.amplitude_mv / 2 / self.o.mv_per_count)));
+        var u = @max(self.scan, self.pre + 1);
+        while (u + self.period - self.pre <= self.len) {
+            if (self.buf_cmd[u - 1] < mid and self.buf_cmd[u] >= mid) {
+                self.addSweep(u - self.pre);
+                // Nothing rises again within half a period.
+                u += self.period / 2;
+            } else u += 1;
+        }
+        self.scan = u;
+        // Kept: what a sweep found next would begin with.
+        if (u > self.pre + 1) {
+            const drop = u - self.pre - 1;
+            std.mem.copyForwards(i16, self.buf_cur[0 .. self.len - drop], self.buf_cur[drop..self.len]);
+            std.mem.copyForwards(i16, self.buf_cmd[0 .. self.len - drop], self.buf_cmd[drop..self.len]);
+            self.len -= drop;
+            self.scan -= drop;
+        }
+    }
+
+    fn addSweep(self: *Patch, start: usize) void {
+        const slot = (self.sweep_head + self.sweep_count) % sweeps_shown;
+        const row = self.sweeps[slot * self.period ..][0..self.period];
+        for (row, self.command, self.buf_cur[start..][0..self.period], self.buf_cmd[start..][0..self.period]) |*pa, *mv, c, m| {
+            pa.* = @floatCast(@as(f64, @floatFromInt(c)) * self.o.pa_per_count);
+            mv.* = @floatCast(@as(f64, @floatFromInt(m)) * self.o.mv_per_count);
+        }
+        if (self.sweep_count < sweeps_shown) self.sweep_count += 1 else self.sweep_head = (self.sweep_head + 1) % sweeps_shown;
+        @memset(self.mean, 0);
+        for (0..self.sweep_count) |k| {
+            const s = self.sweeps[((self.sweep_head + k) % sweeps_shown) * self.period ..][0..self.period];
+            for (self.mean, s) |*m, v| m.* += v;
+        }
+        const n: f32 = @floatFromInt(self.sweep_count);
+        for (self.mean) |*m| m.* /= n;
+    }
+
+    fn windowDone(self: *Patch, meter: *const testpulse.Meter, r: *const testpulse.Result) void {
+        _ = meter;
+        self.result = r.*;
+        self.windows += 1;
+        const point: Point = .{ .sample = self.next, .mohm = if (r.ok) @floatCast(r.resistance_mohm) else std.math.nan(f32) };
+        self.history[(self.history_head + self.history_len) % self.history.len] = point;
+        if (self.history_len < self.history.len) self.history_len += 1 else self.history_head = (self.history_head + 1) % self.history.len;
+        if (!r.ok) {
+            // No pulse on the command: the sweeps shown are of a pulse that is gone.
+            self.sweep_count = 0;
+            self.sweep_head = 0;
+        } else {
+            if (self.stage == .bath) self.pipette_mohm = r.resistance_mohm;
+            self.rescale(r);
+        }
+        if (self.log_windows) {
+            if (!r.ok) {
+                log.info("read-out at sample {d}: no pulse on the command channel", .{self.next});
+            } else if (r.fit_ok) {
+                log.info("read-out at sample {d}: R {d:.1} MOhm, Ra {d:.2} MOhm, Rm {d:.1} MOhm, Cm {d:.1} pF, tau {d:.3} ms, hold {d:.2} pA, step {d:.2} pA for {d:.3} mV, noise {d:.2} pA", .{
+                    self.next, r.resistance_mohm, r.access_mohm, r.resistance_mohm - r.access_mohm, r.capacitance_pf, r.tau_ms, r.holding_pa, r.step_pa, r.step_mv, r.noise_pa,
+                });
+            } else log.info("read-out at sample {d}: R {d:.1} MOhm, no transient fitted, hold {d:.2} pA, step {d:.2} pA for {d:.3} mV, noise {d:.2} pA", .{
+                self.next, r.resistance_mohm, r.holding_pa, r.step_pa, r.step_mv, r.noise_pa,
+            });
+        }
+    }
+
+    /// The current panel's scale from a measurement: the step and four times the noise of
+    /// single pulses must fit in half the panel. It changes only when what is there no
+    /// longer fits, or is more than five times too wide, so that it does not flicker.
+    fn rescale(self: *Patch, r: *const testpulse.Result) void {
+        self.centre_pa = r.holding_pa + r.step_pa / 2;
+        const need = @max(1.5 * @abs(r.step_pa), 4 * r.noise_pa, 1);
+        const have = stepValue(self.scale_step);
+        if (need > have or need < have / 5) {
+            var s: i32 = 0;
+            while (stepValue(s) < need and s < 18) s += 1;
+            self.scale_step = s;
+        }
+    }
+
+    /// Half the current panel's height, in pA.
+    pub fn halfRange(self: *const Patch) f64 {
+        return stepValue(std.math.clamp(self.scale_step + self.zoom, 0, 18));
+    }
+
+    // ---- Drawing ----
+
+    fn barHeight(line_h: f32) f32 {
+        return line_h + 20;
+    }
+
+    /// Everything but the stop button, which `drawStop` puts on top of whatever else the
+    /// display draws over the top bar (an alarm). Acts on the press and the wheel that
+    /// `input` kept. `newest`: the newest sample shown. Without a font: nothing.
+    pub fn draw(self: *Patch, batch: *font.Batch, width: u32, height: u32, notes: *const notes_mod.Notes, newest: i64) void {
+        const line_h = @round(batch.font.line_height);
+        if (line_h <= 0) return;
+        const w: f32 = @floatFromInt(width);
+        const h: f32 = @floatFromInt(height);
+        const bar_h = barHeight(line_h);
+        const col_x = @round(w * 0.66);
+        const divider = colourOf(theme.panel_divider);
+
+        // The top bar.
+        _ = batch.text(12, 10, "dimna", theme.text_bright);
+        _ = batch.text(12 + batch.font.width("dimna") + 10, 10, self.nameOf(2), theme.text_dim);
+        batch.rect(0, bar_h - 1, w, 1, divider);
+
+        // The three panels.
+        const left_h = h - bar_h;
+        const cur_h = @round(left_h * 0.46);
+        const cmd_h = @round(left_h * 0.17);
+        const current: Box = .{ 0, bar_h, col_x, cur_h };
+        const command: Box = .{ 0, bar_h + cur_h, col_x, cmd_h };
+        const strip: Box = .{ 0, bar_h + cur_h + cmd_h, col_x, left_h - cur_h - cmd_h };
+        self.current_box = current;
+        // The wheel over the current: its scale, a 1-2-5 step a click.
+        if (self.wheel != 0 and inBox(current, self.mouse)) {
+            self.zoom = std.math.clamp(self.zoom + @as(i32, if (self.wheel < 0) -1 else 1), -18, 18);
+        }
+        self.drawCurrent(batch, current, line_h);
+        batch.rect(0, command[1], col_x, 1, divider);
+        self.drawCommand(batch, command, line_h);
+        batch.rect(0, strip[1], col_x, 1, divider);
+        self.drawStrip(batch, strip, line_h, notes, newest);
+
+        // The column.
+        batch.rect(col_x, bar_h, 1, h - bar_h, divider);
+        self.cell_box = .{ col_x + 1, bar_h, w - col_x - 1, h - bar_h };
+        if (self.cellFocused()) batch.rect(col_x + 1, bar_h, w - col_x - 1, 3, colourOf(theme.target_bar));
+        self.drawCell(batch, col_x + 1, bar_h, w, line_h);
+        self.click = false;
+        self.wheel = 0;
+    }
+
+    /// The stop button, at the right of the top bar. Returns nothing; a press on it (kept
+    /// by `input`, and looked at here before `draw` forgets it) stops the pulse.
+    pub fn drawStop(self: *Patch, batch: *font.Batch, width: u32) void {
+        const line_h = @round(batch.font.line_height);
+        if (line_h <= 0) return;
+        const label = "Stop test pulse   F12";
+        const bw = @round(batch.font.width(label)) + 28;
+        const box: Box = .{ @as(f32, @floatFromInt(width)) - bw - 8, 5, bw, line_h + 10 };
+        self.stop_box = box;
+        const hot = inBox(box, self.mouse);
+        batch.rect(box[0], box[1], box[2], box[3], if (hot) theme.stop_stimulation_hover else theme.stop_stimulation);
+        _ = batch.text(box[0] + 14, box[1] + 5, label, theme.stop_stimulation_text);
+    }
+
+    /// A press on the stop button: looked for before `draw` acts on the press.
+    fn stopPressed(self: *const Patch) bool {
+        return self.click and inBox(self.stop_box, self.mouse);
+    }
+
+    fn drawCurrent(self: *Patch, batch: *font.Batch, r: Box, line_h: f32) void {
+        const period: f32 = @floatFromInt(self.period);
+        const x_edge = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre)) / period);
+        const x_end = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre + self.period / 2)) / period);
+        // The step: washed, with the line at its start.
+        batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
+        batch.rect(x_edge, r[1], 1, r[3], theme.trigger_line);
+
+        const half = self.halfRange();
+        const top = r[1] + line_h + 8;
+        const bottom = r[1] + r[3] - line_h - 6;
+        const view: View = .{ .x = r[0], .w = r[2], .top = top, .bottom = bottom, .centre = self.centre_pa, .half = half };
+        // Eight divisions: a tick at each on the left edge.
+        for (0..9) |k| {
+            const y = @round(top + (bottom - top) * @as(f32, @floatFromInt(k)) / 8);
+            batch.rect(r[0], y, 5, 1, theme.text_dim);
+        }
+        var dim = traceColour(0);
+        dim[3] = 70;
+        for (0..self.sweep_count) |k| {
+            const s = self.sweeps[((self.sweep_head + k) % sweeps_shown) * self.period ..][0..self.period];
+            view.trace(batch, s, 512, 1, dim);
+        }
+        if (self.sweep_count > 0) view.trace(batch, self.mean, @intFromFloat(r[2]), 1.5, traceColour(0));
+
+        // The levels before and during the step, and the step between them.
+        var buf: [96]u8 = undefined;
+        if (measured(self.result)) |m| {
+            const y_hold = view.y(m.holding_pa);
+            const y_step = view.y(m.holding_pa + m.step_pa);
+            dashed(batch, r[0], r[2], y_hold, theme.text_dim);
+            dashed(batch, r[0], r[2], y_step, theme.text_dim);
+            _ = batch.label(r[0] + 10, y_hold + 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{m.holding_pa}) catch "", theme.text_dim);
+            _ = batch.label(r[0] + 10, y_step - line_h - 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{m.holding_pa + m.step_pa}) catch "", theme.text_dim);
+            const bx = @min(x_end + 24, r[0] + r[2] - 150);
+            batch.rect(bx, @min(y_hold, y_step), 1, @abs(y_hold - y_step) + 1, theme.text_bright);
+            _ = batch.label(bx + 8, (y_hold + y_step) / 2 - line_h / 2, std.fmt.bufPrint(&buf, "{d:.1} pA for {d:.2} mV", .{ m.step_pa, m.step_mv }) catch "", theme.text_bright);
+        }
+
+        // The title, and the time axis.
+        var x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(0), theme.text_bright) + 8;
+        if (self.on) {
+            x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "test pulse {d} mV, {d} ms, {d:.0} Hz", .{ self.amplitude_mv, self.duration_ms, 500 / self.duration_ms }) catch "", theme.text_dim) + 8;
+        } else x = batch.label(x, r[1] + 5, "test pulse off", theme.text_warn) + 8;
+        x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "", theme.text_dim) + 8;
+        if (self.sweep_count > 0) _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pulses and their mean", .{self.sweep_count}) catch "", theme.text_dim);
+        const y_axis = r[1] + r[3] - line_h - 3;
+        _ = batch.label(r[0] + 10, y_axis, std.fmt.bufPrint(&buf, "-{d} ms", .{self.duration_ms / 2}) catch "", theme.text_dim);
+        _ = batch.label(x_edge + 6, y_axis, "0", theme.text_dim);
+        const last = std.fmt.bufPrint(&buf, "+{d} ms", .{self.duration_ms * 1.5}) catch "";
+        _ = batch.label(r[0] + r[2] - batch.font.width(last) - 10, y_axis, last, theme.text_dim);
+    }
+
+    fn drawCommand(self: *Patch, batch: *font.Batch, r: Box, line_h: f32) void {
+        const period: f32 = @floatFromInt(self.period);
+        const x_edge = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre)) / period);
+        const x_end = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre + self.period / 2)) / period);
+        batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
+        batch.rect(x_edge, r[1], 1, r[3], theme.trigger_line);
+        // From half a step under 0 to half a step over the step.
+        const amp = @max(self.amplitude_mv, 0.1);
+        const view: View = .{ .x = r[0], .w = r[2], .top = r[1] + line_h + 8, .bottom = r[1] + r[3] - 6, .centre = amp / 2, .half = amp };
+        if (self.sweep_count > 0) view.trace(batch, self.command, @intFromFloat(r[2]), 1.5, traceColour(1));
+        var buf: [96]u8 = undefined;
+        const x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(1), theme.text_bright) + 8;
+        _ = batch.label(x, r[1] + 5, "command at the cell, from the holding potential", theme.text_dim);
+        _ = batch.label(r[0] + 10, view.y(0) - line_h - 2, "0 mV", theme.text_dim);
+        if (measured(self.result)) |m| {
+            _ = batch.label(x_edge + 8, view.y(amp) + 3, std.fmt.bufPrint(&buf, "+{d:.2} mV", .{m.step_mv}) catch "", theme.text_dim);
+        }
+    }
+
+    fn drawStrip(self: *Patch, batch: *font.Batch, r: Box, line_h: f32, notes: *const notes_mod.Notes, newest: i64) void {
+        const span = history_s * self.o.sample_rate;
+        const top = r[1] + line_h + 10;
+        const bottom = r[1] + r[3] - 8;
+        var buf: [96]u8 = undefined;
+        // A line and a label at each decade.
+        for ([_][]const u8{ "1 M\u{3A9}", "10 M\u{3A9}", "100 M\u{3A9}", "1 G\u{3A9}", "10 G\u{3A9}" }, 0..) |name, decade| {
+            const y = @round(stripY(top, bottom, @floatFromInt(decade)));
+            dashed(batch, r[0], r[2], y, theme.rule);
+            _ = batch.label(r[0] + 10, y - line_h - 1, name, theme.text_dim);
+        }
+        // The notes of the last 90 s, as a panel draws them.
+        var k: usize = 0;
+        while (notes.recentNote(k)) |note| : (k += 1) {
+            const age: f64 = @floatFromInt(newest - note.sample);
+            if (age < 0 or age > span) continue;
+            const x = @round(r[0] + r[2] * @as(f32, @floatCast(1 - age / span)));
+            batch.rect(x, r[1], 1, r[3], theme.note_line);
+            if (x + 60 < r[0] + r[2]) _ = batch.label(x + 5, r[1] + line_h + 12, notes_mod.prefix(note.text(), 40), theme.note_text);
+        }
+        // The points, joined where both ends were measured.
+        const colour = traceColour(2);
+        var prev: ?[2]f32 = null;
+        var last: ?struct { at: [2]f32, mohm: f32 } = null;
+        for (0..self.history_len) |i| {
+            const p = self.history[(self.history_head + i) % self.history.len];
+            const age: f64 = @floatFromInt(newest - p.sample);
+            if (age > span or std.math.isNan(p.mohm) or p.mohm <= 0) {
+                prev = null;
+                continue;
+            }
+            const at: [2]f32 = .{
+                r[0] + r[2] * @as(f32, @floatCast(1 - @max(age, 0) / span)),
+                stripY(top, bottom, @log10(p.mohm)),
+            };
+            if (prev) |q| batch.line(q[0], q[1], at[0], at[1], 1.5, colour) else batch.rect(@round(at[0]) - 1, @round(at[1]) - 1, 2, 2, colour);
+            prev = at;
+            last = .{ .at = at, .mohm = p.mohm };
+        }
+        if (last) |l| {
+            if (prev != null) {
+                batch.rect(@round(l.at[0]) - 3, @round(l.at[1]) - 3, 6, 6, colour);
+                const text = fmtOhms(&buf, l.mohm);
+                _ = batch.label(@min(l.at[0] + 8, r[0] + r[2]) - batch.font.width(text) - 20, l.at[1] - line_h - 6, text, colour);
+            }
+        }
+        var x = batch.label(r[0] + 10, r[1] + 5, "Resistance", theme.text_bright) + 8;
+        x = batch.label(x, r[1] + 5, "last 90 s   log scale", theme.text_dim) + 8;
+        const every = @as(f64, @floatFromInt(self.o.average * self.period)) / self.o.sample_rate;
+        _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "one point per {d:.2} s ({d} pulses)", .{ every, self.o.average }) catch "", theme.text_dim);
+    }
+
+    /// The Cell section, from (x0, y0) to the display's right edge `right`.
+    fn drawCell(self: *Patch, batch: *font.Batch, x0: f32, y0: f32, right: f32, line_h: f32) void {
+        var ui: ui_mod.Ui = .{
+            .batch = batch,
+            .mouse_x = self.mouse[0],
+            .mouse_y = self.mouse[1],
+            .clicked = self.click,
+            .wheel = self.wheel,
+            .left = x0 + 12,
+            .x = x0 + 12,
+            .y = y0 + 12,
+            .width = right,
+        };
+        // The stop button is drawn later, over this: a press on it is its own.
+        if (self.stopPressed()) {
+            ui.clicked = false;
+            self.stopAll();
+        }
+        _ = ui.heading("Cell", true);
+        const stages = [_]struct { stage: Stage, label: []const u8 }{
+            .{ .stage = .bath, .label = "bath" },
+            .{ .stage = .seal, .label = "seal" },
+            .{ .stage = .whole_cell, .label = "whole cell" },
+        };
+        var pressed: ?Stage = null;
+        for (stages, &self.stage_boxes) |s, *box| {
+            box.* = .{ ui.x, ui.y, @round(batch.font.width(s.label)) + 18, line_h + 8 };
+            if (ui.button(s.label, self.stage == s.stage)) pressed = s.stage;
+        }
+        if (pressed) |s| self.setStage(s);
+        ui.newline();
+
+        // The numbers of this stage, large. A dash where there is none.
+        const r = self.result;
+        var bufs: [3][24]u8 = undefined;
+        const col_w = @floor((right - x0 - 24) / 3);
+        var y = ui.y + 4;
+        const x = x0 + 12;
+        switch (self.stage) {
+            .bath, .seal => {
+                const value: Value = if (measured(r)) |m| ohms(&bufs[0], m.resistance_mohm) else .none;
+                y = readout(batch, x, y, if (self.stage == .bath) "pipette resistance" else "seal resistance", value, true);
+            },
+            .whole_cell => {
+                const fit = fitted(r);
+                const yb = readout(batch, x, y, "access resistance", if (fit) |m| ohms(&bufs[0], m.access_mohm) else .none, true);
+                _ = readout(batch, x + col_w, y, "membrane resistance", if (fit) |m| ohms(&bufs[1], m.resistance_mohm - m.access_mohm) else .none, true);
+                _ = readout(batch, x + 2 * col_w, y, "capacitance", if (fit) |m| .init(std.fmt.bufPrint(&bufs[2], "{d:.1}", .{m.capacitance_pf}) catch "", "pF") else .none, true);
+                y = yb;
+            },
+        }
+        // Smaller: what holds at every stage.
+        y += 6;
+        const hold: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[0], "{d:.1}", .{m.holding_pa}) catch "", "pA") else .none;
+        const noise: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[1], "{d:.2}", .{m.noise_pa}) catch "", "pA") else .none;
+        const yb = readout(batch, x, y, "holding current", hold, false);
+        _ = readout(batch, x + col_w, y, "noise, rms", noise, false);
+        switch (self.stage) {
+            .bath => {},
+            .seal => if (self.pipette_mohm) |p| {
+                _ = readout(batch, x + 2 * col_w, y, "pipette in bath", ohms(&bufs[2], p), false);
+            },
+            .whole_cell => _ = readout(batch, x + 2 * col_w, y, "total resistance", if (measured(r)) |m| ohms(&bufs[2], m.resistance_mohm) else .none, false),
+        }
+        y = yb + 10;
+        batch.rect(x0 + 12, y, right - x0 - 24, 1, theme.rule);
+
+        // The test pulse.
+        ui.y = y + 10;
+        ui.x = ui.left;
+        ui.text("test pulse", theme.text_dim);
+        self.off_box = .{ ui.x, ui.y, @round(batch.font.width("off")) + 18, line_h + 8 };
+        if (ui.button("off", !self.on)) self.setOn(false);
+        self.on_box = .{ ui.x, ui.y, @round(batch.font.width("on")) + 18, line_h + 8 };
+        if (ui.button("on", self.on)) self.setOn(true);
+        ui.space(10);
+        var text: [96]u8 = undefined;
+        const amp_step = ui.stepper("", std.fmt.bufPrint(&text, "{d} mV", .{self.amplitude_mv}) catch "", 52);
+        if (amp_step != 0) self.stepAmplitude(amp_step);
+        const dur_step = ui.stepper("", std.fmt.bufPrint(&text, "{d} ms", .{self.duration_ms}) catch "", 52);
+        if (dur_step != 0) self.stepDuration(dur_step);
+        ui.newline();
+        if (self.on) {
+            ui.text(std.fmt.bufPrint(&text, "{d:.0} mV on DAC 0; its limit is {d} mV ({d} mV at the cell)", .{
+                self.amplitude_mv / self.o.command_mv_per_v * 1000, self.o.dac_limit_mv, self.maxAmplitude(),
+            }) catch "", theme.text_dim);
+        } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
+        ui.newline();
+        ui.text("On, or a change while on, starts sampling again: a short gap.", theme.text_dim);
+    }
+};
+
+/// A number and its unit, or nothing measured.
+const Value = union(enum) {
+    none,
+    some: struct { number: []const u8, unit: []const u8 },
+
+    fn init(number: []const u8, unit: []const u8) Value {
+        return .{ .some = .{ .number = number, .unit = unit } };
+    }
+};
+
+/// The measurement, if it found a pulse and a current with it.
+fn measured(r: ?testpulse.Result) ?testpulse.Result {
+    const m = r orelse return null;
+    return if (m.ok) m else null;
+}
+
+/// The measurement, if its transient was fitted too.
+fn fitted(r: ?testpulse.Result) ?testpulse.Result {
+    const m = measured(r) orelse return null;
+    return if (m.fit_ok) m else null;
+}
+
+/// A label, and under it the number (large or not) with its unit; a dash for none.
+/// Returns the y under it.
+fn readout(batch: *font.Batch, x: f32, y: f32, label: []const u8, value: Value, large: bool) f32 {
+    const f = batch.font;
+    const line_h = @round(f.line_height);
+    _ = batch.text(x, y, label, theme.text_dim);
+    const ny = y + line_h + 2;
+    switch (value) {
+        .none => {
+            // The dash sits where a number's middle would be.
+            const h = if (large) @round(f.bigLineHeight()) else line_h;
+            _ = batch.text(x, ny + (h - line_h) / 2, "\u{2013}", theme.text_dim);
+            return ny + h;
+        },
+        .some => |v| {
+            if (!large) {
+                const after = batch.text(x, ny, v.number, theme.text_bright);
+                _ = batch.text(after + 4, ny, v.unit, theme.text_bright);
+                return ny + line_h;
+            }
+            const after = batch.textBig(x, ny, v.number, theme.text_bright);
+            // The unit on the number's baseline.
+            const drop = if (f.has_big) @round(f.big_ascent) - @round(f.ascent) else 0;
+            _ = batch.text(after + 6, ny + drop, v.unit, theme.text_bright);
+            return ny + @round(f.bigLineHeight());
+        },
+    }
+}
+
+/// A resistance as a number and "MΩ" or "GΩ": three figures.
+fn ohms(buf: []u8, mohm: f64) Value {
+    const g = mohm >= 1000;
+    const v = if (g) mohm / 1000 else mohm;
+    const number = if (v >= 100)
+        std.fmt.bufPrint(buf, "{d:.0}", .{v})
+    else if (v >= 10)
+        std.fmt.bufPrint(buf, "{d:.1}", .{v})
+    else
+        std.fmt.bufPrint(buf, "{d:.2}", .{v});
+    return .init(number catch "", if (g) "G\u{3A9}" else "M\u{3A9}");
+}
+
+fn fmtOhms(buf: []u8, mohm: f64) []const u8 {
+    var number: [24]u8 = undefined;
+    const v = ohms(&number, mohm).some;
+    return std.fmt.bufPrint(buf, "{s} {s}", .{ v.number, v.unit }) catch "";
+}
+
+/// For a note (plain ASCII in the recording's files): "4.60 MOhm", "1.04 GOhm".
+fn fmtOhmsAscii(buf: []u8, mohm: f64) []const u8 {
+    var number: [24]u8 = undefined;
+    const v = ohms(&number, mohm).some;
+    return std.fmt.bufPrint(buf, "{s} {s}", .{ v.number, if (mohm >= 1000) "GOhm" else "MOhm" }) catch "";
+}
+
+/// 1, 2, 5, 10, 20, 50, ...: step `s` of them (0 is 1).
+fn stepValue(s: i32) f64 {
+    const mantissa = [_]f64{ 1, 2, 5 };
+    return mantissa[@intCast(@mod(s, 3))] * std.math.pow(f64, 10, @floatFromInt(@divFloor(s, 3)));
+}
+
+fn stripY(top: f32, bottom: f32, log_mohm: f32) f32 {
+    const f = (std.math.clamp(log_mohm, log_lo, log_hi) - log_lo) / (log_hi - log_lo);
+    return bottom - (bottom - top) * f;
+}
+
+fn inBox(b: Box, at: [2]f32) bool {
+    return at[0] >= b[0] and at[0] < b[0] + b[2] and at[1] >= b[1] and at[1] < b[1] + b[3];
+}
+
+fn colourOf(c: [4]f32) Colour {
+    var out: Colour = undefined;
+    for (&out, c) |*o, v| o.* = @intFromFloat(std.math.clamp(@round(v * 255), 0, 255));
+    return out;
+}
+
+/// The display's trace colour `i`, as the batch takes colours.
+fn traceColour(i: usize) Colour {
+    const c = theme.trace[i & 7];
+    return colourOf(.{ c[0], c[1], c[2], 1 });
+}
+
+/// A dashed line across: 4 pixels on, 4 off.
+fn dashed(batch: *font.Batch, x: f32, w: f32, y: f32, colour: Colour) void {
+    var at: f32 = 0;
+    while (at < w) : (at += 8) batch.rect(x + at, @round(y), @min(4, w - at), 1, colour);
+}
+
+/// Where values are in a panel: `centre` at the middle between `top` and `bottom`, `half`
+/// from there to either. What is outside is drawn at the edge it left by.
+const View = struct {
+    x: f32,
+    w: f32,
+    top: f32,
+    bottom: f32,
+    centre: f64,
+    half: f64,
+
+    fn y(self: View, value: f64) f32 {
+        const mid = (self.top + self.bottom) / 2;
+        const at = mid - @as(f32, @floatCast((value - self.centre) / self.half)) * (self.bottom - self.top) / 2;
+        return std.math.clamp(at, self.top, self.bottom);
+    }
+
+    /// `values` across the panel's width: joined point to point when there are no more of
+    /// them than `most`, else as that many columns from each one's least to its greatest.
+    /// A stretch wholly outside is not drawn.
+    fn trace(self: View, batch: *font.Batch, values: []const f32, most: usize, thick: f32, colour: Colour) void {
+        const n = values.len;
+        if (n < 2 or most < 2) return;
+        if (n <= most) {
+            var px = self.x;
+            var py = self.y(values[0]);
+            for (values[1..], 1..) |v, k| {
+                const x = self.x + self.w * @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(n));
+                const yv = self.y(v);
+                if (!((py == self.top and yv == self.top) or (py == self.bottom and yv == self.bottom))) batch.line(px, py, x, yv, thick, colour);
+                px = x;
+                py = yv;
+            }
+            return;
+        }
+        const col_w = self.w / @as(f32, @floatFromInt(most));
+        var prev_y: ?f32 = null;
+        for (0..most) |c| {
+            const from = c * n / most;
+            const to = @max(from + 1, (c + 1) * n / most);
+            var lo = values[from];
+            var hi = values[from];
+            for (values[from..to]) |v| {
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+            var y_top = self.y(hi);
+            var y_bottom = self.y(lo);
+            // Joined to the column before, so that a slope has no holes.
+            if (prev_y) |p| {
+                y_top = @min(y_top, p);
+                y_bottom = @max(y_bottom, p);
+            }
+            prev_y = (self.y(hi) + self.y(lo)) / 2;
+            if (y_top == y_bottom and (y_top == self.top or y_top == self.bottom)) continue;
+            batch.rect(self.x + col_w * @as(f32, @floatFromInt(c)), y_top, @max(1, col_w), @max(thick, y_bottom - y_top), colour);
+        }
+    }
+};
+
+// ---- Tests ----
+//
+// The patch display drawn into a batch with the display tests' hand-made font (every
+// character 8 pixels wide, a 1x1 quad that names it; no large figures, so a read-out's
+// number is an ordinary text run), and read back as text: `display.writeQuads`.
+
+const testing = std.testing;
+const display_mod = @import("display.zig");
+const gaussian = dimna.ced1401_fake.gaussian;
+
+/// What is on the headstage of the rig these tests imitate: a resistor of `rm` megohms, or
+/// with `cm` a cell behind `ra`.
+const Cell = struct { ra: f64 = 0, rm: f64, cm: f64 = 0, noise: f64 = 0 };
+
+const TestRig = struct {
+    patch: Patch,
+    face: font.Font,
+    vertices: []font.Vertex,
+    notes: notes_mod.Notes = .{},
+    cell: Cell = .{ .rm = 5 },
+    /// The pulse the imitated 1401 plays: the step in counts (0: none) and its period.
+    step: i16 = 1638,
+    period: usize = 400,
+    /// The next sample to make, and where the pulse's periods count from.
+    n: i64 = 0,
+    origin: i64 = 0,
+
+    const v_per_count = 5.0 / 32768.0;
+
+    fn init(self: *TestRig) !void {
+        self.* = .{
+            .patch = try Patch.init(testing.allocator, .{
+                .sample_rate = 20_000,
+                .channels = 2,
+                .current_index = 0,
+                .command_index = 1,
+                .pa_per_count = v_per_count * 2000,
+                .mv_per_count = v_per_count * 20,
+                .command_mv_per_v = 20,
+                .dac_limit_mv = 300,
+                .amplitude_mv = 5,
+                .period_ms = 20,
+                .current_name = "Im1",
+                .command_name = "Vcmd1",
+                .title = "simulated CED Power1401",
+            }),
+            .face = display_mod.frameFont(16, false),
+            .vertices = try testing.allocator.alloc(font.Vertex, display_mod.max_text_vertices),
+        };
+    }
+
+    fn deinit(self: *TestRig) void {
+        self.patch.deinit();
+        testing.allocator.free(self.vertices);
+    }
+
+    /// Frame `i`: the current and the command, as the 1401's ADC would give them.
+    fn frame(self: *const TestRig, i: i64) [2]i16 {
+        const c = self.cell;
+        const half = self.period / 2;
+        // The step shows from the sample after the period begins, as on the rig.
+        const phase: usize = @intCast(@mod(i - self.origin - 1, @as(i64, @intCast(self.period))));
+        const up = phase < half and self.step != 0;
+        const step_mv = @as(f64, @floatFromInt(self.step)) * v_per_count * 20;
+        var pa: f64 = 0;
+        if (c.cm <= 0 or c.ra <= 0) {
+            if (up) pa = step_mv / c.rm * 1000;
+        } else if (self.step != 0) {
+            const tau = c.cm * 1e-12 * (c.ra * c.rm / (c.ra + c.rm)) * 1e6;
+            const since = @as(f64, @floatFromInt(if (phase < half) phase else phase - half)) / 20_000.0;
+            const jump = step_mv * (1 / c.ra - 1 / (c.ra + c.rm)) * 1000 * @exp(-since / tau);
+            pa = if (phase < half) step_mv / (c.ra + c.rm) * 1000 + jump else -jump;
+        }
+        pa += c.noise * gaussian(@intCast(i));
+        return .{ @intFromFloat(std.math.clamp(@round(pa / 2000 / v_per_count), -32768, 32767)), if (up) self.step else 0 };
+    }
+
+    fn feed(self: *TestRig, seconds: f64) void {
+        var block: [2 * 64]i16 = undefined;
+        const end = self.n + @as(i64, @intFromFloat(seconds * 20_000));
+        while (self.n < end) {
+            const k: usize = @intCast(@min(64, end - self.n));
+            for (0..k) |j| {
+                const f = self.frame(self.n + @as(i64, @intCast(j)));
+                block[2 * j] = f[0];
+                block[2 * j + 1] = f[1];
+            }
+            self.patch.feed(self.n, block[0 .. 2 * k], 2);
+            self.n += @intCast(k);
+        }
+    }
+
+    /// Draws a frame of 1400 by 870 and returns it as text (the caller frees it).
+    fn draw(self: *TestRig) ![]u8 {
+        var batch: font.Batch = .{ .font = &self.face, .vertices = self.vertices };
+        self.patch.draw(&batch, 1400, 870, &self.notes, self.n);
+        self.patch.drawStop(&batch, 1400);
+        // A full batch drops quads silently.
+        try testing.expect(batch.len + 6 <= self.vertices.len);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        errdefer out.deinit();
+        _ = try display_mod.writeQuads(&out.writer, self.vertices[0..batch.len]);
+        return out.toOwnedSlice();
+    }
+
+    /// A frame with the pointer at the middle of `box` and the left button pressed, then
+    /// one more (what the press changed is drawn in the next).
+    fn press(self: *TestRig, which: *const Box) !void {
+        // Where the box is now.
+        testing.allocator.free(try self.draw());
+        const box = which.*;
+        var in: Input = .{};
+        in.clicks = 1;
+        self.patch.input(&in, box[0] + box[2] / 2, box[1] + box[3] / 2);
+        testing.allocator.free(try self.draw());
+    }
+
+    fn keyAt(self: *TestRig, c: u8, x: f32, y: f32) void {
+        var in: Input = .{};
+        in.keys[0] = .{ .char = c };
+        in.num_keys = 1;
+        self.patch.input(&in, x, y);
+    }
+
+    /// Whether the frame has a text run that is exactly `string`.
+    fn has(text: []const u8, string: []const u8) bool {
+        var buf: [200]u8 = undefined;
+        const needle = std.fmt.bufPrint(&buf, " \"{s}\"\n", .{string}) catch return false;
+        return std.mem.indexOf(u8, text, needle) != null;
+    }
+
+    fn expectHas(text: []const u8, string: []const u8) !void {
+        if (!has(text, string)) {
+            std.debug.print("no text \"{s}\" in:\n{s}\n", .{ string, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+};
+
+test "bath: the pipette's resistance large, the levels marked, a point on the strip; the press writes a note" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // Before anything is measured: dashes, and nothing claimed.
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "pipette resistance");
+    try TestRig.expectHas(text, "\u{2013}");
+    try testing.expect(!TestRig.has(text, "M?"));
+    testing.allocator.free(text);
+
+    rig.feed(2.0);
+    text = try rig.draw();
+    defer testing.allocator.free(text);
+    const r = rig.patch.result.?;
+    try testing.expect(r.ok and !r.fit_ok);
+    try testing.expectApproxEqRel(5.0, r.resistance_mohm, 0.01);
+    // The top bar, the three panels' titles and the column.
+    try TestRig.expectHas(text, "dimna");
+    try TestRig.expectHas(text, "simulated CED Power1401");
+    try TestRig.expectHas(text, "Stop test pulse   F12");
+    try TestRig.expectHas(text, "Im1");
+    try TestRig.expectHas(text, "test pulse 5 mV, 10 ms, 50 Hz");
+    try TestRig.expectHas(text, "16 pulses and their mean");
+    try TestRig.expectHas(text, "-5 ms");
+    try TestRig.expectHas(text, "+15 ms");
+    try TestRig.expectHas(text, "Vcmd1");
+    try TestRig.expectHas(text, "Resistance");
+    try TestRig.expectHas(text, "one point per 0.50 s (25 pulses)");
+    // The read-out: 5 megohms (the frame font has no omega: "?"), nothing of a cell.
+    try TestRig.expectHas(text, "pipette resistance");
+    try TestRig.expectHas(text, "5.00");
+    try TestRig.expectHas(text, "M?");
+    try testing.expect(!TestRig.has(text, "access resistance") and !TestRig.has(text, "seal resistance"));
+    try TestRig.expectHas(text, "holding current");
+    try TestRig.expectHas(text, "noise, rms");
+    // 1638 counts of command are 4.9988 mV: 999.8 pA through 5 megohms.
+    try TestRig.expectHas(text, "999.8 pA for 5.00 mV");
+    try TestRig.expectHas(text, "999.8 pA");
+    try TestRig.expectHas(text, "0.0 pA");
+    try TestRig.expectHas(text, "5.00 M?"); // the strip's newest point
+    try testing.expectEqual(3, rig.patch.history_len);
+    // The scale took the step in: 2000 pA either way, 500 a division.
+    try testing.expectEqual(2000.0, rig.patch.halfRange());
+    try TestRig.expectHas(text, "500 pA/div");
+    // The stop button is the puce, and nothing else is.
+    var puce: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.startsWith(u8, l, "rect") and std.mem.indexOf(u8, l, "{ 204, 136, 153, 255 }") != null) puce += 1;
+    }
+    try testing.expectEqual(1, puce);
+
+    // The bath button: a note with the value, once.
+    try testing.expect(rig.patch.takeNote() == null);
+    try rig.press(&rig.patch.stage_boxes[0]);
+    try testing.expectEqualStrings("in bath 5.00 MOhm", rig.patch.takeNote().?);
+    try testing.expect(rig.patch.takeNote() == null);
+    try testing.expect(rig.patch.takeRequest() == null);
+}
+
+test "seal: gigohms and nothing to fit; whole cell then shows dashes until there is a cell, then its numbers" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.2);
+    // On the cell: the experimenter says so, and the seal forms.
+    try rig.press(&rig.patch.stage_boxes[1]);
+    try testing.expectEqual(Stage.seal, rig.patch.stage);
+    try testing.expectEqualStrings("on the cell", rig.patch.takeNote().?);
+    rig.cell = .{ .rm = 2000 };
+    rig.feed(1.2);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "seal resistance");
+    // 2.5 pA is 8 counts of the ADC: 2.05 gigohms as it reads.
+    try testing.expectApproxEqRel(2000.0, rig.patch.result.?.resistance_mohm, 0.05);
+    try TestRig.expectHas(text, "2.05");
+    try TestRig.expectHas(text, "G?");
+    // What it was in the bath is kept beside it.
+    try TestRig.expectHas(text, "pipette in bath");
+    try TestRig.expectHas(text, "5.00");
+    try testing.expect(!rig.patch.result.?.fit_ok);
+    testing.allocator.free(text);
+
+    // Whole cell pressed with only a seal there: no access, membrane or capacitance is
+    // made up, and the note has no value.
+    try rig.press(&rig.patch.stage_boxes[2]);
+    try testing.expectEqualStrings("whole cell", rig.patch.takeNote().?);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "access resistance");
+    try TestRig.expectHas(text, "membrane resistance");
+    try TestRig.expectHas(text, "capacitance");
+    var dashes: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, text, at, " \"\u{2013}\"\n")) |i| : (at = i + 1) dashes += 1;
+    try testing.expectEqual(3, dashes);
+    try testing.expect(!TestRig.has(text, "pF"));
+    // The total is measured, and shown small.
+    try TestRig.expectHas(text, "total resistance");
+    try TestRig.expectHas(text, "2.05");
+    testing.allocator.free(text);
+
+    // Break-in: 10 megohms into 505 megohms and 34 pF.
+    rig.cell = .{ .ra = 10, .rm = 505, .cm = 34 };
+    rig.feed(1.2);
+    const r = rig.patch.result.?;
+    try testing.expect(r.fit_ok);
+    try testing.expectApproxEqRel(10.0, r.access_mohm, 0.03);
+    try testing.expectApproxEqRel(505.0, r.resistance_mohm - r.access_mohm, 0.03);
+    try testing.expectApproxEqRel(34.0, r.capacitance_pf, 0.04);
+    text = try rig.draw();
+    defer testing.allocator.free(text);
+    var b: [3][24]u8 = undefined;
+    try TestRig.expectHas(text, ohms(&b[0], r.access_mohm).some.number);
+    try TestRig.expectHas(text, ohms(&b[1], r.resistance_mohm - r.access_mohm).some.number);
+    try TestRig.expectHas(text, std.fmt.bufPrint(&b[2], "{d:.1}", .{r.capacitance_pf}) catch unreachable);
+    try TestRig.expectHas(text, "pF");
+    try testing.expect(!TestRig.has(text, "\u{2013}"));
+    // The transient is far off the scale that shows the steady step: drawn, clipped.
+    try testing.expect(rig.patch.halfRange() <= 50);
+    try rig.press(&rig.patch.stage_boxes[2]);
+    var note_buf: [64]u8 = undefined;
+    var v: [40]u8 = undefined;
+    try testing.expectEqualStrings(std.fmt.bufPrint(&note_buf, "whole cell Ra {s}", .{fmtOhmsAscii(&v, r.access_mohm)}) catch unreachable, rig.patch.takeNote().?);
+}
+
+test "the pulse's controls: off and on by the buttons; the keys only with the pointer over the Cell column; within the limit" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.0);
+    testing.allocator.free(try rig.draw());
+    const p = &rig.patch;
+    try testing.expect(p.on and p.takeRequest() == null);
+
+    // off: asked for, said, and with no pulse on the command the numbers go to dashes.
+    try rig.press(&p.off_box);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    try testing.expect(!p.on);
+    rig.step = 0;
+    rig.feed(1.2);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "off: DAC 0 is at 0 V");
+    try TestRig.expectHas(text, "test pulse off");
+    try TestRig.expectHas(text, "\u{2013}");
+    try testing.expect(!TestRig.has(text, "5.00") and !TestRig.has(text, "M?"));
+    try testing.expectEqual(0, p.sweep_count);
+    testing.allocator.free(text);
+
+    // on: asked for with the amplitude and the period.
+    try rig.press(&p.on_box);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 5, .period_ms = 20 }, p.takeRequest().?);
+    rig.step = 1638;
+    rig.feed(1.2);
+
+    // Keys with the pointer over the current's panel: nothing.
+    const cur = p.current_box;
+    for ("p[]-=") |c| rig.keyAt(c, cur[0] + 50, cur[1] + 50);
+    try testing.expect(p.on and p.amplitude_mv == 5 and p.duration_ms == 10 and p.takeRequest() == null);
+    // Over the Cell column: ] steps the amplitude up to what the DAC's limit allows (300
+    // mV at 20 mV/V is 6 mV), and no further.
+    const cx = p.cell_box[0] + 40;
+    const cy = p.cell_box[1] + 300;
+    try testing.expectEqual(6.0, p.maxAmplitude());
+    rig.keyAt(']', cx, cy);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 6, .period_ms = 20 }, p.takeRequest().?);
+    rig.keyAt(']', cx, cy);
+    try testing.expect(p.amplitude_mv == 6 and p.takeRequest() == null);
+    for (0..8) |_| rig.keyAt('[', cx, cy);
+    try testing.expectEqual(1.0, p.amplitude_mv);
+    _ = p.takeRequest();
+    // = and -: the step's duration, through what the 1401 can play (2 ms is 80 points a
+    // period; 1 ms would be 40, too few; 200 ms is 8000).
+    rig.keyAt('=', cx, cy);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 1, .period_ms = 40 }, p.takeRequest().?);
+    try testing.expectEqual(800, p.period);
+    for (0..8) |_| rig.keyAt('-', cx, cy);
+    try testing.expectEqual(2.0, p.duration_ms);
+    for (0..12) |_| rig.keyAt('=', cx, cy);
+    try testing.expectEqual(200.0, p.duration_ms);
+    try testing.expectEqual(8000, p.period);
+    // The longest pulse, drawn: 16 sweeps of 8000 points fit the batch.
+    rig.period = 8000;
+    rig.step = 327;
+    rig.origin = rig.n;
+    rig.feed(8.0);
+    try testing.expectEqual(sweeps_shown, p.sweep_count);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "test pulse 1 mV, 200 ms, 3 Hz");
+    testing.allocator.free(text);
+    // p: off, then on, as the buttons.
+    rig.keyAt('p', cx, cy);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    // Off: a change is kept for when it is switched on, and asks for nothing now.
+    rig.keyAt(']', cx, cy);
+    try testing.expect(p.amplitude_mv == 2 and p.takeRequest() == null);
+    // Ctrl or Alt with a key: not ours.
+    var in: Input = .{ .ctrl = true };
+    in.keys[0] = .{ .char = 'p' };
+    in.num_keys = 1;
+    p.input(&in, cx, cy);
+    try testing.expect(!p.on and p.takeRequest() == null);
+}
+
+test "stop all stimulation: the button and F12 ask for off every time, and F12 is taken from the keys" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(0.6);
+    testing.allocator.free(try rig.draw());
+    const p = &rig.patch;
+    try rig.press(&p.stop_box);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    try testing.expect(!p.on);
+    // Already off: asked for again all the same.
+    try rig.press(&p.stop_box);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    // The press was the stop button's alone: no stage changed, no note.
+    try testing.expect(p.stage == .bath and p.takeNote() == null);
+
+    p.setOn(true);
+    _ = p.takeRequest();
+    var in: Input = .{};
+    in.keys[0] = .{ .char = 'x' };
+    in.keys[1] = .{ .named = .f12 };
+    in.keys[2] = .{ .char = 'y' };
+    in.num_keys = 3;
+    p.takeStopKey(&in);
+    try testing.expectEqual(2, in.num_keys);
+    try testing.expect(in.keys[0].is('x') and in.keys[1].is('y'));
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    try testing.expect(!p.on);
+    // After a restart that started no output: off, and nothing asked.
+    p.setOn(true);
+    p.pulseStopped();
+    try testing.expect(!p.on and p.takeRequest() == null);
+}
+
+test "the strip: a point for every measurement over 90 s, the notes as lines with their text; a gap starts afresh" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 5, .noise = 8 };
+    rig.feed(3.0);
+    rig.notes.stamp(rig.n - 30 * 20_000, "on the cell", "");
+    rig.notes.stamp(rig.n - 200 * 20_000, "long ago", "");
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectHas(text, "on the cell");
+    try testing.expect(!TestRig.has(text, "long ago"));
+    // The note's line: 30 s back of 90, across the strip's 924 pixels.
+    var note_lines: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.startsWith(u8, l, "rect 616 ") and std.mem.indexOf(u8, l, "{ 255, 225, 120, 190 }") != null) note_lines += 1;
+    }
+    try testing.expectEqual(1, note_lines);
+    try TestRig.expectHas(text, "10 G?");
+    try TestRig.expectHas(text, "1 M?");
+    try testing.expectEqual(5, rig.patch.history_len);
+    // Samples that do not follow on (the pulse switched on: sampling started again): the
+    // frames waiting are dropped, the points stay.
+    rig.n += 3000;
+    rig.origin = rig.n;
+    rig.feed(1.0);
+    try testing.expect(rig.patch.history_len >= 6);
+    try testing.expect(rig.patch.result.?.ok);
+    // A new run, numbered from 0 again: the strip starts empty.
+    rig.n = 0;
+    rig.origin = 0;
+    rig.feed(0.2);
+    try testing.expectEqual(0, rig.patch.history_len);
+}
+
+test "the wheel over the current's panel changes its scale by 1-2-5 steps" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.0);
+    testing.allocator.free(try rig.draw());
+    try testing.expectEqual(2000.0, rig.patch.halfRange());
+    var in: Input = .{ .scroll_y = -15 };
+    const b = rig.patch.current_box;
+    rig.patch.input(&in, b[0] + 100, b[1] + 100);
+    testing.allocator.free(try rig.draw());
+    try testing.expectEqual(1000.0, rig.patch.halfRange());
+    // Over the column it is not the panel's.
+    in = .{ .scroll_y = 15 };
+    rig.patch.input(&in, rig.patch.cell_box[0] + 300, rig.patch.cell_box[1] + 500);
+    testing.allocator.free(try rig.draw());
+    try testing.expectEqual(1000.0, rig.patch.halfRange());
+    try testing.expectEqual(1.0, stepValue(0));
+    try testing.expectEqual(50.0, stepValue(5));
+    try testing.expectEqual(2000.0, stepValue(10));
+}

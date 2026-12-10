@@ -189,6 +189,12 @@ pub var button_hover: Colour = .{ 56, 64, 82, 255 };
 /// A button that is on (a toggle, the chosen one of a choice).
 pub var button_on: Colour = .{ 52, 96, 170, 255 };
 pub var button_on_hover: Colour = .{ 66, 116, 200, 255 };
+/// "Stop all stimulation" (F12), in the patch display's top bar: a puce that nothing else
+/// here uses, so it is found without reading, and is not taken for the alarm's red.
+pub const stop_stimulation: Colour = .{ 204, 136, 153, 255 };
+pub const stop_stimulation_hover: Colour = .{ 226, 164, 180, 255 };
+/// Its label: dark on the puce.
+pub const stop_stimulation_text: Colour = .{ 20, 12, 16, 255 };
 /// The line between sections.
 pub var rule: Colour = .{ 48, 52, 62, 255 };
 /// A section's heading, which opens and closes it: flatter than a button.

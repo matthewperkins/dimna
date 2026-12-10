@@ -197,6 +197,7 @@ pub fn keyOf(code: u32, unmod: u32) ?Key {
         126 => .up,
         124 => .right,
         125 => .down,
+        111 => .f12,
         else => null,
     };
     if (named) |n| return .{ .named = n };

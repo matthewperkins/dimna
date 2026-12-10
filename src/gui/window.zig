@@ -95,7 +95,7 @@ pub const Key = union(enum) {
     char: u8,
     named: Named,
 
-    pub const Named = enum { escape, enter, backspace, tab, home, end, page_up, page_down, left, up, right, down };
+    pub const Named = enum { escape, enter, backspace, tab, home, end, page_up, page_down, left, up, right, down, f12 };
 
     /// From an X keysym; null for a key dimna has no use for.
     pub fn fromKeysym(sym: u32) ?Key {
@@ -113,6 +113,8 @@ pub const Key = union(enum) {
             0xff52 => .{ .named = .up },
             0xff53 => .{ .named = .right },
             0xff54 => .{ .named = .down },
+            // F12: stop all stimulation (patch.zig).
+            0xffc9 => .{ .named = .f12 },
             else => null,
         };
     }
@@ -195,6 +197,8 @@ test "keys from keysyms: characters, named keys, and nothing for the rest" {
     try expectEqual(Key{ .char = ' ' }, Key.fromKeysym(0x20).?);
     try expectEqual(Key{ .named = .escape }, Key.fromKeysym(0xff1b).?);
     try expectEqual(Key{ .named = .page_down }, Key.fromKeysym(0xff56).?);
+    try expectEqual(Key{ .named = .f12 }, Key.fromKeysym(0xffc9).?);
+    try expectEqual(null, Key.fromKeysym(0xffc8)); // F11: not ours
     // Shift, a function key, a letter outside ASCII: not ours.
     try expectEqual(null, Key.fromKeysym(0xffe1));
     try expectEqual(null, Key.fromKeysym(0xffbe));

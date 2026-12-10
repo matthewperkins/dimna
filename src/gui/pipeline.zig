@@ -37,6 +37,10 @@ pub const Pipeline = struct {
     audio_shared: *audio_out.Shared,
     tiles_shared: *tiles_mod.Shared,
 
+    /// The patch display's state (patch.zig), which outlasts a restart; given to every
+    /// display `assemble` makes. Null: there is none.
+    patch: ?*@import("patch.zig").Patch = null,
+
     // Made by `assemble`; these change when acquisition is restarted.
     layout: dimna.types.Layout = undefined,
     /// Channels per sample, the sample rate, and samples per block.
@@ -231,6 +235,7 @@ pub const Pipeline = struct {
         self.reader = dimna.ring.LossyReader.init(&self.ring);
         self.feed = feed;
         self.display = display;
+        self.display.patch = self.patch;
         self.assembled = true;
 
         self.display.audio = audio;

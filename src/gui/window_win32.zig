@@ -924,6 +924,8 @@ fn keyOf(vk: u32) ?Key {
         w.VK_UP => .{ .named = .up },
         w.VK_RIGHT => .{ .named = .right },
         w.VK_DOWN => .{ .named = .down },
+        // VK_F12.
+        0x7B => .{ .named = .f12 },
         else => charKey(w.MapVirtualKeyW(vk, w.MAPVK_VK_TO_CHAR)),
     };
 }

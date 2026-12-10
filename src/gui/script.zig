@@ -15,7 +15,7 @@
 //!                                   turn has it down, as dragging does), let it go
 //!   rclick, crclick, mclick         a right click, a Ctrl+right click, a middle click
 //!   type=TEXT                       typed text
-//!   enter, esc, tab, backspace, space, left, right, pgup, pgdn, home, end
+//!   enter, esc, tab, backspace, space, left, right, pgup, pgdn, home, end, f12
 //!   or keys such as "]]==" (any of [ ] - = r m f t s a n l / ` 1-9 , . ' q, A for
 //!   Shift+a, and ? for Shift+/ typing "?"). ';' separates steps, so the ';' key itself
 //!   cannot be scripted.
@@ -81,6 +81,11 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
                     .tab
                 else
                     .backspace };
+                in.num_keys += 1;
+            }
+        } else if (std.mem.eql(u8, what, "f12")) {
+            if (in.num_keys < in.keys.len) {
+                in.keys[in.num_keys] = .{ .named = .f12 };
                 in.num_keys += 1;
             }
         } else if (std.mem.eql(u8, what, "space") or std.mem.eql(u8, what, "home") or std.mem.eql(u8, what, "end") or

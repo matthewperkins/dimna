@@ -61,6 +61,13 @@ pub const Font = struct {
     /// the atlas. Without them, fixed-width text is drawn with the glyphs above.
     mono: [mono_last - mono_first + 1]Glyph = @splat(.{}),
     has_mono: bool = false,
+    /// Large figures for a read-out (`addBig`): the characters of `big_chars`, at
+    /// `big_px`; `has_big` once they are in the atlas. Without them `Batch.textBig` draws
+    /// with the ordinary glyphs.
+    big: [big_chars.len]Glyph = @splat(.{}),
+    has_big: bool = false,
+    big_ascent: f32 = 0,
+    big_line_height: f32 = 0,
     /// Where the next glyph goes in the atlas.
     pen: Pen = .{},
     /// Shaping, font fallback and glyphs on demand; null (a font made by hand, or one
@@ -155,6 +162,40 @@ pub const Font = struct {
         self.pen = pen;
         if (self.engine) |e| e.pen = pen;
         log.info("fixed-width font {s} at {d} px", .{ path, self.px });
+    }
+
+    /// The characters a read-out's number is made of.
+    pub const big_chars = "0123456789.-+";
+
+    /// Adds `big_chars` of the font fontconfig picks for `family` at `px` pixels, into the
+    /// same atlas (upload the atlas after this). All or nothing, as `addMono`.
+    pub fn addBig(self: *Font, family: [:0]const u8, px: u32) !void {
+        var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
+        const path = try backend.findFont(family, &path_buf);
+        const lib = try backend.Library.init();
+        defer lib.deinit();
+        const face = try backend.Face.open(lib, path, 0);
+        defer face.deinit();
+        try face.setPixelSize(px);
+        var pen = if (self.engine) |e| e.pen else self.pen;
+        var glyphs: @TypeOf(self.big) = @splat(.{});
+        for (&glyphs, big_chars) |*g, cp| {
+            g.* = self.render(&face, cp, &pen) catch |e| switch (e) {
+                error.NoGlyph => continue,
+                error.AtlasFull => return e,
+            };
+        }
+        self.big = glyphs;
+        self.big_ascent = face.ascent();
+        self.big_line_height = face.lineHeight();
+        self.has_big = true;
+        self.pen = pen;
+        if (self.engine) |e| e.pen = pen;
+    }
+
+    /// The height of a line of large figures (an ordinary line without them).
+    pub fn bigLineHeight(self: *const Font) f32 {
+        return if (self.has_big) self.big_line_height else self.line_height;
     }
 
     pub fn deinit(self: *Font, gpa: std.mem.Allocator) void {
@@ -371,6 +412,24 @@ pub const Batch = struct {
     /// Returns the x after the last glyph.
     pub fn text(self: *Batch, x: f32, y: f32, string: []const u8, colour: Colour) f32 {
         return self.textWith(x, y, string, colour, false);
+    }
+
+    /// A number in the large figures (`Font.addBig`), its top-left corner at (x, y).
+    /// Characters that are not among them, and all of it without them, are drawn with the
+    /// ordinary glyphs on the same baseline. Returns the x after it.
+    pub fn textBig(self: *Batch, x: f32, y: f32, string: []const u8, colour: Colour) f32 {
+        if (!self.font.has_big) return self.text(x, y, string, colour);
+        var pen = @round(x);
+        const baseline = @round(y) + @round(self.font.big_ascent);
+        for (string) |c| {
+            const g: *const Glyph = if (std.mem.indexOfScalar(u8, Font.big_chars, c)) |k|
+                (if (self.font.big[k].advance > 0) &self.font.big[k] else self.font.glyphOf(c, false))
+            else
+                self.font.glyphOf(c, false);
+            if (g.w > 0 and g.h > 0) self.glyphQuad(pen + @as(f32, @floatFromInt(g.left)), baseline - @as(f32, @floatFromInt(g.top)), g.*, colour);
+            pen += @round(g.advance);
+        }
+        return pen;
     }
 
     /// As `text`, with the fixed-width glyphs (`Font.addMono`) where there are any.

@@ -14,6 +14,7 @@ const fmtSpan = format.fmtSpan;
 const fmtScale = format.fmtScale;
 const control = @import("control.zig");
 const notes_mod = @import("notes.zig");
+const patch_mod = @import("patch.zig");
 const tiles_mod = @import("tiles.zig");
 const tile_link = @import("tile_link.zig");
 const Args = @import("args.zig").Args;
@@ -406,6 +407,9 @@ pub fn fmtSignalScale(buf: []u8, value: f64, units: []const u8) []const u8 {
 
 /// The panels of the display, and which one input goes to.
 pub const Display = struct {
+    /// The patch display (patch.zig), which is then drawn in place of the panels and
+    /// takes the input that would go to them. Null: the panels, as ever.
+    patch: ?*patch_mod.Patch = null,
     set: panels_mod.Set,
     /// The config's panels that were left out of `set` because what they show is not
     /// there in this run (`panels.Diagnostics.skipped`); for a notice.
@@ -608,6 +612,7 @@ pub const Display = struct {
     /// Looks for triggers in a block that starts at sample `first`: `samples` (`nch`
     /// interleaved, as acquired) for slope triggers, the digital `words` for TTL edges.
     pub fn feedBlock(self: *Display, first: i64, samples: []const i16, nch: usize, fs: f64, words: []const u16) void {
+        if (self.patch) |pt| pt.feed(first, samples, nch);
         // A latch owed is paid as soon as the tile window has reported (and at start-up, a
         // panel the config has triggering on a channel begins to owe one).
         self.updateLatches();
@@ -885,6 +890,11 @@ pub const Display = struct {
                 self.help = false;
             } else if (k.isNamed(.escape) or (k.is('q') and in_given.ctrl)) quit = true;
             // Plain q does not quit: it is too near the keys used all the time (r, t, w).
+        }
+        if (self.patch) |pt| {
+            // The patch display has no panels to scale, focus or trigger.
+            pt.input(&in_given, @floatCast(self.pointer_fx * @as(f64, @floatFromInt(self.size[0]))), @floatCast(self.pointer_fy * @as(f64, @floatFromInt(self.size[1]))));
+            return quit;
         }
         if (self.set.len == 0) return quit;
         var in = in_given;
@@ -1237,7 +1247,9 @@ pub const Display = struct {
         batch.clear();
         var o: Output = .{ .draws = draws, .fills = fills, .batch = batch, .line_h = @round(batch.font.line_height), .top_cut = self.top_cut };
         const scene: Scene = .{ .surface = surface, .layout = layout, .newest = newest, .review = review, .notes = notes };
-        for (self.set.items[0..self.set.len], 0..) |*p, i| {
+        if (self.patch) |pt| {
+            pt.draw(batch, width, height, notes, newest);
+        } else for (self.set.items[0..self.set.len], 0..) |*p, i| {
             if (!p.hidden) self.drawPanel(&o, &scene, p, i);
         }
         if (o.line_h > 0 and (status.alarm_len > 0 or status.warning_len > 0)) alarmBar(&o, status, review != null, width);
@@ -1247,9 +1259,11 @@ pub const Display = struct {
         if (notes.editing and o.line_h > 0) noteDraft(&o, notes, height, fs);
         if (status.notice) |n| if (o.line_h > 0) noticeBanner(&o, n, width, height);
         if (status.valid and o.line_h > 0) statusReadout(&o, status, width, height);
-        if (self.set.len > 1) targetBar(&o, self.set.items[self.target].pixelRect(width, height));
+        if (self.patch == null and self.set.len > 1) targetBar(&o, self.set.items[self.target].pixelRect(width, height));
         if (o.band_tip) |p| bandTip(&o, p, self.pointer_fx * @as(f64, @floatFromInt(width)), self.pointer_fy * @as(f64, @floatFromInt(height)), width);
         if (self.help and o.line_h > 0) helpPanel(&o, width, height);
+        // Over everything but the splash: an alarm's bar does not hide it.
+        if (self.patch) |pt| pt.drawStop(batch, width);
         if (status.splash) |s| if (o.line_h > 0) splashBox(&o, s, width, height);
         return .{ .draws = draws[0..o.nd], .fills = fills[0..o.nf], .text = batch.vertices[0..batch.len] };
     }
@@ -2130,6 +2144,10 @@ pub const Text = struct {
             log.warn("no font '{s}' ({t}): the display has no text", .{ args.font, e });
             return;
         };
+        // The patch display's large figures (patch.zig), in the same atlas.
+        if (args.source == .ced1401 and args.ced.test_pulse != null) {
+            f.addBig(family, args.displayFontPx() * 5 / 2) catch |e| log.warn("no large figures ({t}): the read-out is in the text's size", .{e});
+        }
         // The key summary's fixed-width glyphs, in the same atlas (before it is uploaded).
         f.addMono("monospace") catch |e| log.warn("no fixed-width font ({t}): the key summary uses '{s}'", .{ e, args.font });
         self.font = f;
@@ -2171,7 +2189,7 @@ var frame_atlas: [1]u8 = .{0};
 /// The hand-made font (as control.zig's test has it); a line height of 0 is a display
 /// without a font. With `mono`, fixed-width glyphs too: 10 pixels wide, at atlas x 8 +
 /// `frame_mono_at` + (code point - 32).
-fn frameFont(line_height: f32, mono: bool) font.Font {
+pub fn frameFont(line_height: f32, mono: bool) font.Font {
     var f: font.Font = .{ .atlas = &frame_atlas, .px = 14, .ascent = 12, .line_height = line_height };
     for (&f.glyphs, 0..) |*g, k| g.* = .{ .x = @intCast(8 + k), .y = 8, .w = 1, .h = 1, .top = 12, .advance = 8 };
     if (mono) {
@@ -2186,7 +2204,7 @@ const frame_mono_at = 300;
 /// The code point of glyph `k` of `frameFont` (as `font.Font.glyph` numbers them, then
 /// the fixed-width ones from `frame_mono_at`).
 fn frameCodepoint(k: usize) u21 {
-    const extra = [_]u21{ 0x03C3, 0x2013, 0x2192, 0x266A };
+    const extra = [_]u21{ 0x03C3, 0x2013, 0x2192, 0x266A, 0x25B8, 0x25BE };
     if (k >= frame_mono_at) return @intCast(32 + k - frame_mono_at);
     return if (k < 224) @intCast(32 + k) else extra[k - 224];
 }
@@ -2765,7 +2783,7 @@ fn helpState(st: *FrameState, mono: bool) void {
 /// Writes the batch's quads as rectangles and runs of text (glyphs on one row, of one
 /// colour, 8 pixels apart; "mono": fixed-width glyphs, 10 apart). Returns how many of
 /// each; with `w` null, only counts.
-fn writeQuads(w: ?*std.Io.Writer, verts: []const font.Vertex) !struct { rects: usize, runs: usize } {
+pub fn writeQuads(w: ?*std.Io.Writer, verts: []const font.Vertex) !struct { rects: usize, runs: usize } {
     const quads = verts.len / 6;
     var rects: usize = 0;
     var runs: usize = 0;
@@ -4337,4 +4355,64 @@ test "a 1401's rows: named as the config names them, their scale in the signal's
     const t = panelTime(p, 0, 100_000, null, 20_000);
     try testing.expectApproxEqAbs(32768.0, traceParams(p, 0, r, t, surface, layout.adc_v_per_bit).lsb_per_row, 0.01);
     try testing.expectApproxEqAbs(5.0 / dimna.types.adc_v_per_bit, traceParams(p, 0, r, t, surface, board.adc_v_per_bit).lsb_per_row, 0.01);
+}
+
+test "the patch display takes the panels' place; a note being typed keeps every key from it but F12" {
+    const gpa = testing.allocator;
+    var patch = try patch_mod.Patch.init(gpa, .{
+        .sample_rate = 20_000,
+        .channels = 2,
+        .current_index = 0,
+        .command_index = 1,
+        .pa_per_count = 5.0 / 32768.0 * 2000,
+        .mv_per_count = 5.0 / 32768.0 * 20,
+        .command_mv_per_v = 20,
+        .dac_limit_mv = 300,
+        .amplitude_mv = 5,
+        .period_ms = 20,
+    });
+    defer patch.deinit();
+    const st = try gpa.create(FrameState);
+    defer gpa.destroy(st);
+    st.* = .{};
+    st.panels(&.{framePanel("A", .electrode, 0, 32, .{ .x = 0, .y = 0, .w = 1, .h = 1 })});
+    // Without it: the panel's traces. With it: no trace draw at all, and the Cell column.
+    var text = try frameText(gpa, st);
+    try testing.expect(std.mem.startsWith(u8, text, "== t: 1 draws"));
+    gpa.free(text);
+    st.display.patch = &patch;
+    text = try frameText(gpa, st);
+    try testing.expect(std.mem.startsWith(u8, text, "== t: 0 draws, 0 fills"));
+    try testing.expect(lineWith(text, "text", "\u{25BE} Cell") != null);
+    try testing.expect(lineWith(text, "text", "Stop test pulse   F12") != null);
+    gpa.free(text);
+
+    // The pointer over the Cell column, where p switches the pulse.
+    st.display.pointer_fx = 0.8;
+    st.display.pointer_fy = 0.5;
+    try testing.expect(!st.display.applyInput(keyInput('p')));
+    try testing.expect(!patch.on and patch.takeRequest() != null);
+    // The same key while a note is typed, as the loop gives it (notes first): the note's.
+    st.typeNote(1000, "p[]=-");
+    try testing.expect(st.notes.editing);
+    var in = keyInput('p');
+    st.notes.handle(&in, 1000, "");
+    try testing.expectEqual(0, in.num_keys);
+    _ = st.display.applyInput(in);
+    try testing.expect(!patch.on and patch.takeRequest() == null and patch.amplitude_mv == 5 and patch.duration_ms == 10);
+    try testing.expectEqualStrings("p[]=-", st.notes.draft.text());
+    // F12 is taken before the notes see the keys, and stops.
+    patch.setOn(true);
+    _ = patch.takeRequest();
+    in = .{};
+    in.keys[0] = .{ .named = .f12 };
+    in.num_keys = 1;
+    patch.takeStopKey(&in);
+    st.notes.handle(&in, 1000, "");
+    try testing.expect(!patch.on and !patch.takeRequest().?.on);
+    try testing.expect(st.notes.editing);
+    // A panel's keys do nothing to the panels behind the patch display.
+    const scale = st.display.set.items[0].scale;
+    _ = st.display.applyInput(keyInput(']'));
+    try testing.expectEqual(scale, st.display.set.items[0].scale);
 }

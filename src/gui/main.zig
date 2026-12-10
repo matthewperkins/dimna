@@ -57,6 +57,7 @@ const control = @import("control.zig");
 const audio_out = @import("audio_out.zig");
 const audio_alsa = @import("audio_alsa.zig");
 const notes_mod = @import("notes.zig");
+const patch_mod = @import("patch.zig");
 const tiles_mod = @import("tiles.zig");
 const Status = display_mod.Status;
 const Io = std.Io;
@@ -426,7 +427,20 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // A CED 1401 (`--source ced1401`), or its simulation (`--sim ced`): its channels, rate
     // and clock are the config's `[ced1401]` tables; nothing of it is set from the windows.
     var ced: ?dimna.ced_source.CedSource = null;
-    defer if (ced) |*c| c.close();
+    defer if (ced) |*c| {
+        // Left as it should be: nothing sampling or playing, DAC 0 at 0 V (seen through
+        // the input that reads it), no error.
+        c.stop() catch |e| log.err("stopping the 1401 failed: {t}", .{e});
+        if (c.test_pulse_on) {
+            const input = c.inputs[c.command_index];
+            if (c.readInputMv(input)) |mv| {
+                log.info("1401: DAC 0 after the run, as ADC input {d} reads it: {d:.2} mV", .{ input, mv });
+                if (@abs(mv) >= 10) log.err("DAC 0 was not left at 0 V", .{});
+            } else |e| log.err("ADC input {d} could not be read after the run: {t}", .{ input, e });
+        }
+        cedState(c, "after the run");
+        c.close();
+    };
     var ced_dir_buf: [600]u8 = undefined;
     if (args.source == .ced1401) {
         ced = .{
@@ -435,8 +449,16 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             .config = args.ced,
             .backend = if (args.sim_ced != null) .fake else .device,
             .command_dir = args.ced.commandDir(&ced_dir_buf, init.environ_map.get("HOME")),
+            // With a test pulse in the config the display is the patch display, and the
+            // pulse plays from the start (within the config's dac_limit_mv).
+            .test_pulse_on = args.ced.test_pulse != null,
+            .restart_without_pulse = true,
         };
         const c = &ced.?;
+        // For tests: what the simulated headstage has on it.
+        if (init.environ_map.get("DIMNA_TEST_CED_CELL")) |v| {
+            if (std.meta.stringToEnum(dimna.ced_source.CedSource.Stage, v)) |stage| c.fake_stage.store(stage, .monotonic);
+        }
         c.open() catch |e| {
             log.err("could not open the 1401: {t}. {s}", .{ e, dimna.ced_source.advice(e) });
             ced = null;
@@ -445,6 +467,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         log.info("{s}CED {s}: {d} channel(s) at {d:.4} Hz each (asked for {d}), clock {t} / {d} / {d}", .{
             if (args.sim_ced != null) "simulated " else "", c.modelName(),  c.nch,         c.sampleRate(),
             args.ced.sample_rate,                           args.ced.clock, c.divider.pre, c.divider.cnt,
+        });
+        cedState(c, "before the run");
+        if (c.test_pulse_on) log.info("test pulse: {d:.3} mV at the cell ({d:.1} mV on DAC 0, limit {d} mV), {d} samples a period", .{
+            c.pulse_dac_mv / 1000 * args.ced.test_pulse.?.command_mv_per_v, c.pulse_dac_mv, args.ced.dac_limit_mv, c.wave_len,
         });
     }
     // The simulated headstages: those asked for, or, when dimna was started as the Mac app
@@ -554,6 +580,33 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // The parts the loop uses all the time. They stay at these addresses across a restart;
     // their contents, and pl.fs, pl.nch and pl.bs, change.
     const display = &pl.display;
+    // The patch display, for a 1401 with a test pulse (patch.zig).
+    var patch: ?patch_mod.Patch = null;
+    defer if (patch) |*p| p.deinit();
+    if (ced) |*c| if (c.test_pulse_on) {
+        const tp = &args.ced.test_pulse.?;
+        var title_buf: [96]u8 = undefined;
+        patch = try patch_mod.Patch.init(gpa, .{
+            .sample_rate = pl.fs,
+            .channels = pl.nch,
+            .current_index = c.current_index,
+            .command_index = c.command_index,
+            .pa_per_count = pl.layout.adc_v_per_bit * dimna.ced_config.paPerVolt(&args.ced.channels[c.current_index]).?,
+            .mv_per_count = pl.layout.adc_v_per_bit * tp.command_mv_per_v,
+            .command_mv_per_v = tp.command_mv_per_v,
+            .dac_limit_mv = args.ced.dac_limit_mv,
+            .amplitude_mv = tp.amplitude_mv,
+            .period_ms = @as(f64, @floatFromInt(c.wave_len)) / pl.fs * 1000,
+            .average = tp.average,
+            .edge_offset = tp.edge_offset,
+            .current_name = tp.current.get(),
+            .command_name = tp.command.get(),
+            .title = format.fmt(&title_buf, "{s}CED {s}   {d} channels at {d} Hz", .{ if (c.backend == .fake) "simulated " else "", c.modelName(), pl.nch, pl.fs }),
+        });
+        patch.?.log_windows = init.environ_map.get("DIMNA_PATCH_LOG") != null;
+        pl.patch = &patch.?;
+        display.patch = &patch.?;
+    };
     // The splash over the display (where `start` chose that): the icon, the version and
     // the line, for the first seconds or until a key or a click.
     var splash: display_mod.Splash = .{};
@@ -749,6 +802,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             @as(i64, @intFromFloat(@as(f64, @floatFromInt(nowNs() - newest_acquired_ns)) * 1e-9 * pl.fs))
         else
             0;
+        // F12 stops all stimulation, whatever else is going on: before the notes, which
+        // take every key while one is typed.
+        if (display.patch) |pt| pt.takeStopKey(&input);
         // ? (the key summary) before the notes: it must not start a note as / does.
         display.pointer_inside = input.pointer_inside;
         if (!notes.editing) {
@@ -761,6 +817,12 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // Quitting (q or Esc here, Quit in the control window) asks first if the board
         // settings were changed; a second request quits.
         var quit = display.applyInput(input);
+        // What the patch display asked for: the pulse (to the acquisition thread, which
+        // logs it in the recording with its sample), and a stage button's note.
+        if (display.patch) |pt| {
+            if (pt.takeRequest()) |cmd| pl.acq.submit(.{ .pulse = cmd }) catch |e| log.err("the test pulse could not be changed: {t}", .{e});
+            if (pt.takeNote()) |note_text| notes.stamp(note_stamp, note_text, recording.sessionPath());
+        }
         // Closing the display window (its close button, the compositor's close key, Cmd-Q
         // on macOS) asks to quit like Ctrl+Q: the window stays until the answer is to quit.
         if (win.closed) {
@@ -1030,6 +1092,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 newest_acquired_ns = 0;
                 pacer.drawn_newest = 0;
                 quiet = false;
+                // A restart after an error starts no output: the pulse is off until asked for.
+                if (display.patch) |pt| pt.pulseStopped();
                 // The recording goes on, attached before acquisition starts, so it has
                 // the new run's first block.
                 if (recording.resumeIn()) |resume_at| {
@@ -1290,4 +1354,12 @@ fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, se
             break :names names;
         },
     };
+}
+
+/// The 1401's status and error codes, into the log.
+fn cedState(c: *dimna.ced_source.CedSource, when: []const u8) void {
+    const st = c.ced.status() catch |e| return log.err("the 1401's status could not be read {s}: {t}", .{ when, e });
+    const err = c.ced.err() catch |e| return log.err("the 1401 did not answer ERR {s}: {t}", .{ when, e });
+    log.info("1401 {s}: status ({d},{d}), ERR {d},{d}", .{ when, st.state, st.err, err.code, err.detail });
+    if (st.state != 0 or !err.none()) log.err("the 1401 is not idle and without error {s}", .{when});
 }
