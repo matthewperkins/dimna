@@ -3,7 +3,7 @@
 //!   dimna-headless [--seconds S] [--16ch A1,B1] [--aux] [--adc] [--leds] [--rate HZ] [--block N]
 //!                  [--record ROOT] [--live-test] [--driver d3xx|usb] [--usb-block BYTES]
 //!                  [--sim 32,16] [--band LOW,HIGH] [--no-dsp] [--probe A1=each,B1=4]
-//!                  [--source board|ced1401] [--config FILE] [--sim ced[:N]]
+//!                  [--source board|ced1401] [--config FILE] [--sim ced[:N]] [--test-pulse]
 //!
 //! --source ced1401 acquires from a CED 1401 instead of the Open Ephys board: its ADC inputs
 //! as the `[ced1401]` and `[[ced1401.channel]]` tables of --config FILE say (ced_config.zig;
@@ -13,6 +13,15 @@
 //! --live-test ...) mean nothing to a 1401. An overrun (the 1401's buffer written over
 //! before it was fetched) is a read error, treated as below; with --sim ced,
 //! `DIMNA_TEST_CED_STALL=<at s>,<for s>` makes one.
+//!
+//! --test-pulse (with a 1401, real or simulated) puts the config's `[ced1401.test_pulse]`
+//! out on DAC 0 for the whole run, within `dac_limit_mv` of `[ced1401]`: a small square step
+//! of the command, repeated by the 1401 itself, locked to the sampling. One line is printed
+//! for every `average` pulses (resistance, access resistance, capacitance, holding current,
+//! noise: testpulse.zig), and at the end their medians and spread, whether every pulse came
+//! exactly one period after the last, and where the DAC was left. The run is recorded as
+//! any other; the pulse's parameters are in meta.toml. The simulated 1401 has a model cell
+//! on it: 10 megohms into 505 megohms and 34 pF, with 10 pA rms of noise.
 //!
 //! --sim runs from simulated headstages (channels each) instead of the board: no hardware is
 //! touched, and the acquisition thread does not ask for real-time priority.
@@ -100,6 +109,8 @@ const Args = struct {
     config: ?[]const u8 = null,
     /// `--rate` was given (for a 1401 it then goes over the config's rate).
     rate_given: bool = false,
+    /// `--test-pulse`: the config's test pulse on the 1401's DAC 0 for the whole run.
+    test_pulse: bool = false,
 
     /// No hardware is used.
     fn simulated(self: *const Args) bool {
@@ -133,6 +144,8 @@ fn parseArgs(args: []const [:0]const u8) !Args {
                 log.err("--source: '{s}' is not board or ced1401", .{name});
                 return error.BadArgs;
             };
+        } else if (std.mem.eql(u8, arg, "--test-pulse")) {
+            a.test_pulse = true;
         } else if (std.mem.eql(u8, arg, "--config")) {
             a.config = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--usb-block")) {
@@ -319,6 +332,12 @@ pub fn main(init: std.process.Init) !u8 {
     if (soak.rec) |r| soak.closeRecording(r, null);
     soak.carry();
     if (ced) |*c| {
+        if (c.test_pulse_on) {
+            // Stopped already unless the run ended oddly; then where the DAC was left, by
+            // the input that reads it.
+            c.stop() catch |e| log.err("stopping the 1401's outputs failed: {t}", .{e});
+            if (!pulse_stats.report(c)) soak.rec_ok = false;
+        }
         std.debug.print("1401: {d} fetches in the last run, the largest of {d} frames\n", .{ c.fetches, c.largest_fetch });
         // Left idle: its status and its error codes, read after sampling was stopped.
         if (c.ced.status()) |st| {
@@ -352,6 +371,8 @@ fn openSource(
             .config = config,
             .backend = if (args.sim_ced != null) .fake else .device,
             .command_dir = config.commandDir(command_dir_buf, init.environ_map.get("HOME")),
+            .test_pulse_on = args.test_pulse,
+            .on_window = if (args.test_pulse) PulseStats.window else null,
         };
         const c = &ced.*.?;
         c.open() catch |e| {
@@ -363,7 +384,20 @@ fn openSource(
             if (args.sim_ced != null) "simulated " else "", c.modelName(), c.nch,         c.sampleRate(),
             config.sample_rate,                             config.clock,  c.divider.pre, c.divider.cnt,
         });
+        if (c.test_pulse_on) {
+            const p = &config.test_pulse.?;
+            log.info("test pulse: {d:.3} mV at the cell ({d:.1} mV on DAC 0, limit {d} mV), {d} samples a period, current on \"{s}\", command on \"{s}\", {d} pulses a line", .{
+                c.pulse_dac_mv / 1000 * p.command_mv_per_v, c.pulse_dac_mv, config.dac_limit_mv, c.wave_len, p.current.get(), p.command.get(), p.average,
+            });
+            for ([_][]const u8{ "ADCMEM", "MEMDAC", "DIGTIM" }, c.loaded_now) |name, now| {
+                log.info("{s}: {s}", .{ name, if (now) "loaded into the 1401 now, from CED's file" else "was in the 1401 already" });
+            }
+        }
         return .{ .ced = c };
+    }
+    if (args.test_pulse) {
+        log.err("--test-pulse needs a 1401: --source ced1401, or --sim ced", .{});
+        return error.BadArgs;
     }
     if (args.num_sim > 0) {
         sim.* = try dimna.sim.Sim.init(init.gpa, io, args.sim[0..args.num_sim]);
@@ -391,6 +425,90 @@ fn openSource(
     try board.*.?.applySettings(args.settings);
     return .{ .board = &board.*.? };
 }
+
+/// The test pulse's measurements of a run: each printed as it comes, and all summed up at
+/// the end. Filled on the acquisition thread, read after it has ended.
+const PulseStats = struct {
+    r: [max]f64 = undefined,
+    ra: [max]f64 = undefined,
+    ra_peak: [max]f64 = undefined,
+    cm: [max]f64 = undefined,
+    tau: [max]f64 = undefined,
+    hold: [max]f64 = undefined,
+    noise: [max]f64 = undefined,
+    n: usize = 0,
+    n_fit: usize = 0,
+    not_ok: usize = 0,
+    total: usize = 0,
+
+    const max = 8192;
+
+    fn window(source: *dimna.ced_source.CedSource, w: *const dimna.testpulse.Result) void {
+        const self = &pulse_stats;
+        self.total += 1;
+        const t = @as(f64, @floatFromInt(source.next_sample)) / source.sampleRate();
+        if (!w.ok) {
+            self.not_ok += 1;
+            std.debug.print("pulse t={d:7.2}s  no pulse found on the command channel, or no current with it\n", .{t});
+            return;
+        }
+        if (w.fit_ok) {
+            std.debug.print("pulse t={d:7.2}s  R {d:7.1} MOhm  Ra {d:5.2} MOhm (peak {d:5.2})  Cm {d:5.1} pF  tau {d:5.3} ms  hold {d:7.2} pA  step {d:6.2} pA for {d:.3} mV  noise {d:5.2} pA  ({d} pulses)\n", .{
+                t, w.resistance_mohm, w.access_mohm, w.access_peak_mohm, w.capacitance_pf, w.tau_ms, w.holding_pa, w.step_pa, w.step_mv, w.noise_pa, w.pulses,
+            });
+        } else {
+            std.debug.print("pulse t={d:7.2}s  R {d:7.1} MOhm  (no transient to fit)  hold {d:7.2} pA  step {d:6.2} pA for {d:.3} mV  noise {d:5.2} pA  ({d} pulses)\n", .{
+                t, w.resistance_mohm, w.holding_pa, w.step_pa, w.step_mv, w.noise_pa, w.pulses,
+            });
+        }
+        if (self.n < max) {
+            self.r[self.n] = w.resistance_mohm;
+            self.hold[self.n] = w.holding_pa;
+            self.noise[self.n] = w.noise_pa;
+            self.n += 1;
+        }
+        if (w.fit_ok and self.n_fit < max) {
+            self.ra[self.n_fit] = w.access_mohm;
+            self.ra_peak[self.n_fit] = w.access_peak_mohm;
+            self.cm[self.n_fit] = w.capacitance_pf;
+            self.tau[self.n_fit] = w.tau_ms;
+            self.n_fit += 1;
+        }
+    }
+
+    fn line(name: []const u8, unit: []const u8, x: []f64) void {
+        if (x.len == 0) return;
+        std.mem.sort(f64, x, {}, std.sort.asc(f64));
+        std.debug.print("  {s:<34} median {d:8.2} {s}, least {d:.2}, most {d:.2}, 5th to 95th percentile {d:.2} to {d:.2}\n", .{
+            name, x[x.len / 2], unit, x[0], x[x.len - 1], x[x.len / 20], x[x.len - 1 - x.len / 20],
+        });
+    }
+
+    /// The run's test pulse, summed up. False if something was not as it should be.
+    fn report(self: *PulseStats, c: *dimna.ced_source.CedSource) bool {
+        const m = &c.meter.?;
+        std.debug.print("\ntest pulse (the last run): {d} windows of {d} pulses ({d} without a pulse), {d} rising edges of the command, {d} not exactly {d} samples after the one before\n", .{
+            self.total, m.average, self.not_ok, m.edges, m.misplaced, m.period,
+        });
+        line("resistance (Ra + Rm)", "MOhm", self.r[0..self.n]);
+        line("access resistance (fitted)", "MOhm", self.ra[0..self.n_fit]);
+        line("access resistance (from the peak)", "MOhm", self.ra_peak[0..self.n_fit]);
+        line("capacitance", "pF", self.cm[0..self.n_fit]);
+        line("time constant", "ms", self.tau[0..self.n_fit]);
+        line("holding current", "pA", self.hold[0..self.n]);
+        line("noise rms (single pulses)", "pA", self.noise[0..self.n]);
+        const command_input = c.inputs[c.command_index];
+        var left_ok = false;
+        if (c.readInputMv(command_input)) |mv| {
+            std.debug.print("  DAC 0 after the run, as ADC input {d} reads it: {d:.2} mV\n", .{ command_input, mv });
+            left_ok = @abs(mv) < 10;
+            if (!left_ok) log.err("DAC 0 was not left at 0 V", .{});
+        } else |e| log.err("ADC input {d} could not be read after the run: {t}", .{ command_input, e });
+        return left_ok and m.misplaced == 0 and self.not_ok == 0 and self.total > 0;
+    }
+};
+
+var pulse_stats: PulseStats = .{};
 
 /// The `[ced1401]` tables of `--config`, or the defaults with no file. error.BadArgs has
 /// been logged.

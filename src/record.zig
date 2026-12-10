@@ -125,6 +125,21 @@ pub const Info = struct {
         clock: []const u8,
         clock_pre: u32,
         clock_cnt: u32,
+        /// A test pulse was played on DAC 0 for the whole recording.
+        test_pulse: ?TestPulse = null,
+
+        pub const TestPulse = struct {
+            /// The step in mV at the cell and at the DAC, as the DAC's nearest value gives it.
+            amplitude_mv: f64,
+            dac_mv: f64,
+            /// One period, in samples: the step for its first half, from sample 0.
+            period_samples: usize,
+            command_mv_per_v: f64,
+            dac_limit_mv: u32,
+            /// The names of the channels that carry the current and the command.
+            current: []const u8,
+            command: []const u8,
+        };
     };
 
     pub const Continues = struct {
@@ -976,6 +991,28 @@ fn writeCed1401(w: *Io.Writer, l: *const types.Layout, ced: *const Info.Ced1401)
     // One channel is sampled per tick of the clock, in the order of [channels].
     const skew = 1.0 / (l.sample_rate * @as(f64, @floatFromInt(@max(l.numChannels(), 1))));
     try w.print("# The channels of a sample are not taken together: one per tick of the clock, in the\n# order of [channels]. Channel k (from 0) is taken k * channel_skew_s after channel 0.\nchannel_skew_s = {f}\n", .{fmtFloat(@round(skew * 1e12) / 1e12)});
+    if (ced.test_pulse) |p| {
+        try w.print(
+            \\
+            \\# A test pulse played on DAC 0 for the whole recording: a square step for the first
+            \\# half of every period, the first at sample 0 (on the command channel it shows
+            \\# within a few samples of that).
+            \\[ced1401.test_pulse]
+            \\dac = 0
+            \\amplitude_mv = {f}
+            \\dac_mv = {f}
+            \\period_samples = {d}
+            \\period_s = {f}
+            \\command_mv_per_v = {f}
+            \\dac_limit_mv = {d}
+            \\
+        , .{ fmtFloat(@round(p.amplitude_mv * 1e6) / 1e6), fmtFloat(@round(p.dac_mv * 1e6) / 1e6), p.period_samples, fmtFloat(@round(@as(f64, @floatFromInt(p.period_samples)) / l.sample_rate * 1e9) / 1e9), fmtFloat(p.command_mv_per_v), p.dac_limit_mv });
+        try w.writeAll("current = ");
+        try tomlStr(w, p.current);
+        try w.writeAll("\ncommand = ");
+        try tomlStr(w, p.command);
+        try w.writeAll("\n");
+    }
 }
 
 fn listItem(w: *Io.Writer, n: *usize, prefix: []const u8, k: usize) !void {

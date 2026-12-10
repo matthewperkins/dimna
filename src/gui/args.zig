@@ -258,7 +258,7 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             if (!std.mem.eql(u8, e.table, "panel") and !std.mem.eql(u8, e.table, "board") and
                 !std.mem.eql(u8, e.table, "ttl") and !std.mem.eql(u8, e.table, "probe") and
                 !std.mem.eql(u8, e.table, "notes") and !std.mem.eql(u8, e.table, dimna.ced_config.table) and
-                !std.mem.eql(u8, e.table, dimna.ced_config.channel_table)) log.warn("config line {d}: unknown table [{s}]", .{ e.line, e.table });
+                !std.mem.eql(u8, e.table, dimna.ced_config.channel_table) and !std.mem.eql(u8, e.table, dimna.ced_config.pulse_table)) log.warn("config line {d}: unknown table [{s}]", .{ e.line, e.table });
             continue;
         }
         if (std.mem.eql(u8, e.key, "monitor") and e.value == .string) {

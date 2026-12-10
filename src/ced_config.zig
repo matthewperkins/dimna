@@ -18,6 +18,23 @@
 //!   scale = 500                # per row on the display at first, in `units` (optional;
 //!                              # in volts for a channel with no units; else 5 V a row)
 //!
+//! A test pulse (`dimna-headless --test-pulse`; nothing is put out without that option):
+//!
+//!   [ced1401]
+//!   dac_limit_mv = 300         # the most DAC 0 may give, either sign, in mV at the DAC;
+//!                              # 0 (the default) refuses every output
+//!   [ced1401.test_pulse]
+//!   amplitude_mv = 5           # the step, in mV at the cell
+//!   period_ms = 20             # one period: the step for its first half
+//!   dac = 0                    # the DAC that drives the amplifier's command (only 0)
+//!   command_mv_per_v = 20      # mV of command at the cell per volt at the DAC
+//!   current = "Im1"            # the channel that carries the current (units and per_volt
+//!                              # say how many pA a volt is)
+//!   command = "Vcmd1"          # the channel that reads the DAC itself
+//!   average = 25               # pulses averaged for each measurement
+//!   edge_offset = 0            # where the step is, in samples after the first sample
+//!                              # that shows it on the command channel (testpulse.zig)
+//!
 //! With no channel table: ADC input 0, named "ADC0". A channel is always stored as volts
 //! at the 1401's input; `units` and `per_volt` say how to read it as a current or a
 //! potential, and are written to a recording's meta.toml. They come from this file, not
@@ -92,7 +109,28 @@ pub const Channel = struct {
     }
 };
 
+pub const TestPulse = struct {
+    amplitude_mv: f64 = 5,
+    period_ms: f64 = 20,
+    command_mv_per_v: f64 = 0,
+    current: Text(max_name) = .{},
+    command: Text(max_name) = .{},
+    average: u32 = 25,
+    edge_offset: f64 = 0,
+
+    /// Millivolts at the DAC for the step.
+    pub fn dacMv(self: *const TestPulse) f64 {
+        return self.amplitude_mv / self.command_mv_per_v * 1000;
+    }
+};
+
+pub const pulse_table = "ced1401.test_pulse";
+
 pub const Config = struct {
+    /// The most DAC 0 may give, either sign, mV at the DAC. 0: no output at all.
+    dac_limit_mv: u32 = 0,
+    /// Null: the config has no `[ced1401.test_pulse]` table.
+    test_pulse: ?TestPulse = null,
     /// Hz for each channel, as asked for.
     sample_rate: f64 = 10_000,
     clock: ced1401.ClockSource = .C,
@@ -163,6 +201,9 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
             c.poll_ms = @intFromFloat(e.value.number);
         } else if (is(k, "command_dir") and e.value == .string) {
             if (e.value.string.len == 0 or !c.command_dir.set(e.value.string)) return diag.fail("line {d}: command_dir is empty or too long", .{e.line});
+        } else if (is(k, "dac_limit_mv") and e.value == .number) {
+            if (!(e.value.number >= 0 and e.value.number <= 10_000) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: dac_limit_mv {d} is not a whole number from 0 to 10000 mV", .{ e.line, e.value.number });
+            c.dac_limit_mv = @intFromFloat(e.value.number);
         } else return diag.fail("line {d}: unknown [ced1401] key '{s}' or wrong type", .{ e.line, k });
     }
     // The fetches must come several times in the life of the buffer, or one late fetch is
@@ -205,7 +246,69 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
             if (std.mem.eql(u8, other.name.get(), ch.name.get())) return diag.fail("two channels are named \"{s}\"", .{ch.name.get()});
         }
     }
+    try readPulse(doc, &c, diag);
     return c;
+}
+
+fn readPulse(doc: toml.Document, c: *Config, diag: *Diagnostics) error{BadCedConfig}!void {
+    var p: TestPulse = .{};
+    var present = false;
+    const is = struct {
+        fn f(a: []const u8, b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+    }.f;
+    for (doc.entries) |e| {
+        if (!is(e.table, pulse_table)) continue;
+        present = true;
+        const k = e.key;
+        const num: f64 = if (e.value == .number) e.value.number else std.math.nan(f64);
+        if (is(k, "amplitude_mv") and e.value == .number) {
+            if (!(@abs(num) > 0 and @abs(num) <= 200)) return diag.fail("line {d}: amplitude_mv {d} is not a step of up to 200 mV, either sign", .{ e.line, num });
+            p.amplitude_mv = num;
+        } else if (is(k, "period_ms") and e.value == .number) {
+            if (!(num >= 1 and num <= 1000)) return diag.fail("line {d}: period_ms {d} is not from 1 to 1000 ms", .{ e.line, num });
+            p.period_ms = num;
+        } else if (is(k, "dac") and e.value == .number) {
+            if (num != 0) return diag.fail("line {d}: dac {d}: only DAC 0 can be driven", .{ e.line, num });
+        } else if (is(k, "command_mv_per_v") and e.value == .number) {
+            if (!(num > 0 and num <= 10_000)) return diag.fail("line {d}: command_mv_per_v {d} is not above 0", .{ e.line, num });
+            p.command_mv_per_v = num;
+        } else if (is(k, "current") and e.value == .string) {
+            if (!p.current.set(e.value.string)) return diag.fail("line {d}: current is too long for a channel's name", .{e.line});
+        } else if (is(k, "command") and e.value == .string) {
+            if (!p.command.set(e.value.string)) return diag.fail("line {d}: command is too long for a channel's name", .{e.line});
+        } else if (is(k, "average") and e.value == .number) {
+            if (!(num >= 1 and num <= 1000) or num != @floor(num)) return diag.fail("line {d}: average {d} is not a whole number of pulses from 1 to 1000", .{ e.line, num });
+            p.average = @intFromFloat(num);
+        } else if (is(k, "edge_offset") and e.value == .number) {
+            if (!(@abs(num) <= 8)) return diag.fail("line {d}: edge_offset {d} is not within 8 samples", .{ e.line, num });
+            p.edge_offset = num;
+        } else return diag.fail("line {d}: unknown [ced1401.test_pulse] key '{s}' or wrong type", .{ e.line, k });
+    }
+    if (!present) return;
+    if (p.command_mv_per_v == 0) return diag.fail("[ced1401.test_pulse] has no command_mv_per_v (mV at the cell per volt at the DAC)", .{});
+    // The channels by name: the current must say what a volt of it is, in pA or nA.
+    var cur: ?*const Channel = null;
+    var cmd: ?*const Channel = null;
+    for (c.channelSlice()) |*ch| {
+        if (std.mem.eql(u8, ch.name.get(), p.current.get())) cur = ch;
+        if (std.mem.eql(u8, ch.name.get(), p.command.get())) cmd = ch;
+    }
+    const current = cur orelse return diag.fail("[ced1401.test_pulse] current = \"{s}\" is not the name of a channel", .{p.current.get()});
+    if (cmd == null) return diag.fail("[ced1401.test_pulse] command = \"{s}\" is not the name of a channel", .{p.command.get()});
+    if (cmd.? == current) return diag.fail("[ced1401.test_pulse] current and command are one channel", .{});
+    if (paPerVolt(current) == null) return diag.fail("channel \"{s}\" carries the test pulse's current: it needs units \"pA\" or \"nA\" and per_volt", .{current.name.get()});
+    if (@abs(p.dacMv()) > @as(f64, @floatFromInt(c.dac_limit_mv))) return diag.fail("the test pulse needs {d:.1} mV at the DAC, and dac_limit_mv in [ced1401] is {d}", .{ @abs(p.dacMv()), c.dac_limit_mv });
+    c.test_pulse = p;
+}
+
+/// pA for one volt of channel `ch`, if its units are a current's.
+pub fn paPerVolt(ch: *const Channel) ?f64 {
+    if (ch.per_volt == 0) return null;
+    if (std.mem.eql(u8, ch.units.get(), "pA")) return ch.per_volt;
+    if (std.mem.eql(u8, ch.units.get(), "nA")) return ch.per_volt * 1000;
+    return null;
 }
 
 const testing = std.testing;
@@ -314,6 +417,70 @@ test "what is wrong in a [ced1401] table is said, with its line" {
         try testing.expectError(error.BadCedConfig, parsed(arena, case.text, &diag));
         if (std.mem.indexOf(u8, diag.message(), case.says) == null) {
             std.debug.print("for:\n{s}\nsaid: {s}\nwanted: {s}\n", .{ case.text, diag.message(), case.says });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "the test pulse's table: read, and refused when it cannot be right" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const channels =
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+        \\
+    ;
+    var diag: Diagnostics = .{};
+    // No table: no pulse, and no output allowed.
+    var c = try parsed(arena, channels, &diag);
+    try testing.expect(c.test_pulse == null);
+    try testing.expectEqual(0, c.dac_limit_mv);
+
+    c = try parsed(arena, "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++
+        \\[ced1401.test_pulse]
+        \\amplitude_mv = 5
+        \\period_ms = 20
+        \\dac = 0
+        \\command_mv_per_v = 20
+        \\current = "Im1"
+        \\command = "Vcmd1"
+        \\average = 10
+        \\edge_offset = -0.5
+    , &diag);
+    try testing.expectEqual(300, c.dac_limit_mv);
+    const p = c.test_pulse.?;
+    try testing.expectEqual(250.0, p.dacMv());
+    try testing.expectEqual(20.0, p.period_ms);
+    try testing.expectEqual(10, p.average);
+    try testing.expectEqual(-0.5, p.edge_offset);
+    try testing.expectEqualStrings("Im1", p.current.get());
+
+    const pulse = "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im1\"\ncommand = \"Vcmd1\"\n";
+    const cases = [_]struct { text: []const u8, says: []const u8 }{
+        // The limit is 0 unless the config raises it, and the pulse must be within it.
+        .{ .text = channels ++ pulse, .says = "needs 250.0 mV at the DAC, and dac_limit_mv in [ced1401] is 0" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 249\n" ++ channels ++ pulse, .says = "needs 250.0 mV at the DAC" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "amplitude_mv = -7\n", .says = "needs 350.0 mV at the DAC" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "dac = 1\n", .says = "only DAC 0 can be driven" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncurrent = \"Im1\"\ncommand = \"Vcmd1\"\n", .says = "has no command_mv_per_v" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im2\"\ncommand = \"Vcmd1\"\n", .says = "current = \"Im2\" is not the name of a channel" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Vcmd1\"\ncommand = \"Im1\"\n", .says = "needs units \"pA\" or \"nA\"" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im1\"\ncommand = \"Im1\"\n", .says = "are one channel" },
+        .{ .text = "[ced1401]\ndac_limit_mv = -1\n", .says = "dac_limit_mv -1 is not" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "volts = 3\n", .says = "unknown [ced1401.test_pulse] key 'volts'" },
+    };
+    for (cases) |case| {
+        var d: Diagnostics = .{};
+        try testing.expectError(error.BadCedConfig, parsed(arena, case.text, &d));
+        if (std.mem.indexOf(u8, d.message(), case.says) == null) {
+            std.debug.print("for:\n{s}\nsaid: {s}\nwanted: {s}\n", .{ case.text, d.message(), case.says });
             return error.TestUnexpectedResult;
         }
     }

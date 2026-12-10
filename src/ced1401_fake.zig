@@ -647,6 +647,21 @@ pub const FakeCed = struct {
             self.cload(f);
         } else if (std.mem.eql(u8, name, "TOHOST") and f.len == 4) {
             self.tohost(f);
+        } else if (std.mem.eql(u8, name, "ADC") and f.len == 2) {
+            // An immediate reading: the inputs' values on one line, with commas between.
+            var line: [256]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&line);
+            var inputs = std.mem.splitScalar(u8, f[1], ' ');
+            var k: usize = 0;
+            while (inputs.next()) |text| : (k += 1) {
+                const input = std.fmt.parseInt(u8, text, 10) catch return self.fail(253, 1);
+                var v: i16 = 0;
+                if (self.loopback) |l| {
+                    if (input == l.command_adc) v = self.dacAt(self.clock.now());
+                }
+                w.print("{s}{d}", .{ if (k > 0) "," else "", v }) catch return self.fail(253, 1);
+            }
+            self.reply("{s}", .{w.buffered()});
         } else if (std.mem.eql(u8, command, "DGAIN,M,0")) {
             self.reply("5000", .{});
         } else if (std.mem.eql(u8, name, "DAC") and f.len == 4 and std.mem.eql(u8, f[1], "0") and std.mem.eql(u8, f[3], "2")) {

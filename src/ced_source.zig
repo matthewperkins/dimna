@@ -25,8 +25,19 @@
 //! acquisition thread ends, a recording is closed with the reason, and the caller may
 //! `reopen` and start again, numbering from 0. Nothing is patched over.
 //!
+//! A test pulse (`test_pulse_on`, with the config's `[ced1401.test_pulse]`): a small square
+//! step on DAC 0, repeated for ever by the 1401 itself and started on the same tick as the
+//! sampling (`ced1401.startTogether`), so that every period of the pulse is the same frames
+//! of the stream. The frames are also given to a `testpulse.Meter`, whose result for every
+//! `average` pulses is handed to `on_window`. Whenever sampling ends, by `stop` or on any
+//! read error, the pulse is stopped too and DAC 0 returned to 0 V; a program that is
+//! killed outright cannot do that, and the 1401 then goes on playing the pulse until
+//! something stops it (a run with a test pulse does, when it opens the 1401).
+//!
 //! Hardware safety: everything sent goes through `Ced1401.send` and its allowed list
-//! (`ced1401.zig`). This file adds no command. It reads; it drives no output of the 1401.
+//! (`ced1401.zig`). This file adds no command. Without `test_pulse_on` it drives no output
+//! of the 1401; with it, DAC 0 only, within the config's `dac_limit_mv`, which the driver
+//! enforces on every value and every sample of the waveform.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,6 +47,7 @@ const usb = @import("usb.zig");
 const ced1401 = @import("ced1401.zig");
 const ced_config = @import("ced_config.zig");
 const record = @import("record.zig");
+const testpulse = @import("testpulse.zig");
 const FakeCed = @import("ced1401_fake.zig").FakeCed;
 const Block = types.Block;
 const Health = types.Health;
@@ -57,6 +69,11 @@ pub const Error = ced1401.Error || std.mem.Allocator.Error || error{
     NoData,
     /// This system has no way to find a 1401 yet (only Linux has).
     Unsupported,
+    /// A test pulse was asked for and the config has no `[ced1401.test_pulse]` table, or
+    /// its period is not a whole even number of samples the 1401 can hold.
+    BadTestPulse,
+    /// A run with a test pulse ended on a read error: it is not started again by itself.
+    OutputNotRestarted,
 };
 
 /// Frames in a block at `rate` Hz: about 2 ms of them, a power of two, at least 32.
@@ -79,6 +96,9 @@ pub fn advice(e: anyerror) []const u8 {
         error.BufferTooLarge => "buffer_s of [ced1401] is more than the 1401's memory holds at this rate",
         error.NoClockDivider => "the 1401's clock cannot be divided to this rate with these channels; try another rate, or another clock in [ced1401]",
         error.Unsupported => "dimna can find a CED 1401 only on Linux so far",
+        error.BadTestPulse => "a test pulse needs the config's [ced1401.test_pulse] table, and a period that is an even number of samples (64 to 16384) at the rate the 1401 gives",
+        error.OutputNotRestarted => "a run that drives the DAC is not started again by itself after a read error: the outputs were stopped and DAC 0 is at 0 V; start dimna again",
+        error.DacLimit => "the test pulse is more than dac_limit_mv of [ced1401] allows at the DAC",
         else => "",
     };
 }
@@ -133,6 +153,24 @@ pub const CedSource = struct {
     fetches: u64 = 0,
     largest_fetch: usize = 0,
 
+    /// Put the config's test pulse out on DAC 0 while sampling. Set before `open`.
+    test_pulse_on: bool = false,
+    /// Called (on the thread that reads blocks) with each measurement of the test pulse.
+    on_window: ?*const fn (source: *CedSource, result: *const testpulse.Result) void = null,
+    meter: ?testpulse.Meter = null,
+    /// One period of the pulse, as DAC values, and its length.
+    wave: [ced1401.max_wave_samples]i16 = undefined,
+    wave_len: usize = 0,
+    /// The step in mV at the DAC, as the DAC's nearest value gives it.
+    pulse_dac_mv: f64 = 0,
+    current_index: usize = 0,
+    command_index: usize = 0,
+    /// Something may be playing on the DAC: `stopOutputs` is owed.
+    outputs_live: bool = false,
+    /// Which of ADCMEM, MEMDAC and DIGTIM this program loaded into the 1401.
+    loaded_now: [3]bool = @splat(false),
+    /// The fake's model cell (megohms, megohms, pF, pA rms), for `--sim ced --test-pulse`.
+    fake_cell: [4]f64 = .{ 10, 505, 34, 10 },
     /// For testing the load: the fake starts without `ADCMEM`.
     fake_unloaded: bool = false,
     /// For testing the overrun: at this second of signal, wait `stall_s` before the next
@@ -159,8 +197,37 @@ pub const CedSource = struct {
             };
         }
         self.divider = try ced1401.clockDivider(self.config.sample_rate, self.nch, self.config.clock);
+        if (self.test_pulse_on) {
+            const p = &(self.config.test_pulse orelse return error.BadTestPulse);
+            for (self.config.channelSlice(), 0..) |*c, i| {
+                if (std.mem.eql(u8, c.name.get(), p.current.get())) self.current_index = i;
+                if (std.mem.eql(u8, c.name.get(), p.command.get())) self.command_index = i;
+            }
+            const points = @round(p.period_ms / 1000 * self.divider.rate);
+            if (!(points >= 64 and points <= ced1401.max_wave_samples)) return error.BadTestPulse;
+            self.wave_len = @intFromFloat(points);
+            if (self.wave_len % 2 != 0) return error.BadTestPulse;
+        }
         try self.openBackend();
         errdefer self.closeBackend();
+        if (self.test_pulse_on) {
+            const p = &self.config.test_pulse.?;
+            const v_per_count = @as(f64, @floatFromInt(self.adc_range_mv)) / 1000.0 / 32768.0;
+            self.meter = try testpulse.Meter.init(self.gpa, .{
+                .settings = .{
+                    .sample_rate = self.divider.rate,
+                    .pa_per_count = v_per_count * ced_config.paPerVolt(&self.config.channels[self.current_index]).?,
+                    .mv_per_count = v_per_count * p.command_mv_per_v,
+                    .edge_offset = p.edge_offset,
+                },
+                .period = self.wave_len,
+                .average = p.average,
+                .channels = self.nch,
+                .current_index = self.current_index,
+                .command_index = self.command_index,
+            });
+        }
+        errdefer if (self.meter) |*m| m.deinit(self.gpa);
         const frames: usize = @intFromFloat(self.config.buffer_s * self.divider.rate);
         self.staging = try self.gpa.alloc(i16, frames * self.nch);
     }
@@ -170,12 +237,24 @@ pub const CedSource = struct {
         self.closeBackend();
         self.gpa.free(self.staging);
         self.staging = &.{};
+        if (self.meter) |*m| m.deinit(self.gpa);
+        self.meter = null;
     }
 
     fn openBackend(self: *CedSource) Error!void {
         switch (self.backend) {
             .fake => {
-                self.fake = .{ .clock = self.clock, .signal = .wave, .loaded = !self.fake_unloaded };
+                self.fake = .{ .clock = self.clock, .signal = .wave, .loaded = !self.fake_unloaded, .memdac_loaded = !self.fake_unloaded, .digtim_loaded = !self.fake_unloaded };
+                if (self.test_pulse_on) self.fake.loopback = .{
+                    .command_adc = self.inputs[self.command_index],
+                    .current_adc = self.inputs[self.current_index],
+                    .command_mv_per_v = self.config.test_pulse.?.command_mv_per_v,
+                    .pa_per_v = ced_config.paPerVolt(&self.config.channels[self.current_index]).?,
+                    .rs_mohm = self.fake_cell[0],
+                    .rm_mohm = self.fake_cell[1],
+                    .cm_pf = self.fake_cell[2],
+                    .noise_pa = self.fake_cell[3],
+                };
                 self.ced = .{ .transport = self.fake.transport(), .clock = self.clock };
                 self.serial_len = 0;
             },
@@ -242,7 +321,22 @@ pub const CedSource = struct {
             log.warn("a buffer of {d} s is {d:.0} MB, and the 1401 has {d} MB", .{ self.config.buffer_s, buffer_bytes / 1e6, memtop / 1_000_000 });
             return error.BufferTooLarge;
         }
-        try self.loadAdcmem();
+        try self.loadCommand("ADCMEM", 0);
+        if (self.test_pulse_on) {
+            try self.loadCommand("MEMDAC", 1);
+            try self.loadCommand("DIGTIM", 2);
+            // Whatever a program that was killed left playing: stopped, DAC 0 at 0 V.
+            try self.ced.stopOutputs();
+            const left = try self.ced.err();
+            if (!left.none()) log.warn("stopping what the 1401 was doing left ERR {d},{d}", .{ left.code, left.detail });
+            self.ced.dac_limit_mv = self.config.dac_limit_mv;
+            _ = try self.ced.readDacRange();
+            // One period: the step for its first half. The driver checks every point
+            // against the limit again before it is written.
+            const v = try self.ced.dacValue(self.config.test_pulse.?.dacMv());
+            self.pulse_dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
+            for (self.wave[0..self.wave_len], 0..) |*w, i| w.* = if (i < self.wave_len / 2) v else 0;
+        }
 
         const model = ced1401.modelName(self.model_type);
         const kind = std.fmt.bufPrint(&self.kind_buf, "{s}ced-{s}", .{ if (self.backend == .fake) "simulated " else "", model }) catch unreachable;
@@ -250,29 +344,32 @@ pub const CedSource = struct {
         self.kind_len = kind.len;
     }
 
-    /// `ADCMEM` is a command file: lost when the 1401 is switched off, and loaded here from
-    /// CED's file when the 1401 does not have it. No other command is ever loaded.
-    fn loadAdcmem(self: *CedSource) Error!void {
-        if (self.ced.load("ADCMEM", null)) |_| return else |e| if (e != error.CommandNotLoaded) return e;
+    /// `ADCMEM` (and for a test pulse `MEMDAC` and `DIGTIM`) is a command file: lost when
+    /// the 1401 is switched off, and loaded here from CED's file when the 1401 does not
+    /// have it. No other command is ever loaded. `which` is its place in `loaded_now`.
+    fn loadCommand(self: *CedSource, comptime command: []const u8, which: usize) Error!void {
+        if (self.ced.load(command, null)) |_| return else |e| if (e != error.CommandNotLoaded) return e;
         const dir = self.command_dir orelse return error.CommandFileNotFound;
         const ext = ced1401.commandFileExt(self.model_type);
         var lower_ext: [4]u8 = undefined;
         _ = std.ascii.lowerString(&lower_ext, &ext);
-        const names = [_][2][]const u8{ .{ "ADCMEM", &ext }, .{ "ADCMEM", &lower_ext }, .{ "adcmem", &lower_ext }, .{ "Adcmem", &lower_ext } };
+        var lower_name: [command.len]u8 = undefined;
+        _ = std.ascii.lowerString(&lower_name, command);
+        const names = [_][2][]const u8{ .{ command, &ext }, .{ command, &lower_ext }, .{ &lower_name, &lower_ext }, .{ &lower_name, &ext } };
         const file = for (names) |name| {
             var path_buf: [600]u8 = undefined;
             const path = std.fmt.bufPrint(&path_buf, "{s}/{s}{s}", .{ dir, name[0], name[1] }) catch continue;
             // CED's command files are a few kilobytes.
             if (Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(1 << 20))) |f| {
-                log.info("the 1401 has no ADCMEM command: loading {s} into its memory", .{path});
+                log.info("the 1401 has no {s} command: loading {s} into its memory", .{ command, path });
                 break f;
             } else |_| {}
         } else {
-            log.warn("ADCMEM{s} is not in {s}", .{ &ext, dir });
+            log.warn("{s}{s} is not in {s}", .{ command, &ext, dir });
             return error.CommandFileNotFound;
         };
         defer self.gpa.free(file);
-        _ = try self.ced.load("ADCMEM", file);
+        if (try self.ced.load(command, file)) self.loaded_now[which] = true;
     }
 
     pub fn serial(self: *const CedSource) []const u8 {
@@ -296,6 +393,15 @@ pub const CedSource = struct {
             .clock = @tagName(self.config.clock),
             .clock_pre = self.divider.pre,
             .clock_cnt = self.divider.cnt,
+            .test_pulse = if (self.test_pulse_on) .{
+                .amplitude_mv = self.pulse_dac_mv / 1000 * self.config.test_pulse.?.command_mv_per_v,
+                .dac_mv = self.pulse_dac_mv,
+                .period_samples = self.wave_len,
+                .command_mv_per_v = self.config.test_pulse.?.command_mv_per_v,
+                .dac_limit_mv = self.config.dac_limit_mv,
+                .current = self.adc[self.current_index].name,
+                .command = self.adc[self.command_index].name,
+            } else null,
         };
     }
 
@@ -333,7 +439,14 @@ pub const CedSource = struct {
         self.next_sample = 0;
         self.fetches = 0;
         self.largest_fetch = 0;
-        self.stream = try ced1401.Stream.start(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, .{
+        if (self.test_pulse_on) {
+            self.meter.?.reset();
+            self.outputs_live = true;
+            self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.wave_len], .{
+                .buffer_s = self.config.buffer_s,
+                .clock = self.config.clock,
+            });
+        } else self.stream = try ced1401.Stream.start(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
         });
@@ -342,10 +455,28 @@ pub const CedSource = struct {
     }
 
     /// Stops sampling (`ADCMEM,K;`). Nothing if it is not running.
+    /// With a test pulse: the pulse too, the events, and DAC 0 back to 0 V.
     pub fn stop(self: *CedSource) Error!void {
+        if (self.outputs_live) {
+            if (self.stream) |*s| s.running = false;
+            self.stream = null;
+            try self.ced.stopOutputs();
+            self.outputs_live = false;
+            return;
+        }
         var s = self.stream orelse return;
         self.stream = null;
         try s.stop();
+    }
+
+    /// An immediate reading of ADC input `input`, in mV at the input (`ADC,n;`). For
+    /// seeing where the DAC was left, through the input that reads it.
+    pub fn readInputMv(self: *CedSource, input: u8) Error!f64 {
+        var text: [16]u8 = undefined;
+        var buf: [32]u8 = undefined;
+        const line = try self.ced.queryLine(std.fmt.bufPrint(&text, "ADC,{d};", .{input}) catch unreachable, &buf);
+        const counts = std.fmt.parseInt(i32, line, 10) catch return error.BadReply;
+        return @as(f64, @floatFromInt(counts)) * @as(f64, @floatFromInt(self.adc_range_mv)) / 32768.0;
     }
 
     /// After a read error: sampling is stopped, and the 1401 is seen to be idle and
@@ -353,6 +484,11 @@ pub const CedSource = struct {
     /// USB). Then ready to `start`.
     pub fn reopen(self: *CedSource) Error!void {
         self.stop() catch {};
+        if (self.test_pulse_on) {
+            // Nothing puts a signal back on the amplifier's command unasked.
+            self.ced.stopOutputs() catch |e| log.err("stopping the 1401's outputs failed: {t}", .{e});
+            return error.OutputNotRestarted;
+        }
         if (self.backend == .device) {
             if (self.device_open) {
                 if (self.identify()) |_| return else |e| log.warn("the 1401 does not answer as it should ({t}); opening it again", .{e});
@@ -372,6 +508,8 @@ pub const CedSource = struct {
         const stream = if (self.stream) |*s| s else return error.NotRunning;
         const health = self.health.?;
         errdefer health.add(&health.read_errors, 1);
+        // Sampling is over on any error: the pulse must not go on without it.
+        errdefer self.stop() catch |e| log.err("stopping the 1401's outputs after a read error failed: {t}", .{e});
         const poll_ns = @as(i128, self.config.poll_ms) * std.time.ns_per_ms;
         // With nothing for this long, something is wrong with the 1401 or its clock.
         const patience_ns: i128 = @intFromFloat(@max(1.0, 4.0 / self.divider.rate) * std.time.ns_per_s);
@@ -407,6 +545,12 @@ pub const CedSource = struct {
         self.next_sample += @intCast(n);
         health.add(&health.samples, n);
         health.add(&health.frames, n);
+        if (self.meter) |*m| m.feed(blk.data[0 .. n * self.nch], self, windowDone);
+    }
+
+    fn windowDone(self: *CedSource, meter: *const testpulse.Meter, result: *const testpulse.Result) void {
+        _ = meter;
+        if (self.on_window) |f| f(self, result);
     }
 };
 
@@ -600,4 +744,112 @@ test "a 1401 that is not idle is not started, and one without ADCMEM and without
     try testing.expectEqualSlices(u8, file[9..], bare.fake.image[0..bare.fake.image_len]);
     try bare.reopen();
     try testing.expectEqual(1, bare.fake.cloads);
+}
+
+/// A source with the rig's test pulse on the fake: Im1 on input 0 (2000 pA/V), Vcmd1 on
+/// input 1, 5 mV at 20 mV/V every 20 ms, 20 kHz.
+const PulseRig = struct {
+    clock: fake_ced.ManualClock = .{},
+    source: CedSource = undefined,
+    health: Health = .{},
+    windows: [16]testpulse.Result = undefined,
+    n: usize = 0,
+
+    var current: ?*PulseRig = null;
+
+    fn init(self: *PulseRig, limit_mv: u32) !void {
+        var config: ced_config.Config = .{ .sample_rate = 20_000, .buffer_s = 1, .dac_limit_mv = limit_mv };
+        config.setPlainChannels(2);
+        std.debug.assert(config.channels[0].name.set("Im1") and config.channels[0].units.set("pA"));
+        config.channels[0].per_volt = 2000;
+        std.debug.assert(config.channels[1].name.set("Vcmd1"));
+        var pulse: ced_config.TestPulse = .{ .command_mv_per_v = 20 };
+        std.debug.assert(pulse.current.set("Im1") and pulse.command.set("Vcmd1"));
+        config.test_pulse = pulse;
+        self.source = .{ .gpa = testing.allocator, .io = testing.io, .config = config, .backend = .fake, .clock = self.clock.clock(), .test_pulse_on = true, .on_window = got };
+        current = self;
+        try self.source.open();
+    }
+
+    fn got(source: *CedSource, r: *const testpulse.Result) void {
+        _ = source;
+        const self = current.?;
+        self.windows[self.n] = r.*;
+        self.n += 1;
+    }
+};
+
+test "a test pulse on the fake's model cell: measured, in the recording's meta, and stopped with the sampling" {
+    var rig: PulseRig = .{};
+    try rig.init(300);
+    defer rig.source.close();
+    const src = &rig.source;
+    // Opening stops whatever was left playing, and sends the DAC to 0.
+    try testing.expectEqual(1, src.fake.memdac_kills);
+    try testing.expectEqual(400, src.wave_len);
+    try testing.expectEqual(1638, src.wave[0]);
+    try testing.expectEqual(0, src.wave[200]);
+    const info = src.recordInfo().test_pulse.?;
+    try testing.expectApproxEqAbs(249.939, info.dac_mv, 0.001);
+    try testing.expectApproxEqAbs(4.99878, info.amplitude_mv, 0.00001);
+    try testing.expectEqual(400, info.period_samples);
+    try testing.expectEqualStrings("Im1", info.current);
+    try testing.expectEqualStrings("Vcmd1", info.command);
+
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try src.start(&rig.health);
+    try testing.expectEqualStrings("MEMDAC,I,2,0,800,0,0,CT,2,25", src.fake.lastMemdac());
+    var frames: i64 = 0;
+    while (frames < 3 * 20_000) {
+        try src.readBlock(&blk);
+        // The command channel is the pulse, from frame 0.
+        for (0..blk.len) |i| {
+            const f: usize = @intCast(blk.first_sample + @as(i64, @intCast(i)));
+            try testing.expectEqual(src.wave[f % 400], blk.data[2 * i + 1]);
+        }
+        frames += @intCast(blk.len);
+    }
+    // 150 pulses in 3 s: five windows of 25, each of the fake's cell (10 megohms into 505
+    // megohms and 34 pF, with 10 pA rms of noise).
+    try testing.expect(rig.n >= 5);
+    for (rig.windows[0..rig.n]) |r| {
+        try testing.expect(r.ok and r.fit_ok);
+        try testing.expectApproxEqRel(515.0, r.resistance_mohm, 0.15);
+        try testing.expectApproxEqRel(10.0, r.access_mohm, 0.05);
+        try testing.expectApproxEqRel(34.0, r.capacitance_pf, 0.06);
+        try testing.expectApproxEqRel(10.0, r.noise_pa, 0.15);
+    }
+    try testing.expectEqual(0, src.meter.?.misplaced);
+
+    try src.stop();
+    try testing.expectEqual(2, src.fake.memdac_kills);
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+    try testing.expectEqual(0, src.fake.event_d);
+    try testing.expectApproxEqAbs(0.0, try src.readInputMv(1), 0.01);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expectEqual(24, src.fake.digtim_bits);
+    // Nothing was ever sent to the DAC at once but 0.
+    try testing.expectEqual(0, src.fake.dac_peak);
+
+    // A read error (the reader stalls: Overrun) stops the pulse too.
+    try src.start(&rig.health);
+    src.stall_at_s = 0.1;
+    src.stall_s = 1.5;
+    const failed = while (true) src.readBlock(&blk) catch |e| break e;
+    try testing.expectEqual(error.Overrun, failed);
+    try testing.expectEqual(3, src.fake.memdac_kills);
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+    try testing.expect(!src.outputs_live);
+}
+
+test "a test pulse beyond the limit, or with none set, never reaches the 1401" {
+    // The source is given a config the parser would have refused: the driver refuses it.
+    for ([_]u32{ 0, 249 }) |limit| {
+        var rig: PulseRig = .{};
+        try testing.expectError(error.DacLimit, rig.init(limit));
+        try testing.expectEqual(0, rig.source.fake.to1401s);
+        try testing.expectEqual(0, rig.source.fake.memdac_starts);
+        try testing.expectEqual(0, rig.source.fake.dac_peak);
+    }
 }
