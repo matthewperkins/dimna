@@ -47,6 +47,17 @@ pub fn sampleValue(sample: u64, channel: u8) i16 {
     return @bitCast(v);
 }
 
+/// A signal to look at rather than to check, for the simulated 1401 of `--sim ced`: on each
+/// input a sine of 3000 counts whose period is 10 000 / (5 + channel) frames, with a small
+/// sawtooth on it and an offset of 100 counts per channel (as `ced_record.py --sim` of the
+/// prototype). Also a function of the frame and the input only.
+pub fn waveValue(sample: u64, channel: u8) i16 {
+    const k: f64 = @floatFromInt(channel);
+    const phase = @as(f64, @floatFromInt(sample % 10_000)) / 10_000.0;
+    const v = 3000.0 * @sin(2.0 * std.math.pi * (5.0 + k) * phase) + @as(f64, @floatFromInt(sample % 7)) - 3.0 + 100.0 * k;
+    return @intFromFloat(v);
+}
+
 /// A clock a test moves by hand. `sleep` moves it too, so code that waits makes time pass.
 pub const ManualClock = struct {
     now_ns: i128 = 0,
@@ -87,6 +98,8 @@ pub const FakeCed = struct {
     request_extra: u32 = 0,
     /// The transfer area named in a block request (the 1401: 0).
     request_area: u3 = 0,
+    /// What the ADC gives: `sampleValue` (every value can be checked) or `waveValue`.
+    signal: enum { counter, wave } = .counter,
     /// User memory in bytes, as `MEMTOP,?;` reports it (the Power1401 on the rig).
     memtop: usize = 268_043_876,
 
@@ -312,7 +325,11 @@ pub const FakeCed = struct {
         // The last sample number below `written` that fell on this slot.
         const last = written - 1;
         const number = last - (last - slot) % s.slots;
-        const v: u16 = @bitCast(sampleValue(number / s.k, s.channels[@intCast(number % s.k)]));
+        const channel = s.channels[@intCast(number % s.k)];
+        const v: u16 = @bitCast(switch (self.signal) {
+            .counter => sampleValue(number / s.k, channel),
+            .wave => waveValue(number / s.k, channel),
+        });
         return if (address % 2 == 0) @truncate(v) else @truncate(v >> 8);
     }
 

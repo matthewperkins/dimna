@@ -128,7 +128,7 @@ pub const Pipeline = struct {
                 // headstage there, they are as the config has them again.
                 if (found > 0) wanted.acquire_adc = self.args.settings.acquire_adc;
             },
-            .sim => {},
+            .sim, .ced => {},
         };
         const before = self.source.settings();
         var refused: ?anyerror = null;
@@ -253,5 +253,7 @@ fn applyToSource(source: dimna.source.Source, settings: dimna.types.Settings) !v
     switch (source) {
         .board => |b| try b.applySettings(settings),
         .sim => |s| try s.applySettings(settings),
+        // A 1401 is as its config has it: there is nothing to give it.
+        .ced => {},
     }
 }

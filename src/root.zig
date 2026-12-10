@@ -34,6 +34,8 @@ pub const ft600 = @import("ft600.zig");
 pub const oni_usb = @import("oni_usb.zig");
 pub const ced1401 = @import("ced1401.zig");
 pub const ced1401_fake = @import("ced1401_fake.zig");
+pub const ced_config = @import("ced_config.zig");
+pub const ced_source = @import("ced_source.zig");
 pub const tile_view = @import("tile_view.zig");
 pub const tile_scale = @import("tile_scale.zig");
 pub const thresholds = @import("thresholds.zig");
@@ -47,5 +49,6 @@ test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("record_test.zig");
     _ = @import("reopen_test.zig");
+    _ = @import("ced_source_test.zig");
     _ = @import("ced1401_test.zig");
 }
