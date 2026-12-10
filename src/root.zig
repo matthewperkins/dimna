@@ -36,6 +36,7 @@ pub const ced1401 = @import("ced1401.zig");
 pub const ced1401_fake = @import("ced1401_fake.zig");
 pub const ced_config = @import("ced_config.zig");
 pub const ced_source = @import("ced_source.zig");
+pub const testpulse = @import("testpulse.zig");
 pub const tile_view = @import("tile_view.zig");
 pub const tile_scale = @import("tile_scale.zig");
 pub const thresholds = @import("thresholds.zig");
