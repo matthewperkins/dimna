@@ -90,6 +90,7 @@ Ephys product.
 | [docs/control.md](docs/control.md) | the control window, recording, board settings, alarms, saving the view |
 | [docs/recording.md](docs/recording.md) | the session layout, the recording format, how the recorder is tested |
 | [docs/hardware.md](docs/hardware.md) | how dimna reaches the board (its own USB code, FTDI's library as the fallback), what is written to the board, changing settings while acquiring |
+| [docs/ced1401.md](docs/ced1401.md) | a CED 1401 as the source instead of the board: what works, its config, CED's command files, what was verified |
 | [docs/latency.md](docs/latency.md) | what display latency was measured, and how frames are paced |
 | [docs/OPEN.md](docs/OPEN.md) | known faults, unexplained observations, what was never tested |
 | [docs/building.md](docs/building.md) | building from source on each system, the tests, how releases are made |
