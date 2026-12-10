@@ -92,7 +92,7 @@ pub const help_keys = [_][2][]const u8{
     .{ "keypad 9", "whole cell: Ra, Rm, Cm large, and a note \"whole cell Ra ...\"" },
     .{ "", "(the keypad's keys, with NumLock on or off; not the digits above the letters)" },
     .{ "p", "test pulse off / on                  } only with the pointer over" },
-    .{ "[  ]", "amplitude down / up 1 mV             } the Cell column (the blue" },
+    .{ "[  ]", "amplitude down / up 1 mV (+ and -)   } the Cell column (the blue" },
     .{ "-  =", "the step's duration down / up        } bar along its top)" },
     .{ "wheel", "over the current: its scale" },
     .{ "/", "type a note (Enter saves)" },
@@ -235,7 +235,7 @@ pub const Patch = struct {
 
     fn makeMeter(self: *const Patch, period: usize) !testpulse.Meter {
         return testpulse.Meter.init(self.gpa, .{
-            .settings = .{ .sample_rate = self.o.sample_rate, .pa_per_count = self.o.pa_per_count, .mv_per_count = self.o.mv_per_count, .edge_offset = self.o.edge_offset },
+            .settings = .{ .sample_rate = self.o.sample_rate, .pa_per_count = self.o.pa_per_count, .mv_per_count = self.o.mv_per_count, .edge_offset = self.o.edge_offset, .negative = self.amplitude_mv < 0 },
             .period = period,
             .average = self.o.average,
             .channels = self.o.channels,
@@ -323,15 +323,21 @@ pub const Patch = struct {
         self.request = null;
     }
 
-    /// The largest step the DAC's limit allows, in whole mV at the cell.
+    /// The largest step the DAC's limit allows, of either sign, in whole mV at the cell:
+    /// `dac_limit_mv` (mV at the DAC) times `command_mv_per_v` (mV at the cell for a volt
+    /// at the DAC). 500 mV at 20 mV/V: 10 mV.
     pub fn maxAmplitude(self: *const Patch) f64 {
         return @floor(@as(f64, @floatFromInt(self.o.dac_limit_mv)) / 1000 * self.o.command_mv_per_v + 1e-9);
     }
 
+    /// A whole mV up or down, from minus the most to plus the most. Not 0: from +1 a
+    /// step down is -1, and from -1 a step up is +1 (off is the off button's).
     pub fn stepAmplitude(self: *Patch, by: i32) void {
         const most = self.maxAmplitude();
-        if (most < 1) return;
-        const to = std.math.clamp(@round(self.amplitude_mv) + @as(f64, @floatFromInt(by)), 1, most);
+        if (most < 1 or by == 0) return;
+        var to = @round(self.amplitude_mv) + @as(f64, @floatFromInt(by));
+        if (to == 0) to = if (by > 0) 1 else -1;
+        to = std.math.clamp(to, -most, most);
         if (to == self.amplitude_mv) return;
         self.amplitude_mv = to;
         if (self.on) self.request = self.wanted();
@@ -458,8 +464,10 @@ pub const Patch = struct {
             if (first < self.next) self.history_len = 0;
         }
         if (self.settling and self.sent == self.seen and first >= self.clean_from) {
-            // Past the change: measured afresh from here.
+            // Past the change: measured afresh from here, as a step of the sign it has
+            // now (a step downwards begins with the command's falling edge).
             self.settling = false;
+            self.meter.settings.negative = self.amplitude_mv < 0;
             self.meter.reset();
         }
         self.next = first + @as(i64, @intCast(n));
@@ -495,12 +503,14 @@ pub const Patch = struct {
             // A step that shows a sample early or late (the ADC reads the DAC a sample
             // after it moves, on the 1401): the sweeps follow it.
             if (self.on and !self.settling and self.sent == self.seen) {
-                const mid: i32 = @intFromFloat(@max(4, @round(self.amplitude_mv / 2 / self.o.mv_per_count)));
+                // Half the step, in counts; the step's sign taken out of the comparison.
+                const sign: i32 = if (self.amplitude_mv < 0) -1 else 1;
+                const mid: i32 = @intFromFloat(@max(4, @round(@abs(self.amplitude_mv) / 2 / self.o.mv_per_count)));
                 const at = skip + self.pre;
                 var d: i64 = -2;
                 while (d <= 2) : (d += 1) {
                     const u: usize = @intCast(@as(i64, @intCast(at)) + d);
-                    if (u >= 1 and self.buf_cmd[u - 1] < mid and self.buf_cmd[u] >= mid) break;
+                    if (u >= 1 and sign * self.buf_cmd[u - 1] < mid and sign * self.buf_cmd[u] >= mid) break;
                 }
                 if (d != 0 and d <= 2) {
                     self.lag += d;
@@ -744,8 +754,11 @@ pub const Patch = struct {
             const y_step = view.y(m.holding_pa + m.step_pa);
             dashed(batch, r[0], r[2], y_hold, theme.text_dim);
             dashed(batch, r[0], r[2], y_step, theme.text_dim);
-            _ = batch.label(r[0] + 10, y_hold + 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{unsigned0(m.holding_pa, 0.05)}) catch "", theme.text_dim);
-            _ = batch.label(r[0] + 10, y_step - line_h - 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{unsigned0(m.holding_pa + m.step_pa, 0.05)}) catch "", theme.text_dim);
+            // Each level's value on the side away from the other level: the step's above
+            // its line when the step goes up, under it when it goes down.
+            const up = m.step_pa >= 0;
+            _ = batch.label(r[0] + 10, if (up) y_hold + 3 else y_hold - line_h - 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{unsigned0(m.holding_pa, 0.05)}) catch "", theme.text_dim);
+            _ = batch.label(r[0] + 10, if (up) y_step - line_h - 3 else y_step + 3, std.fmt.bufPrint(&buf, "{d:.1} pA", .{unsigned0(m.holding_pa + m.step_pa, 0.05)}) catch "", theme.text_dim);
             const bx = @min(x_end + 24, r[0] + r[2] - 150);
             batch.rect(bx, @min(y_hold, y_step), 1, @abs(y_hold - y_step) + 1, theme.text_bright);
             _ = batch.label(bx + 8, (y_hold + y_step) / 2 - line_h / 2, std.fmt.bufPrint(&buf, "{d:.1} pA for {d:.2} mV", .{ m.step_pa, m.step_mv }) catch "", theme.text_bright);
@@ -754,7 +767,7 @@ pub const Patch = struct {
         // The title, and the time axis.
         var x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(0), theme.text_bright) + 8;
         if (self.on) {
-            x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "test pulse {d} mV, {d} ms, {d:.0} Hz", .{ self.amplitude_mv, self.duration_ms, 500 / self.duration_ms }) catch "", theme.text_dim) + 8;
+            x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "test pulse {s}{d} mV, {d} ms, {d:.0} Hz", .{ plus(self.amplitude_mv), self.amplitude_mv, self.duration_ms, 500 / self.duration_ms }) catch "", theme.text_dim) + 8;
         } else x = batch.label(x, r[1] + 5, "test pulse off", theme.text_warn) + 8;
         x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "", theme.text_dim) + 8;
         if (self.sweep_count > 0) _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pulses and their mean", .{self.sweep_count}) catch "", theme.text_dim);
@@ -771,16 +784,18 @@ pub const Patch = struct {
         const x_end = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre + self.period / 2)) / period);
         if (self.on) batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
         batch.rect(x_edge, r[1], 1, r[3], theme.trigger_line);
-        // From half a step under 0 to half a step over the step.
-        const amp = @max(self.amplitude_mv, 0.1);
-        const view: View = .{ .x = r[0], .w = r[2], .top = r[1] + line_h + 8, .bottom = r[1] + r[3] - 6, .centre = amp / 2, .half = amp };
+        // From half a step short of 0 to half a step beyond the step, whichever way it
+        // goes: a step downwards hangs from 0 near the top.
+        const amp = if (@abs(self.amplitude_mv) < 0.1) 0.1 else self.amplitude_mv;
+        const down = amp < 0;
+        const view: View = .{ .x = r[0], .w = r[2], .top = r[1] + line_h + 8, .bottom = r[1] + r[3] - 6, .centre = amp / 2, .half = @abs(amp) };
         if (self.sweep_count > 0) view.trace(batch, self.command, @intFromFloat(r[2]), 1.5, traceColour(1));
         var buf: [96]u8 = undefined;
         const x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(1), theme.text_bright) + 8;
         _ = batch.label(x, r[1] + 5, "command at the cell, from the holding potential", theme.text_dim);
-        _ = batch.label(r[0] + 10, view.y(0) - line_h - 2, "0 mV", theme.text_dim);
+        _ = batch.label(r[0] + 10, if (down) view.y(0) + 3 else view.y(0) - line_h - 2, "0 mV", theme.text_dim);
         if (measured(self.result)) |m| {
-            _ = batch.label(x_edge + 8, view.y(amp) + 3, std.fmt.bufPrint(&buf, "+{d:.2} mV", .{m.step_mv}) catch "", theme.text_dim);
+            _ = batch.label(x_edge + 8, if (down) view.y(amp) - line_h - 3 else view.y(amp) + 3, std.fmt.bufPrint(&buf, "{s}{d:.2} mV", .{ plus(m.step_mv), m.step_mv }) catch "", theme.text_dim);
         }
     }
 
@@ -913,14 +928,14 @@ pub const Patch = struct {
         if (ui.button("on", self.on)) self.setOn(true);
         ui.space(10);
         var text: [96]u8 = undefined;
-        const amp_step = ui.stepper("", std.fmt.bufPrint(&text, "{d} mV", .{self.amplitude_mv}) catch "", 52);
+        const amp_step = ui.stepper("", std.fmt.bufPrint(&text, "{s}{d} mV", .{ plus(self.amplitude_mv), self.amplitude_mv }) catch "", 52);
         if (amp_step != 0) self.stepAmplitude(amp_step);
         const dur_step = ui.stepper("", std.fmt.bufPrint(&text, "{d} ms", .{self.duration_ms}) catch "", 52);
         if (dur_step != 0) self.stepDuration(dur_step);
         ui.newline();
         if (self.on) {
-            ui.text(std.fmt.bufPrint(&text, "{d:.0} mV on DAC 0; its limit is {d} mV ({d} mV at the cell)", .{
-                self.amplitude_mv / self.o.command_mv_per_v * 1000, self.o.dac_limit_mv, self.maxAmplitude(),
+            ui.text(std.fmt.bufPrint(&text, "{s}{d:.0} mV on DAC 0; limit \u{B1}{d} mV (\u{B1}{d} mV at the cell)", .{
+                plus(self.amplitude_mv), self.amplitude_mv / self.o.command_mv_per_v * 1000, self.o.dac_limit_mv, self.maxAmplitude(),
             }) catch "", theme.text_dim);
         } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
         ui.newline();
@@ -977,6 +992,11 @@ fn readout(batch: *font.Batch, x: f32, y: f32, label: []const u8, value: Value, 
             return ny + @round(f.bigLineHeight());
         },
     }
+}
+
+/// "+" before a number that is above 0, so that a step's sign is always written.
+fn plus(v: f64) []const u8 {
+    return if (v > 0) "+" else "";
 }
 
 /// `v`, or 0 when it would print as "-0.0" (nearer 0 than `half_step`).
@@ -1283,7 +1303,7 @@ test "bath: the pipette's resistance large, the levels marked, a point on the st
     try TestRig.expectHas(text, "simulated CED Power1401");
     try TestRig.expectHas(text, "Stop test pulse   F12");
     try TestRig.expectHas(text, "Im1");
-    try TestRig.expectHas(text, "test pulse 5 mV, 10 ms, 50 Hz");
+    try TestRig.expectHas(text, "test pulse +5 mV, 10 ms, 50 Hz");
     try TestRig.expectHas(text, "16 pulses and their mean");
     try TestRig.expectHas(text, "-5 ms");
     try TestRig.expectHas(text, "+15 ms");
@@ -1442,7 +1462,7 @@ test "the pulse's controls: off and on by the buttons; the keys only with the po
     try testing.expectApproxEqRel(5.0, p.result.?.resistance_mohm, 0.01);
     rig.keyAt(']', cx, cy);
     try testing.expect(p.amplitude_mv == 6 and p.takeRequest() == null);
-    for (0..8) |_| rig.keyAt('[', cx, cy);
+    for (0..5) |_| rig.keyAt('[', cx, cy);
     try testing.expectEqual(1.0, p.amplitude_mv);
     _ = p.takeRequest();
     // = and -: the step's duration, through what the 1401 can play (2 ms is 80 points a
@@ -1462,7 +1482,7 @@ test "the pulse's controls: off and on by the buttons; the keys only with the po
     rig.feed(8.0);
     try testing.expectEqual(sweeps_shown, p.sweep_count);
     text = try rig.draw();
-    try TestRig.expectHas(text, "test pulse 1 mV, 200 ms, 3 Hz");
+    try TestRig.expectHas(text, "test pulse +1 mV, 200 ms, 3 Hz");
     testing.allocator.free(text);
     // p: off, then on, as the buttons.
     rig.keyAt('p', cx, cy);
@@ -1685,8 +1705,8 @@ test "a long pulse on a wide scale: the traces never take the room the text need
         const text = try rig.drawAt(size[0], size[1]);
         defer testing.allocator.free(text);
         // Everything of the Cell column, which is drawn after the traces.
-        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "5 mV", "50 ms", "Stop test pulse   F12" }) |string| try TestRig.expectHas(text, string);
-        try TestRig.expectHas(text, "250 mV on DAC 0; its limit is 300 mV (6 mV at the cell)");
+        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "+5 mV", "50 ms", "Stop test pulse   F12" }) |string| try TestRig.expectHas(text, string);
+        try TestRig.expectHas(text, "+250 mV on DAC 0; limit \u{B1}300 mV (\u{B1}6 mV at the cell)");
         // And room to spare.
         try testing.expect(rig.quads + 500 <= rig.vertices.len / 6);
     }
@@ -1734,4 +1754,114 @@ test "the keypad's 7, 8 and 9 are the stage buttons, wherever the pointer is; th
     const text = out.written();
     for ([_][]const u8{ help_title, "F12", "keypad 7", "keypad 8", "keypad 9", "p", "[  ]", "-  =", "?" }) |string| try TestRig.expectHas(text, string);
     for (help_keys) |k| try TestRig.expectHas(text, k[1]);
+}
+
+test "the amplitude steps from the limit down through +1 and -1 to minus the limit; a step downwards is measured, drawn and noted as the same cell" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const p = &rig.patch;
+    // 500 mV at the DAC, 20 mV at the cell for a volt: 10 mV either way.
+    p.o.dac_limit_mv = 500;
+    try testing.expectEqual(10.0, p.maxAmplitude());
+    rig.cell = .{ .ra = 10, .rm = 505, .cm = 34 };
+    rig.feed(1.2);
+    testing.allocator.free(try rig.draw());
+    const cx = p.cell_box[0] + 40;
+    const cy = p.cell_box[1] + 300;
+
+    // What the cell reads at +5, and the whole-cell note of it.
+    const up = p.result.?;
+    try testing.expect(up.ok and up.fit_ok);
+    try rig.press(&p.stage_boxes[2]);
+    var note_buf: [80]u8 = undefined;
+    const note_up = try std.fmt.bufPrint(&note_buf, "{s}", .{p.takeNote().?});
+    var text = try rig.draw();
+    var label_buf: [64]u8 = undefined;
+    try TestRig.expectHas(text, try std.fmt.bufPrint(&label_buf, "{d:.1} pA for 5.00 mV", .{up.step_pa}));
+    try TestRig.expectHas(text, "+5.00 mV");
+    try TestRig.expectHas(text, "+5 mV");
+    try TestRig.expectHas(text, "test pulse +5 mV, 10 ms, 50 Hz");
+    testing.allocator.free(text);
+
+    // ] up to +10 and not beyond: the eleventh asks for nothing.
+    for (0..5) |_| {
+        rig.keyAt(']', cx, cy);
+        _ = rig.take().?;
+    }
+    try testing.expectEqual(10.0, p.amplitude_mv);
+    rig.keyAt(']', cx, cy);
+    try testing.expect(p.amplitude_mv == 10 and p.takeRequest() == null);
+    rig.feed(0.6);
+    try testing.expectApproxEqAbs(10.0, p.result.?.step_mv, 0.01);
+    try testing.expectApproxEqRel(up.resistance_mohm, p.result.?.resistance_mohm, 0.01);
+
+    // [ down: 9 ... 1, then -1 (never 0), ... -10, each asked for as it is.
+    var want: f64 = 9;
+    while (want >= -10) : (want -= 1) {
+        if (want == 0) continue;
+        rig.keyAt('[', cx, cy);
+        try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = want, .period_ms = 20 }, rig.take().?);
+        if (want == 1 or want == -1 or want == -5) {
+            rig.feed(0.8);
+            const r = p.result.?;
+            errdefer std.debug.print("at {d} mV: {any}\n", .{ want, r });
+            // The same cell, the step and its current with the step's sign.
+            try testing.expect(r.ok and r.fit_ok);
+            try testing.expectApproxEqAbs(want, r.step_mv, 0.01);
+            try testing.expect((r.step_pa < 0) == (want < 0));
+            // (1 mV is 1.9 pA, read in counts of 0.3 pA with no noise to dither them.)
+            const tol: f64 = if (@abs(want) == 1) 0.1 else 0.03;
+            try testing.expectApproxEqRel(up.resistance_mohm, r.resistance_mohm, tol);
+            try testing.expectApproxEqRel(up.access_mohm, r.access_mohm, tol);
+            try testing.expectApproxEqRel(up.capacitance_pf, r.capacitance_pf, tol);
+            try testing.expectApproxEqAbs(up.holding_pa, r.holding_pa, 0.3);
+        }
+        if (want == -5) {
+            // Drawn: the signs written, the limit as it is, the scale about the step.
+            text = try rig.draw();
+            defer testing.allocator.free(text);
+            const r = p.result.?;
+            try testing.expect(r.step_pa < -9.6 and r.step_pa > -9.9);
+            try TestRig.expectHas(text, try std.fmt.bufPrint(&label_buf, "{d:.1} pA for -5.00 mV", .{r.step_pa}));
+            try TestRig.expectHas(text, "-5.00 mV");
+            try TestRig.expectHas(text, "0 mV");
+            try TestRig.expectHas(text, "-5 mV");
+            try TestRig.expectHas(text, "test pulse -5 mV, 10 ms, 50 Hz");
+            try TestRig.expectHas(text, "-250 mV on DAC 0; limit \u{B1}500 mV (\u{B1}10 mV at the cell)");
+            try TestRig.expectHas(text, "0.0 pA");
+            try TestRig.expectHas(text, try std.fmt.bufPrint(&label_buf, "{d:.1} pA", .{r.holding_pa + r.step_pa}));
+            try testing.expectEqual(sweeps_shown, p.sweep_count);
+            // The sweeps are cut where the step begins: the mean's command is at the
+            // step's level just after `pre` and at 0 just before.
+            try testing.expect(p.command[p.pre + 2] < -4.9 and @abs(p.command[p.pre - 2]) < 0.05);
+            // The whole-cell note says the same of the same cell.
+            try rig.press(&p.stage_boxes[2]);
+            try testing.expectEqualStrings(note_up, p.takeNote().?);
+        }
+    }
+    try testing.expectEqual(-10.0, p.amplitude_mv);
+    rig.keyAt('[', cx, cy);
+    try testing.expect(p.amplitude_mv == -10 and p.takeRequest() == null);
+    rig.feed(0.8);
+    try testing.expectApproxEqAbs(-10.0, p.result.?.step_mv, 0.01);
+    try testing.expectApproxEqRel(up.resistance_mohm, p.result.?.resistance_mohm, 0.01);
+    // A longer step at -10, and back up through -1 to +1.
+    rig.keyAt('=', cx, cy);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = -10, .period_ms = 40 }, rig.take().?);
+    rig.origin = rig.n;
+    rig.feed(1.5);
+    try testing.expect(p.result.?.ok and p.result.?.fit_ok and p.result.?.step_samples == 400);
+    try testing.expectApproxEqRel(up.resistance_mohm, p.result.?.resistance_mohm, 0.01);
+    for (0..10) |_| {
+        rig.keyAt(']', cx, cy);
+        _ = rig.take().?;
+    }
+    try testing.expectEqual(1.0, p.amplitude_mv);
+    rig.feed(1.5);
+    try testing.expectApproxEqAbs(1.0, p.result.?.step_mv, 0.01);
+    // With no limit set there is nothing to step to.
+    p.o.dac_limit_mv = 0;
+    rig.keyAt('[', cx, cy);
+    try testing.expect(p.amplitude_mv == 1 and p.takeRequest() == null);
 }

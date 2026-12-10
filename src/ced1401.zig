@@ -878,7 +878,12 @@ pub const Ced1401 = struct {
         if (!(@abs(mv) <= @as(f64, @floatFromInt(self.dac_limit_mv)))) return error.DacLimit;
         const v = @round(mv * 32768.0 / @as(f64, @floatFromInt(self.dac_range_mv)));
         if (v < -32768 or v > 32767) return error.DacLimit;
-        return @intFromFloat(v);
+        // Exactly the limit may round to the count just over it (500 mV of 5 V is 3276.8
+        // counts): then the count under it, which is within, and never the one over.
+        var count: i16 = @intFromFloat(v);
+        if (!self.withinLimit(count)) count -= std.math.sign(count);
+        if (!self.withinLimit(count)) return error.DacLimit;
+        return count;
     }
 
     /// Whether DAC value `v` is within `dac_limit_mv`.

@@ -247,6 +247,7 @@ pub const CedSource = struct {
                     .pa_per_count = v_per_count * ced_config.paPerVolt(&self.config.channels[self.current_index]).?,
                     .mv_per_count = v_per_count * p.command_mv_per_v,
                     .edge_offset = p.edge_offset,
+                    .negative = p.amplitude_mv < 0,
                 },
                 .period = self.wave_len,
                 .average = p.average,
@@ -568,6 +569,7 @@ pub const CedSource = struct {
         if (self.interactive and self.memdac_alive) {
             if (!self.periodFits(points)) return error.BadTestPulse;
             try self.meterFor(points);
+            self.meter.?.settings.negative = v < 0;
             self.wave_len = points;
             self.pulse_dac_mv = dac_mv;
             self.fillRegion(v, points);
@@ -589,6 +591,7 @@ pub const CedSource = struct {
         self.memdac_alive = false;
         try self.ced.stopOutputs();
         try self.meterFor(points);
+        self.meter.?.settings.negative = v < 0;
         self.wave_len = points;
         self.pulse_dac_mv = dac_mv;
         if (!self.interactive) self.region_len = points;
@@ -1287,6 +1290,93 @@ test "the display's pulse: zeros play from the start; on, off and every change a
     try run.read(3000, 0, 1638, 400);
     // And from there in place again.
     try testing.expect((try src.setPulse(.{ .on = false })).in_place);
+    try src.stop();
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+}
+
+test "steps of either sign: from +1 down through -1 to the limit on each side, one beyond refused, and the model cell reads the same" {
+    var rig: PulseRig = .{ .interactive = true };
+    // 500 mV at the DAC, at 20 mV/V: 10 mV at the cell.
+    try rig.init(500);
+    defer rig.source.close();
+    const src = &rig.source;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try src.start(&rig.health);
+    const starts = src.fake.memdac_starts;
+
+    const Read = struct {
+        fn window(r: *PulseRig, s: *CedSource, b: *Block) !testpulse.Result {
+            // Three windows after a change: the first two may straddle it (pulses of
+            // two sizes in one window are not all found). In the third every edge that
+            // begins a step is one period after the last.
+            r.n = 0;
+            while (r.n < 2) try s.readBlock(b);
+            const misplaced = s.meter.?.misplaced;
+            while (r.n < 3) try s.readBlock(b);
+            try testing.expectEqual(misplaced, s.meter.?.misplaced);
+            return r.windows[2];
+        }
+    };
+    // +5: what the others are compared with.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
+    const ref = try Read.window(&rig, src, &blk);
+    try testing.expect(ref.ok and ref.fit_ok);
+    try testing.expectApproxEqRel(515.0, ref.resistance_mohm, 0.03);
+
+    // Down from +2 through +1 and -1 (0 is not a step: off is) to -10, and up to +10.
+    const steps = [_]f64{ 2, 1, -1, -2, -5, -10, 10 };
+    for (steps) |mv| {
+        const done = try src.setPulse(.{ .on = true, .amplitude_mv = mv, .period_ms = 20 });
+        try testing.expect(done.on and done.in_place and done.restarted_at == null and done.gap_samples == 0);
+        // What is played and what is said of it have the step's sign; the count is the
+        // nearest within the limit (at 10 mV: 3276, not the 3277 that is 0.03 mV over).
+        try testing.expectApproxEqAbs(mv, done.amplitude_mv, 0.003);
+        try testing.expectApproxEqAbs(mv * 50, done.dac_mv, 0.15);
+        try testing.expect((src.wave[0] < 0) == (mv < 0) and src.wave[200] == 0);
+        try testing.expect(src.ced.withinLimit(src.wave[0]));
+        const info = src.recordInfo().test_pulse.?;
+        try testing.expectApproxEqAbs(mv, info.amplitude_mv, 0.003);
+        try testing.expectApproxEqAbs(mv * 50, info.dac_mv, 0.15);
+        try testing.expect(info.playing);
+
+        const r = try Read.window(&rig, src, &blk);
+        errdefer std.debug.print("at {d} mV: {any}\n", .{ mv, r });
+        try testing.expect(r.ok and r.fit_ok);
+        try testing.expectApproxEqAbs(mv, r.step_mv, 0.01);
+        try testing.expect((r.step_pa < 0) == (mv < 0));
+        // The same cell at every step: positive resistances, and the holding current
+        // the same (a step taken half a period late would move it by the step's current,
+        // 19 pA at 10 mV). The fake's current has 10 pA rms of noise on it, and a 1 mV
+        // step is 2 pA: wider for the small ones.
+        const tol: f64 = if (@abs(mv) < 5) 0.25 else 0.05;
+        try testing.expectApproxEqRel(ref.resistance_mohm, r.resistance_mohm, tol);
+        try testing.expectApproxEqRel(ref.access_mohm, r.access_mohm, tol);
+        try testing.expectApproxEqRel(ref.capacitance_pf, r.capacitance_pf, tol);
+        try testing.expectApproxEqAbs(ref.holding_pa, r.holding_pa, 0.5);
+    }
+
+    // One step beyond on each side: refused, nothing written, the pulse as it was.
+    const before = src.fake.to1401s;
+    const was = src.wave[0];
+    try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 11, .period_ms = 20 }));
+    try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = -11, .period_ms = 20 }));
+    try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = -10.02, .period_ms = 20 }));
+    try testing.expectEqual(before, src.fake.to1401s);
+    try testing.expectEqual(was, src.wave[0]);
+    try testing.expectApproxEqAbs(10.0, src.recordInfo().test_pulse.?.amplitude_mv, 0.003);
+    // -10 again, a duration change at it, off: all in place; nothing ever beyond 500 mV
+    // (3276 counts of a 5 V DAC), and nothing started again.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -10, .period_ms = 20 })).in_place);
+    try testing.expectEqual(-3276, src.wave[0]);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -10, .period_ms = 40 })).in_place);
+    const long = try Read.window(&rig, src, &blk);
+    try testing.expect(long.ok and long.fit_ok and long.step_samples == 400);
+    try testing.expectApproxEqRel(ref.resistance_mohm, long.resistance_mohm, 0.05);
+    try testing.expect((try src.setPulse(.{ .on = false })).in_place);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expect(src.fake.dac_peak <= 3276);
+    try testing.expectEqual(starts, src.fake.memdac_starts);
     try src.stop();
     try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
 }

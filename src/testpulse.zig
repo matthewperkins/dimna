@@ -67,6 +67,12 @@ pub const Settings = struct {
     fit_skip: usize = 3,
     /// Where the step is, in samples after the first sample on which the command is high.
     edge_offset: f64 = 0,
+    /// The step goes down from the holding potential (a negative amplitude): the edge
+    /// that begins it is the falling one. With half the period at each level the command
+    /// alone cannot say which of its two edges begins the step; whoever plays it does.
+    /// The step's mV and pA then come out negative, the holding current as it is, and the
+    /// resistances, the capacitance and tau the same as for the step upwards.
+    negative: bool = false,
 };
 
 pub const Result = struct {
@@ -99,22 +105,47 @@ pub const Result = struct {
 };
 
 /// Measures one period: `current` (pA) and `command` (mV at the cell), of one length, the
-/// command's rising edge at sample `pre` (the first sample on which it is high). The
-/// samples before `pre` are the end of the time between steps.
+/// edge that begins the step at sample `pre` (the first sample on which the command is at
+/// the step's level): the rising edge, or with `s.negative` the falling one. The samples
+/// before `pre` are the end of the time between steps.
 pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settings) Result {
+    // A step downwards is measured as the step upwards it is the mirror of.
+    var r = analyseUp(.{ .x = current, .sign = if (s.negative) -1 else 1 }, .{ .x = command, .sign = if (s.negative) -1 else 1 }, pre, s);
+    if (s.negative) {
+        r.step_mv = -r.step_mv;
+        r.step_pa = -r.step_pa;
+        r.holding_pa = -r.holding_pa;
+    }
+    return r;
+}
+
+/// A waveform, or its mirror image about 0.
+const Signed = struct {
+    x: []const f64,
+    sign: f64,
+
+    fn at(self: Signed, i: usize) f64 {
+        return self.sign * self.x[i];
+    }
+    fn meanOf(self: Signed, from: usize, n: usize) f64 {
+        return self.sign * mean(self.x[from..][0..n]);
+    }
+};
+
+fn analyseUp(current: Signed, command: Signed, pre: usize, s: Settings) Result {
     var r: Result = .{ .pulses = 1 };
-    const n = current.len;
-    if (command.len != n or pre < 4 or pre + 8 > n) return r;
-    var lo = command[0];
-    var hi = command[0];
-    for (command) |v| {
-        lo = @min(lo, v);
-        hi = @max(hi, v);
+    const n = current.x.len;
+    if (command.x.len != n or pre < 4 or pre + 8 > n) return r;
+    var lo = command.at(0);
+    var hi = command.at(0);
+    for (0..n) |i| {
+        lo = @min(lo, command.at(i));
+        hi = @max(hi, command.at(i));
     }
     const mid = (lo + hi) / 2;
-    if (!(command[pre] >= mid and command[pre - 1] < mid)) return r;
+    if (!(command.at(pre) >= mid and command.at(pre - 1) < mid)) return r;
     var high: usize = 0;
-    while (pre + high < n and command[pre + high] >= mid) high += 1;
+    while (pre + high < n and command.at(pre + high) >= mid) high += 1;
     r.step_samples = high;
     if (high < 8) return r;
 
@@ -122,13 +153,13 @@ pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settin
     // step: its second half (at most 1024 samples), again but the last two. Long
     // stretches, because what disturbs the step's few pA is hum, not white noise: see
     // the limits above.
-    const base = current[0 .. pre - 2];
+    const base = current.x[0 .. pre - 2];
     const steady_n = @min(1024, high / 2) - 2;
     const steady_at = pre + high - 2 - steady_n;
-    r.holding_pa = mean(base);
-    r.noise_pa = rms(base, r.holding_pa);
-    r.step_pa = mean(current[steady_at..][0..steady_n]) - r.holding_pa;
-    r.step_mv = mean(command[steady_at..][0..steady_n]) - mean(command[0 .. pre - 2]);
+    r.holding_pa = current.meanOf(0, pre - 2);
+    r.noise_pa = rms(base, mean(base));
+    r.step_pa = current.meanOf(steady_at, steady_n) - r.holding_pa;
+    r.step_mv = command.meanOf(steady_at, steady_n) - command.meanOf(0, pre - 2);
     // A square pulse: its two levels are nearly as far apart as the command ever goes. A
     // flat command's noise is not (a spike crosses the middle; the levels are one).
     if (!(r.step_mv >= s.min_step_mv) or !(r.step_mv >= 0.5 * (hi - lo))) return r;
@@ -140,12 +171,12 @@ pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settin
     const level = r.holding_pa + r.step_pa;
     const dt = 1 / s.sample_rate;
     var peak: f64 = 0;
-    for (current[pre..][0..@min(20, steady_at - pre)]) |v| peak = @max(peak, v - level);
+    for (pre..pre + @min(20, steady_at - pre)) |i| peak = @max(peak, current.at(i) - level);
     if (peak + r.step_pa > 0) r.access_peak_mohm = r.step_mv / (peak + r.step_pa) * 1000;
 
     const k0 = s.fit_skip;
     if (pre + k0 + 3 > steady_at) return r;
-    const y0 = current[pre + k0] - level;
+    const y0 = current.at(pre + k0) - level;
     // Nothing above the noise to fit (a seal, or a transient gone within `fit_skip`).
     if (!(y0 > 4 * r.noise_pa / @sqrt(@as(f64, @floatFromInt(base.len))) and y0 > 0.02 * r.step_pa)) return r;
     var sw: f64 = 0;
@@ -156,7 +187,7 @@ pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settin
     var points: usize = 0;
     var k = k0;
     while (pre + k < steady_at) : (k += 1) {
-        const y = current[pre + k] - level;
+        const y = current.at(pre + k) - level;
         if (!(y > 0.05 * y0)) break;
         const w = y * y;
         const x: f64 = @floatFromInt(k);
@@ -186,10 +217,10 @@ pub fn analyse(current: []const f64, command: []const f64, pre: usize, s: Settin
 
     // Charge, pA s = pC: the head by the trapezium rule, the tail as the fit's area.
     var q = at_k0 * tau;
-    for (0..k0) |i| q += (current[pre + i] - level + current[pre + i + 1] - level) / 2 * dt;
+    for (0..k0) |i| q += (current.at(pre + i) - level + current.at(pre + i + 1) - level) / 2 * dt;
     // A step before the first sample that shows it: that part too, from the fit's value at
     // the step to the first sample.
-    if (s.edge_offset < 0) q += (at_step + current[pre] - level) / 2 * -s.edge_offset * dt;
+    if (s.edge_offset < 0) q += (at_step + current.at(pre) - level) / 2 * -s.edge_offset * dt;
     const share = r.resistance_mohm / (r.resistance_mohm - access);
     r.fit_ok = true;
     r.tau_ms = tau * 1000;
@@ -369,6 +400,7 @@ pub const Meter = struct {
             return .{};
         }
         const mid: i32 = @divFloor(@as(i32, lo) + hi, 2);
+        const down = self.settings.negative;
         @memset(self.sum_cur, 0);
         @memset(self.sum_cmd, 0);
         var found: usize = 0;
@@ -376,7 +408,9 @@ pub const Meter = struct {
         var last: usize = 0;
         var u = self.pre;
         while (u + self.period - self.pre <= self.len and found < self.average) : (u += 1) {
-            if (!(self.cmd[u - 1] < mid and self.cmd[u] >= mid)) continue;
+            // The edge that begins the step: up through the middle, or down through it.
+            const begins = if (down) self.cmd[u - 1] > mid and self.cmd[u] <= mid else self.cmd[u - 1] < mid and self.cmd[u] >= mid;
+            if (!begins) continue;
             const at = self.first + u;
             if (self.last_edge == null or at > self.last_edge.?) {
                 if (self.last_edge) |e| {
@@ -460,7 +494,7 @@ const Synth = struct {
     const v_per_count = 5.0 / 32768.0;
 
     fn settings(self: *const Synth) Settings {
-        return .{ .sample_rate = self.rate, .pa_per_count = v_per_count * self.pa_per_v, .mv_per_count = v_per_count * self.mv_per_v, .edge_offset = -self.lead };
+        return .{ .sample_rate = self.rate, .pa_per_count = v_per_count * self.pa_per_v, .mv_per_count = v_per_count * self.mv_per_v, .edge_offset = -self.lead, .negative = self.step_mv < 0 };
     }
 
     /// Frame `i`: current and command, in counts.
@@ -722,4 +756,91 @@ test "no pulse, a seal, and a command that misses a beat" {
     meter.feed(&frames, &got, Collected.add);
     try testing.expectEqual(2, got.n);
     try testing.expectEqual(2, meter.misplaced);
+}
+
+test "a step downwards: the same cell reads the same, with the step's mV and pA negative and the holding current as it is" {
+    const cells = [_]Synth{
+        .{},
+        .{ .ra = 20, .rm = 200, .cm = 40, .holding_pa = -150 },
+        .{ .ra = 5, .rm = 1000, .cm = 30, .step_mv = 10, .holding_pa = 40 },
+        .{ .lead = 0.5 },
+        .{ .step_mv = 1 },
+        .{ .noise_pa = 3 },
+    };
+    for (cells) |up| {
+        var down = up;
+        down.step_mv = -up.step_mv;
+        var got_up: Collected = .{};
+        var got_down: Collected = .{};
+        var m_up = try run(up, 30 * up.period, 25, &got_up);
+        defer m_up.deinit(testing.allocator);
+        var m_down = try run(down, 30 * down.period, 25, &got_down);
+        defer m_down.deinit(testing.allocator);
+        try testing.expectEqual(1, got_down.n);
+        const p = got_up.results[0];
+        const n = got_down.results[0];
+        errdefer std.debug.print("up {any}\ndown {any}\n", .{ p, n });
+        try testing.expect(n.ok and n.fit_ok and p.ok and p.fit_ok);
+        try testing.expectEqual(25, n.pulses);
+        try testing.expectEqual(down.period / 2, n.step_samples);
+        // The signs: of the step and its current, as they are; of the resistances, positive.
+        try testing.expectApproxEqAbs(down.step_mv, n.step_mv, 0.004);
+        try testing.expect(n.step_pa < 0 and n.resistance_mohm > 0 and n.access_mohm > 0 and n.capacitance_pf > 0 and n.tau_ms > 0);
+        try testing.expectApproxEqAbs(-p.step_pa, n.step_pa, @as(f64, if (up.noise_pa > 0) 0.6 else 0.35));
+        try testing.expectApproxEqAbs(down.holding_pa, n.holding_pa, 0.3);
+        // The same as upwards: the model is linear, and what differs is the counts'
+        // rounding (and, with noise, the noise, which is the same sequence here).
+        const tol: f64 = if (up.noise_pa > 0) 0.05 else 0.02;
+        try testing.expectApproxEqRel(p.resistance_mohm, n.resistance_mohm, tol);
+        try testing.expectApproxEqRel(p.access_mohm, n.access_mohm, tol);
+        try testing.expectApproxEqRel(p.capacitance_pf, n.capacitance_pf, tol);
+        try testing.expectApproxEqRel(p.tau_ms, n.tau_ms, tol);
+        try testing.expectApproxEqRel(p.access_peak_mohm, n.access_peak_mohm, tol);
+        try testing.expectApproxEqRel(up.ra + up.rm, n.resistance_mohm, @as(f64, if (up.step_mv == 1 or up.noise_pa > 0) 0.08 else 0.02));
+        // Every edge that begins a step, one period after the last.
+        try testing.expectEqual(0, m_down.misplaced);
+        try testing.expectEqual(25, m_down.edges);
+    }
+}
+
+test "a step downwards not said to be one is not measured as a step upwards half a period late" {
+    // With half the period at each level, the rising edge of a negative pulse is its end.
+    // Taken for a beginning (what happened before `negative`), the resistance came out
+    // right and the holding current wrong by the step's current: here 9.8 pA.
+    var cell: Synth = .{ .step_mv = -5, .holding_pa = 20 };
+    var told: Collected = .{};
+    var m1 = try run(cell, 30 * cell.period, 25, &told);
+    defer m1.deinit(testing.allocator);
+    try testing.expectApproxEqAbs(20, told.results[0].holding_pa, 0.3);
+    try testing.expectApproxEqAbs(-5, told.results[0].step_mv, 0.004);
+    var meter = try Meter.init(testing.allocator, .{ .settings = cell.settings(), .period = 400, .channels = 2, .current_index = 0, .command_index = 1 });
+    defer meter.deinit(testing.allocator);
+    meter.settings.negative = false;
+    var untold: Collected = .{};
+    var buf: [2 * 400]i16 = undefined;
+    for (0..30) |blk| {
+        for (0..400) |k| {
+            const f = cell.frame(blk * 400 + k);
+            buf[2 * k] = f[0];
+            buf[2 * k + 1] = f[1];
+        }
+        meter.feed(&buf, &untold, Collected.add);
+    }
+    try testing.expect(untold.n >= 1 and untold.results[0].ok);
+    try testing.expectApproxEqAbs(20 - 9.8, untold.results[0].holding_pa, 0.3);
+    try testing.expectApproxEqAbs(5, untold.results[0].step_mv, 0.004);
+}
+
+test "the least step that is a pulse is 0.2 mV, of either sign" {
+    for ([_]f64{ 0.1, -0.1, 0.3, -0.3 }) |mv| {
+        // 0.3 mV at 20 mV/V is 98 counts; at 0.1 mV, 33: both move the command channel.
+        var cell: Synth = .{ .step_mv = mv, .rm = 20, .ra = 5 };
+        var got: Collected = .{};
+        var meter = try run(cell, 30 * cell.period, 25, &got);
+        defer meter.deinit(testing.allocator);
+        try testing.expectEqual(1, got.n);
+        try testing.expectEqual(@abs(mv) > 0.2, got.results[0].ok);
+        try testing.expectApproxEqAbs(mv, got.results[0].step_mv, 0.004);
+        _ = &cell;
+    }
 }
