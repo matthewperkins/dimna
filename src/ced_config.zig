@@ -18,6 +18,9 @@
 //!   scale = 500                # per row on the display at first, in `units` (optional;
 //!                              # in volts for a channel with no units; else 5 V a row)
 //!
+//! At the top level of the file, `source = "ced1401"` makes the 1401 what dimna acquires
+//! from without `--source ced1401` on the command line (which still wins, as does `--sim`).
+//!
 //! A test pulse (`dimna-headless --test-pulse`; nothing is put out without that option):
 //!
 //!   [ced1401]
@@ -127,6 +130,9 @@ pub const TestPulse = struct {
 pub const pulse_table = "ced1401.test_pulse";
 
 pub const Config = struct {
+    /// The config's top-level `source = "ced1401"` (true) or `"board"` (false): what is
+    /// acquired from when the command line does not say. Null: the key is absent.
+    source_is_1401: ?bool = null,
     /// The most DAC 0 may give, either sign, mV at the DAC. 0: no output at all.
     dac_limit_mv: u32 = 0,
     /// Null: the config has no `[ced1401.test_pulse]` table.
@@ -185,6 +191,10 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
         }
     }.f;
     for (doc.entries) |e| {
+        if (e.table.len == 0 and is(e.key, "source")) {
+            const name = if (e.value == .string) e.value.string else "";
+            c.source_is_1401 = if (is(name, "ced1401")) true else if (is(name, "board")) false else return diag.fail("line {d}: source is not \"board\" or \"ced1401\"", .{e.line});
+        }
         if (!is(e.table, table)) continue;
         const k = e.key;
         if (is(k, "sample_rate") and e.value == .number) {
@@ -484,4 +494,17 @@ test "the test pulse's table: read, and refused when it cannot be right" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "source at the top level: the 1401, the board, or absent; anything else is refused" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diagnostics = .{};
+    try testing.expectEqual(true, (try parsed(arena, "source = \"ced1401\"\n", &diag)).source_is_1401.?);
+    try testing.expectEqual(false, (try parsed(arena, "source = \"board\"\n", &diag)).source_is_1401.?);
+    try testing.expect((try parsed(arena, "[ced1401]\nsample_rate = 1000\n", &diag)).source_is_1401 == null);
+    try testing.expectError(error.BadCedConfig, parsed(arena, "source = \"scope\"\n", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "source is not \"board\" or \"ced1401\"") != null);
+    try testing.expectError(error.BadCedConfig, parsed(arena, "source = 3\n", &diag));
 }

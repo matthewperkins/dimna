@@ -14,6 +14,9 @@
 //! before it was fetched) is a read error, treated as below; with --sim ced,
 //! `DIMNA_TEST_CED_STALL=<at s>,<for s>` makes one.
 //!
+//! The config's top-level `source = "ced1401"` does what --source ced1401 does, when neither
+//! --source nor simulated headstages are given.
+//!
 //! --test-pulse (with a 1401, real or simulated) puts the config's `[ced1401.test_pulse]`
 //! out on DAC 0 for the whole run, within `dac_limit_mv` of `[ced1401]`: a small square step
 //! of the command, repeated by the 1401 itself, locked to the sampling. One line is printed
@@ -109,6 +112,8 @@ const Args = struct {
     config: ?[]const u8 = null,
     /// `--rate` was given (for a 1401 it then goes over the config's rate).
     rate_given: bool = false,
+    /// `--source` was given, or simulated headstages: the config's `source` key is not asked.
+    source_given: bool = false,
     /// `--test-pulse`: the config's test pulse on the 1401's DAC 0 for the whole run.
     test_pulse: bool = false,
 
@@ -144,6 +149,7 @@ fn parseArgs(args: []const [:0]const u8) !Args {
                 log.err("--source: '{s}' is not board or ced1401", .{name});
                 return error.BadArgs;
             };
+            a.source_given = true;
         } else if (std.mem.eql(u8, arg, "--test-pulse")) {
             a.test_pulse = true;
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -234,7 +240,13 @@ fn parseArgs(args: []const [:0]const u8) !Args {
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const gpa = init.gpa;
-    const args = parseArgs(try init.minimal.args.toSlice(init.arena.allocator())) catch return 2;
+    var args = parseArgs(try init.minimal.args.toSlice(init.arena.allocator())) catch return 2;
+    // The config's `source = "ced1401"`, when the command line does not say what to
+    // acquire from (--source, or simulated headstages).
+    if (!args.source_given and args.num_sim == 0 and args.source == .board and args.config != null) {
+        const config = cedConfig(init, args) catch return 2;
+        if (config.source_is_1401 orelse false) args.source = .ced1401;
+    }
 
     var board: ?Board = null;
     defer if (board) |*b| b.close();

@@ -299,6 +299,10 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.record_dir = e.value.string;
         } else if (std.mem.eql(u8, e.key, "control") and e.value == .boolean) {
             a.control = e.value.boolean;
+        } else if (std.mem.eql(u8, e.key, "source") and e.value == .string) {
+            // "ced1401" or "board"; anything else is refused with the [ced1401] tables
+            // (ced_config.zig). The command line's --source and --sim go over it.
+            if (std.mem.eql(u8, e.value.string, "ced1401")) a.source = .ced1401;
         } else if (std.mem.eql(u8, e.key, "mode")) {
             // Read with the panels.
         } else if (std.mem.eql(u8, e.key, "trace_reach") and e.value == .number) {
@@ -436,6 +440,8 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
                 if (n > 0) a.ced.setPlainChannels(n);
                 continue;
             }
+            // Simulated headstages are the board's, whatever the config's `source` says.
+            a.source = .board;
             var it = std.mem.tokenizeScalar(u8, list, ',');
             while (it.next()) |n| {
                 const ch = std.fmt.parseInt(usize, n, 10) catch 0;
@@ -707,6 +713,17 @@ test "--source ced1401 and --sim ced: the 1401, as the config's [ced1401] tables
     const fake = try parseArgs(&.{ "dimna", "--sim", "ced" }, doc);
     try std.testing.expect(fake.source == .ced1401 and fake.sim_ced.? == 0);
     try std.testing.expectEqualStrings("Vcmd1", fake.ced.channels[1].name.get());
+    // The config's `source` key chooses the 1401 without the option; the option, and
+    // simulated headstages, go over it.
+    const keyed = try dimna.toml.parse(arena_state.allocator(), "source = \"ced1401\"\n[ced1401]\nsample_rate = 10000\n", null);
+    const by_key = try parseArgs(&.{"dimna"}, keyed);
+    try std.testing.expect(by_key.source == .ced1401 and by_key.sim_ced == null);
+    try std.testing.expectEqual(10_000.0, by_key.ced.sample_rate);
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--source", "board" }, keyed)).source == .board);
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--sim", "32" }, keyed)).source == .board);
+    try std.testing.expect((try parseArgs(&.{ "dimna", "--sim", "ced" }, keyed)).sim_ced != null);
+    const board_key = try dimna.toml.parse(arena_state.allocator(), "source = \"board\"\n", null);
+    try std.testing.expect((try parseArgs(&.{"dimna"}, board_key)).source == .board);
     const four = try parseArgs(&.{ "dimna", "--sim", "ced:4" }, doc);
     try std.testing.expectEqual(4, four.ced.num_channels);
     try std.testing.expectEqualStrings("ADC3", four.ced.channels[3].name.get());
