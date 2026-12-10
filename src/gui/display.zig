@@ -4391,7 +4391,7 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     st.display.pointer_fx = 0.8;
     st.display.pointer_fy = 0.5;
     try testing.expect(!st.display.applyInput(keyInput('p')));
-    try testing.expect(!patch.on and patch.takeRequest() != null);
+    try testing.expect(patch.on and patch.takeRequest() != null);
     // The same key while a note is typed, as the loop gives it (notes first): the note's.
     st.typeNote(1000, "p[]=-");
     try testing.expect(st.notes.editing);
@@ -4399,7 +4399,7 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     st.notes.handle(&in, 1000, "");
     try testing.expectEqual(0, in.num_keys);
     _ = st.display.applyInput(in);
-    try testing.expect(!patch.on and patch.takeRequest() == null and patch.amplitude_mv == 5 and patch.duration_ms == 10);
+    try testing.expect(patch.on and patch.takeRequest() == null and patch.amplitude_mv == 5 and patch.duration_ms == 10);
     try testing.expectEqualStrings("p[]=-", st.notes.draft.text());
     // F12 is taken before the notes see the keys, and stops.
     patch.setOn(true);
@@ -4409,7 +4409,8 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     in.num_keys = 1;
     patch.takeStopKey(&in);
     st.notes.handle(&in, 1000, "");
-    try testing.expect(!patch.on and !patch.takeRequest().?.on);
+    const stop = patch.takeRequest().?;
+    try testing.expect(!patch.on and !stop.on and stop.kill);
     try testing.expect(st.notes.editing);
     // A panel's keys do nothing to the panels behind the patch display.
     const scale = st.display.set.items[0].scale;

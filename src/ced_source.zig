@@ -169,14 +169,28 @@ pub const CedSource = struct {
     outputs_live: bool = false,
     /// Which of ADCMEM, MEMDAC and DIGTIM this program loaded into the 1401.
     loaded_now: [3]bool = @splat(false),
-    /// After a read error (`reopen`): sample again with the pulse off, in place of
-    /// refusing (`error.OutputNotRestarted`). The display asks for this: it shows that the
-    /// pulse is off, and the experimenter switches it on again.
-    restart_without_pulse: bool = false,
-    /// `start` plays the pulse (false after such a `reopen`, until `setPulse` turns it on).
-    start_playing: bool = true,
-    /// The waveform is playing (set and read on the thread that reads blocks).
+    /// For the display, where the pulse is switched and changed by hand. Sampling starts
+    /// with the pulse off, and so it does again after a read error (`reopen`), in place of
+    /// refusing (`error.OutputNotRestarted`). And `MEMDAC` plays from the start, in step
+    /// with the sampling, a stretch of `region_len` points that is all zeros while the
+    /// pulse is off: on, off and every change rewrite that memory while it plays
+    /// (`setPulse`), so nothing is ever started again and no sample is lost.
+    interactive: bool = false,
+    /// The points `MEMDAC` plays over and over: one period, or with `interactive` a
+    /// multiple of every period that can be changed to (`testpulse.region`).
+    region_len: usize = 0,
+    /// `MEMDAC` is playing `region_len` points in step with the sampling (not after a
+    /// kill, until the next start).
+    memdac_alive: bool = false,
+    /// A pulse is going out (set and read on the thread that reads blocks).
     pulse_playing: bool = false,
+    /// For the display's thread: how many `setPulse` calls have ended, well or not, and
+    /// about which sample was being taken when the last one did.
+    pulse_changes: std.atomic.Value(u32) = .init(0),
+    pulse_changed_sample: std.atomic.Value(i64) = .init(0),
+    /// The sample the waveform's periods count from: the first of the sampling it was
+    /// started with.
+    phase_origin: std.atomic.Value(i64) = .init(0),
     /// When frames were last fetched: about when the newest of them was sampled.
     last_fetch_ns: i128 = 0,
     /// The fake's model cell (megohms, megohms, pF, pA rms), for `--sim ced --test-pulse`.
@@ -220,6 +234,7 @@ pub const CedSource = struct {
             if (!(points >= 64 and points <= ced1401.max_wave_samples)) return error.BadTestPulse;
             self.wave_len = @intFromFloat(points);
             if (self.wave_len % 2 != 0) return error.BadTestPulse;
+            self.region_len = if (self.interactive) testpulse.region(self.wave_len, self.divider.rate, ced1401.max_wave_samples) else self.wave_len;
         }
         try self.openBackend();
         errdefer self.closeBackend();
@@ -473,77 +488,136 @@ pub const CedSource = struct {
         self.fake.setCell(c[0], c[1], c[2], c[3]);
     }
 
-    /// The test pulse, changed while sampling. Call it on the thread that reads blocks,
-    /// between blocks.
+    /// Whether a period of `points` samples can be changed to while the waveform plays.
+    pub fn periodFits(self: *const CedSource, points: usize) bool {
+        return points >= 64 and points % 2 == 0 and points <= self.region_len and self.region_len % points == 0;
+    }
+
+    /// About which sample is being taken now: what was fetched, and the time since.
+    fn sampleNow(self: *const CedSource) i64 {
+        const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
+        const since: i64 = @intFromFloat(@round(@as(f64, @floatFromInt(@max(0, self.clock.now() - self.last_fetch_ns))) * 1e-9 * self.divider.rate));
+        return fetched + since;
+    }
+
+    /// Fills `wave[0..region_len]` with pulses of DAC value `v`, `points` samples a
+    /// period (the step for the first half of each); `v` 0: all zeros.
+    fn fillRegion(self: *CedSource, v: i16, points: usize) void {
+        for (self.wave[0..self.region_len], 0..) |*w, i| w.* = if (i % points < points / 2) v else 0;
+    }
+
+    /// The source's own meter for a period of `points`.
+    fn meterFor(self: *CedSource, points: usize) Error!void {
+        if (points == self.meter.?.period) return self.meter.?.reset();
+        var meter = try testpulse.Meter.init(self.gpa, .{
+            .settings = self.meter.?.settings,
+            .period = points,
+            .average = self.meter.?.average,
+            .channels = self.nch,
+            .current_index = self.current_index,
+            .command_index = self.command_index,
+        });
+        std.mem.swap(testpulse.Meter, &meter, &self.meter.?);
+        meter.deinit(self.gpa);
+    }
+
+    /// Switches the test pulse off or on, or changes it, while sampling. Called on the
+    /// thread that reads blocks.
     ///
-    /// Off: the waveform is stopped (`MEMDAC,K;`) and DAC 0 set to 0 V. Sampling goes on
-    /// without a gap. Done whether or not the pulse is thought to be playing.
+    /// With `interactive`, while `MEMDAC` plays: the memory it plays is rewritten (every
+    /// point checked against the DAC's limit, and read back), on, off (all zeros) or
+    /// changed alike. Sampling goes on, and the pulse stays in step with it: every period
+    /// that can be changed to divides the stretch played, so its steps fall on the same
+    /// samples as if it had played from the start. `kill` stops `MEMDAC` outright and sets
+    /// DAC 0 to 0 V; after it, on has to start the sampling and the pulse together again:
+    /// the samples not taken meanwhile are passed over in the numbering (`gap_samples`,
+    /// as the host's clock measured the time: to a few ms).
     ///
-    /// On: the 1401 cannot start a waveform on a tick of sampling that is already under
-    /// way (both wait for one event to begin together), so everything is stopped and
-    /// started again as at `start`, with the new amplitude and period. Samples are not
-    /// taken meanwhile (some tens of ms): the numbers of the samples that follow are moved
-    /// on by that time, as the host's clock measured it (to a few ms), so the recorder
-    /// marks a gap there. A pulse that is playing with these very values is left alone.
-    /// Beyond the DAC's limit, or with a period the 1401 cannot play: refused, and
-    /// nothing is changed.
+    /// Without `interactive`: off stops the waveform, on starts both again.
     pub fn setPulse(self: *CedSource, cmd: types.PulseCommand) Error!types.PulseApplied {
         if (!self.test_pulse_on) return error.Unsupported;
         if (self.stream == null) return error.NotRunning;
+        defer {
+            self.pulse_changed_sample.store(self.sampleNow(), .release);
+            _ = self.pulse_changes.fetchAdd(1, .release);
+        }
         const p = &self.config.test_pulse.?;
         if (!cmd.on) {
+            if (cmd.kill or !self.interactive) {
+                self.pulse_playing = false;
+                self.memdac_alive = false;
+                try self.ced.stopWaveform();
+                return .{ .on = false, .killed = true };
+            }
+            // Killed before: nothing plays, and the DAC was left at 0 V.
+            if (!self.memdac_alive) return .{ .on = false };
+            if (!self.pulse_playing) return .{ .on = false, .in_place = true };
+            self.fillRegion(0, self.wave_len);
+            // Whatever the upload did, a pulse may no longer be whole.
             self.pulse_playing = false;
-            try self.ced.stopWaveform();
-            return .{ .on = false };
+            errdefer self.killAfterFailedWrite();
+            try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+            return .{ .on = false, .in_place = true };
         }
-        const points_f = @round(cmd.period_ms / 1000 * self.divider.rate);
-        if (!(points_f >= 64 and points_f <= ced1401.max_wave_samples)) return error.BadTestPulse;
-        const points: usize = @intFromFloat(points_f);
-        if (points % 2 != 0) return error.BadTestPulse;
+        const points = testpulse.periodSamples(cmd.period_ms, self.divider.rate, ced1401.max_wave_samples) orelse return error.BadTestPulse;
         const v = try self.ced.dacValue(cmd.amplitude_mv / p.command_mv_per_v * 1000);
         const dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
         var done: types.PulseApplied = .{ .on = true, .amplitude_mv = dac_mv / 1000 * p.command_mv_per_v, .dac_mv = dac_mv, .period_samples = points };
         if (self.pulse_playing and points == self.wave_len and v == self.wave[0]) return done;
 
+        if (self.interactive and self.memdac_alive) {
+            if (!self.periodFits(points)) return error.BadTestPulse;
+            try self.meterFor(points);
+            self.wave_len = points;
+            self.pulse_dac_mv = dac_mv;
+            self.fillRegion(v, points);
+            errdefer self.killAfterFailedWrite();
+            try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+            self.pulse_playing = true;
+            done.in_place = true;
+            return done;
+        }
+        if (self.interactive and !self.periodFits(points)) return error.BadTestPulse;
+
         // From here an error leaves nothing sampling: the next `readBlock` says so.
         errdefer self.stop() catch {};
-        if (self.stream) |*s| s.running = false;
+        const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
+        const first = @max(fetched + 1, self.sampleNow());
+        if (self.stream) |*st| st.running = false;
         self.stream = null;
         self.pulse_playing = false;
+        self.memdac_alive = false;
         try self.ced.stopOutputs();
-        if (points != self.wave_len) {
-            var meter = try testpulse.Meter.init(self.gpa, .{
-                .settings = self.meter.?.settings,
-                .period = points,
-                .average = self.meter.?.average,
-                .channels = self.nch,
-                .current_index = self.current_index,
-                .command_index = self.command_index,
-            });
-            std.mem.swap(testpulse.Meter, &meter, &self.meter.?);
-            meter.deinit(self.gpa);
-        } else self.meter.?.reset();
+        try self.meterFor(points);
         self.wave_len = points;
         self.pulse_dac_mv = dac_mv;
-        for (self.wave[0..points], 0..) |*w, i| w.* = if (i < points / 2) v else 0;
-        self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..points], .{
+        if (!self.interactive) self.region_len = points;
+        self.fillRegion(v, points);
+        self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.region_len], .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
         });
         const now = self.clock.now();
         // What was fetched and not yet given out is dropped with what was never fetched.
-        const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
-        const since: i64 = @intFromFloat(@round(@as(f64, @floatFromInt(@max(0, now - self.last_fetch_ns))) * 1e-9 * self.divider.rate));
-        const first = fetched + @max(1, since);
         done.gap_samples = first - self.next_sample;
         done.restarted_at = first;
         self.next_sample = first;
+        self.phase_origin.store(first, .release);
         self.staged_head = 0;
         self.staged_len = 0;
         self.pulse_playing = true;
+        self.memdac_alive = true;
         self.last_poll_ns = now;
         self.last_fetch_ns = now;
         return done;
+    }
+
+    /// The memory that plays may hold part of one waveform and part of another: nothing
+    /// is left playing.
+    fn killAfterFailedWrite(self: *CedSource) void {
+        self.pulse_playing = false;
+        self.memdac_alive = false;
+        self.ced.stopWaveform() catch |e| log.err("stopping the waveform after a failed write failed: {t}", .{e});
     }
 
     /// Starts sampling. Frames are numbered from 0 again.
@@ -553,24 +627,26 @@ pub const CedSource = struct {
         self.staged_head = 0;
         self.staged_len = 0;
         self.next_sample = 0;
+        self.phase_origin.store(0, .release);
         self.fetches = 0;
         self.largest_fetch = 0;
         if (self.test_pulse_on) self.meter.?.reset();
         // With the pulse's commands loaded, whatever is started is stopped as outputs are.
         self.outputs_live = self.test_pulse_on;
-        if (self.test_pulse_on and self.start_playing) {
-            self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.wave_len], .{
+        if (self.test_pulse_on) {
+            // With `interactive` the pulse is off: zeros play, in step with the sampling.
+            if (self.interactive) self.fillRegion(0, self.wave_len);
+            self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.region_len], .{
                 .buffer_s = self.config.buffer_s,
                 .clock = self.config.clock,
             });
         } else self.stream = try ced1401.Stream.start(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
-            // Clear of the pulse's waveform and table, where they are.
-            .base = if (self.test_pulse_on) ced1401.buffer_at else 0,
         });
         std.debug.assert(self.stream.?.size / 2 <= self.staging.len);
-        self.pulse_playing = self.test_pulse_on and self.start_playing;
+        self.memdac_alive = self.test_pulse_on;
+        self.pulse_playing = self.test_pulse_on and !self.interactive;
         self.last_poll_ns = self.clock.now();
         self.last_fetch_ns = self.last_poll_ns;
     }
@@ -579,6 +655,7 @@ pub const CedSource = struct {
     /// With a test pulse: the pulse too, the events, and DAC 0 back to 0 V.
     pub fn stop(self: *CedSource) Error!void {
         self.pulse_playing = false;
+        self.memdac_alive = false;
         if (self.outputs_live) {
             if (self.stream) |*s| s.running = false;
             self.stream = null;
@@ -609,8 +686,7 @@ pub const CedSource = struct {
         if (self.test_pulse_on) {
             // Nothing puts a signal back on the amplifier's command unasked.
             self.ced.stopOutputs() catch |e| log.err("stopping the 1401's outputs failed: {t}", .{e});
-            if (!self.restart_without_pulse) return error.OutputNotRestarted;
-            self.start_playing = false;
+            if (!self.interactive) return error.OutputNotRestarted;
         }
         if (self.backend == .device) {
             if (self.device_open) {
@@ -879,6 +955,7 @@ const PulseRig = struct {
     health: Health = .{},
     windows: [16]testpulse.Result = undefined,
     n: usize = 0,
+    interactive: bool = false,
 
     var current: ?*PulseRig = null;
 
@@ -891,7 +968,7 @@ const PulseRig = struct {
         var pulse: ced_config.TestPulse = .{ .command_mv_per_v = 20 };
         std.debug.assert(pulse.current.set("Im1") and pulse.command.set("Vcmd1"));
         config.test_pulse = pulse;
-        self.source = .{ .gpa = testing.allocator, .io = testing.io, .config = config, .backend = .fake, .clock = self.clock.clock(), .test_pulse_on = true, .on_window = got };
+        self.source = .{ .gpa = testing.allocator, .io = testing.io, .config = config, .backend = .fake, .clock = self.clock.clock(), .test_pulse_on = true, .on_window = got, .interactive = self.interactive };
         current = self;
         try self.source.open();
     }
@@ -1083,35 +1160,133 @@ test "the simulated headstage: bath, seal and cell, each measured as it is" {
 }
 
 test "after a read error the display's source samples again with the pulse off, until it is asked for" {
-    var rig: PulseRig = .{};
+    var rig: PulseRig = .{ .interactive = true };
     try rig.init(300);
     defer rig.source.close();
     const src = &rig.source;
-    src.restart_without_pulse = true;
     var blk = try Block.init(testing.allocator, 2, 64);
     defer blk.deinit(testing.allocator);
     try src.start(&rig.health);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
     src.stall_at_s = 0.1;
     src.stall_s = 1.5;
     const failed = while (true) src.readBlock(&blk) catch |e| break e;
     try testing.expectEqual(error.Overrun, failed);
-    const starts = src.fake.memdac_starts;
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
     try src.reopen();
     try src.start(&rig.health);
-    try testing.expect(!src.pulse_playing);
-    try testing.expectEqual(starts, src.fake.memdac_starts);
+    try testing.expect(!src.pulse_playing and src.memdac_alive);
     var n: usize = 0;
     while (n < 4000) : (n += blk.len) {
         try src.readBlock(&blk);
         for (0..blk.len) |i| try testing.expectEqual(0, blk.data[2 * i + 1]);
     }
     try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
-    // Asked for: started together again, from the first frame of the new start.
+    // Asked for: written under the zeros that play, nothing started again.
+    const starts = src.fake.memdac_starts;
     const on = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
-    try testing.expect(on.restarted_at != null);
-    try testing.expectEqual(starts + 1, src.fake.memdac_starts);
-    try src.readBlock(&blk);
-    try testing.expectEqual(on.restarted_at.?, blk.first_sample);
-    try testing.expectEqual(src.wave[0], blk.data[1]);
+    try testing.expect(on.in_place and on.restarted_at == null);
+    try testing.expectEqual(starts, src.fake.memdac_starts);
     try src.stop();
+}
+
+test "the display's pulse: zeros play from the start; on, off and every change are written under them, in step, with no sample lost; a kill costs a restart" {
+    var rig: PulseRig = .{ .interactive = true };
+    try rig.init(300);
+    defer rig.source.close();
+    const src = &rig.source;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    // 400 ms: every period offered at 20 kHz divides it.
+    try testing.expectEqual(8000, src.region_len);
+    try src.start(&rig.health);
+    try testing.expectEqualStrings("MEMDAC,I,2,0,16000,0,0,CT,2,25", src.fake.lastMemdac());
+    try testing.expect(src.memdac_alive and !src.pulse_playing);
+    try testing.expect(!src.recordInfo().test_pulse.?.playing);
+
+    const Run = struct {
+        src: *CedSource,
+        blk: *Block,
+        next: i64 = 0,
+        origin: i64 = 0,
+        /// Reads `frames` more; all but the first `skip` must show DAC value `v` for the
+        /// first half of every `period` counted from the start of sampling, else 0.
+        fn read(self: *@This(), frames: i64, skip: i64, v: i16, period: i64) !void {
+            const from = self.next;
+            while (self.next < from + frames) {
+                try self.src.readBlock(self.blk);
+                try testing.expectEqual(self.next, self.blk.first_sample);
+                for (0..self.blk.len) |i| {
+                    const f = self.next + @as(i64, @intCast(i));
+                    if (f < from + skip) continue;
+                    const want: i16 = if (@mod(f - self.origin, period) < @divExact(period, 2)) v else 0;
+                    try testing.expectEqual(want, self.blk.data[2 * i + 1]);
+                }
+                self.next += @intCast(self.blk.len);
+            }
+        }
+    };
+    var run: Run = .{ .src = src, .blk = &blk };
+    try run.read(4000, 0, 0, 400);
+    const starts = src.fake.memdac_starts;
+    const uploads = src.fake.to1401s;
+
+    // On: 5 mV, 20 ms. A stretch around the write may be of either waveform.
+    var done = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    try testing.expect(done.on and done.in_place and done.restarted_at == null and done.gap_samples == 0);
+    try testing.expectEqual(uploads + 1, src.fake.to1401s);
+    try testing.expect(src.recordInfo().test_pulse.?.playing);
+    try run.read(6000, 800, 1638, 400);
+    // The same again: nothing written.
+    done = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    try testing.expectEqual(uploads + 1, src.fake.to1401s);
+    // 2 mV; then 10 ms; then 100 ms and 6 mV: each in step with the start of sampling.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 20 })).in_place);
+    try run.read(3000, 800, 655, 400);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 10 })).in_place);
+    try run.read(3000, 800, 655, 200);
+    done = try src.setPulse(.{ .on = true, .amplitude_mv = 6, .period_ms = 100 });
+    try testing.expectEqual(2000, done.period_samples);
+    try run.read(9000, 4000, 1966, 2000);
+    // Beyond the limit, or a period that does not divide the stretch played (21 ms), or
+    // cannot be played at all: refused, nothing written, the pulse as it was.
+    const before = src.fake.to1401s;
+    try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 7, .period_ms = 20 }));
+    try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 21 }));
+    try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 2 }));
+    try testing.expectEqual(before, src.fake.to1401s);
+    try run.read(4000, 0, 1966, 2000);
+    // Off: zeros written; on again: still in step.
+    done = try src.setPulse(.{ .on = false });
+    try testing.expect(!done.on and done.in_place and !done.killed);
+    try run.read(6000, 4000, 0, 400);
+    try testing.expect((try src.setPulse(.{ .on = false })).in_place);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
+    try run.read(3000, 800, 1638, 400);
+    // Nothing was ever started again, and every point written was within the limit.
+    try testing.expectEqual(starts, src.fake.memdac_starts);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expect(src.fake.dac_peak <= 1966);
+    try testing.expectEqual(11, src.pulse_changes.load(.monotonic));
+
+    // The kill: MEMDAC stopped, the DAC at 0 V, sampling on.
+    const kills = src.fake.memdac_kills;
+    done = try src.setPulse(.{ .on = false, .kill = true });
+    try testing.expect(done.killed and !src.memdac_alive);
+    try testing.expectEqual(kills + 1, src.fake.memdac_kills);
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+    try run.read(3000, 800, 0, 400);
+    // Off after it: nothing to do. On: both started again, the numbering past the gap.
+    try testing.expect(!(try src.setPulse(.{ .on = false })).in_place);
+    rig.clock.now_ns += 3 * std.time.ns_per_ms;
+    done = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    try testing.expect(done.restarted_at.? > run.next and done.gap_samples == done.restarted_at.? - run.next);
+    try testing.expectEqual(starts + 1, src.fake.memdac_starts);
+    run.next = done.restarted_at.?;
+    run.origin = run.next;
+    try run.read(3000, 0, 1638, 400);
+    // And from there in place again.
+    try testing.expect((try src.setPulse(.{ .on = false })).in_place);
+    try src.stop();
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
 }

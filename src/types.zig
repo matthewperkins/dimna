@@ -235,8 +235,11 @@ test "a source that names its ADC channels: the names, and none beyond them" {
 
 /// A 1401's test pulse, changed while acquiring (`ced_source.CedSource.setPulse`).
 pub const PulseCommand = struct {
-    /// Off: the waveform is stopped and DAC 0 set to 0 V; sampling goes on.
+    /// Off: DAC 0 at 0 V; sampling goes on.
     on: bool,
+    /// With off: the waveform is stopped outright (`MEMDAC,K;`) and DAC 0 set to 0 V,
+    /// whatever plays or not. Switching on after it starts the sampling again.
+    kill: bool = false,
     /// The step in mV at the cell, and one period (the step for its first half) in ms.
     amplitude_mv: f64 = 0,
     period_ms: f64 = 0,
@@ -253,6 +256,11 @@ pub const PulseApplied = struct {
     /// how many sample numbers were passed over for the time nothing was sampled.
     restarted_at: ?i64 = null,
     gap_samples: i64 = 0,
+    /// The waveform that plays was rewritten where it is, while it played: sampling and
+    /// the pulse stay in step, nothing is lost.
+    in_place: bool = false,
+    /// The waveform was stopped outright (`kill`).
+    killed: bool = false,
 };
 
 /// Commands that may be applied while acquiring (executed by the acquisition thread).

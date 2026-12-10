@@ -449,10 +449,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             .config = args.ced,
             .backend = if (args.sim_ced != null) .fake else .device,
             .command_dir = args.ced.commandDir(&ced_dir_buf, init.environ_map.get("HOME")),
-            // With a test pulse in the config the display is the patch display, and the
-            // pulse plays from the start (within the config's dac_limit_mv).
+            // With a test pulse in the config the display is the patch display. The pulse
+            // is off until it is switched on there: zeros play, in step with the sampling.
             .test_pulse_on = args.ced.test_pulse != null,
-            .restart_without_pulse = true,
+            .interactive = true,
         };
         const c = &ced.?;
         // For tests: what the simulated headstage has on it.
@@ -469,8 +469,8 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             args.ced.sample_rate,                           args.ced.clock, c.divider.pre, c.divider.cnt,
         });
         cedState(c, "before the run");
-        if (c.test_pulse_on) log.info("test pulse: {d:.3} mV at the cell ({d:.1} mV on DAC 0, limit {d} mV), {d} samples a period", .{
-            c.pulse_dac_mv / 1000 * args.ced.test_pulse.?.command_mv_per_v, c.pulse_dac_mv, args.ced.dac_limit_mv, c.wave_len,
+        if (c.test_pulse_on) log.info("test pulse: off until it is switched on; then {d:.3} mV at the cell ({d:.1} mV on DAC 0, limit {d} mV), {d} samples a period, in a stretch of {d} samples that plays from the start", .{
+            c.pulse_dac_mv / 1000 * args.ced.test_pulse.?.command_mv_per_v, c.pulse_dac_mv, args.ced.dac_limit_mv, c.wave_len, c.region_len,
         });
     }
     // The simulated headstages: those asked for, or, when dimna was started as the Mac app
@@ -599,6 +599,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             .period_ms = @as(f64, @floatFromInt(c.wave_len)) / pl.fs * 1000,
             .average = tp.average,
             .edge_offset = tp.edge_offset,
+            .region_samples = c.region_len,
             .current_name = tp.current.get(),
             .command_name = tp.command.get(),
             .title = format.fmt(&title_buf, "{s}CED {s}   {d} channels at {d} Hz", .{ if (c.backend == .fake) "simulated " else "", c.modelName(), pl.nch, pl.fs }),
@@ -820,6 +821,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // What the patch display asked for: the pulse (to the acquisition thread, which
         // logs it in the recording with its sample), and a stage button's note.
         if (display.patch) |pt| {
+            if (ced) |*c| pt.applied(c.pulse_changes.load(.acquire), c.pulse_changed_sample.load(.acquire), c.phase_origin.load(.acquire));
             if (pt.takeRequest()) |cmd| pl.acq.submit(.{ .pulse = cmd }) catch |e| log.err("the test pulse could not be changed: {t}", .{e});
             if (pt.takeNote()) |note_text| notes.stamp(note_stamp, note_text, recording.sessionPath());
         }

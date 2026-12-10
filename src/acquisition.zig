@@ -331,7 +331,9 @@ pub const Acquisition = struct {
                 };
                 const now_sample = at(next_sample, t0.nanoseconds, std.Io.Clock.awake.now(self.io).nanoseconds, rate);
                 ev = if (!done.on)
-                    .init(now_sample, "test_pulse", "off", .{})
+                    .init(now_sample, "test_pulse", "{s}", .{if (done.killed) "stopped" else "off"})
+                else if (done.in_place)
+                    .init(now_sample, "test_pulse", "on amplitude_mv={d:.4} dac_mv={d:.3} period_samples={d}", .{ done.amplitude_mv, done.dac_mv, done.period_samples })
                 else if (done.restarted_at) |first|
                     .init(first, "test_pulse", "on amplitude_mv={d:.4} dac_mv={d:.3} period_samples={d} sampling_restarted gap_samples={d}", .{ done.amplitude_mv, done.dac_mv, done.period_samples, done.gap_samples })
                 else

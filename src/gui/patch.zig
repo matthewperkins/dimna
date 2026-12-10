@@ -53,7 +53,7 @@ pub const sweeps_shown = 16;
 /// The resistance strip's span.
 pub const history_s = 90.0;
 /// The step's durations the stepper offers, ms (those the 1401 can play at this rate).
-const durations_ms = [_]f64{ 1, 2, 5, 10, 20, 50, 100, 200 };
+const durations_ms = testpulse.durations_ms;
 /// The resistance strip's scale, as log10 of megohms: 0.5 megohm to 20 gigohms.
 const log_lo = -0.30103;
 const log_hi = 4.30103;
@@ -74,6 +74,9 @@ pub const Options = struct {
     period_ms: f64,
     average: usize = 25,
     edge_offset: f64 = 0,
+    /// The samples the 1401 plays over and over (`CedSource.region_len`): a period can be
+    /// changed to only if it divides them. 0: any that can be played.
+    region_samples: usize = 0,
     current_name: []const u8 = "Im",
     command_name: []const u8 = "Command",
     /// For the top bar: what is acquired from.
@@ -95,7 +98,22 @@ pub const Patch = struct {
 
     stage: Stage = .bath,
     /// The pulse as wanted: on or off, the step, and how long it lasts (half a period).
-    on: bool = true,
+    /// Off when dimna starts: nothing goes out until it is switched on here.
+    on: bool = false,
+    /// Stopped outright (F12): switching on again starts the sampling again.
+    killed: bool = false,
+    /// Requests handed to the acquisition thread, and how many of them the 1401's source
+    /// says it has dealt with (`applied`). While they differ, and until the samples fed
+    /// have passed `clean_from` (about where the last change took effect), what is
+    /// measured may be part one pulse and part another: it is not shown.
+    sent: u32 = 0,
+    seen: u32 = 0,
+    clean_from: i64 = 0,
+    settling: bool = false,
+    /// The sample at which the 1401's periods count from (the first of its sampling),
+    /// and how many samples later a step shows on the command channel.
+    origin: i64 = 0,
+    lag: i64 = 1,
     amplitude_mv: f64,
     duration_ms: f64,
     /// For the acquisition thread and the notes; taken by main.zig each turn.
@@ -107,11 +125,12 @@ pub const Patch = struct {
     period: usize,
     pre: usize,
     meter: testpulse.Meter,
-    /// Frames waiting to be cut into sweeps: `len` of them; searched up to `scan`.
+    /// Frames waiting to be cut into sweeps: `len` of them, the first being sample
+    /// `buf_first`.
     buf_cur: []i16,
     buf_cmd: []i16,
     len: usize = 0,
-    scan: usize = 0,
+    buf_first: i64 = 0,
     /// The sample after the last one fed.
     next: i64 = 0,
     /// The last `sweeps_shown` pulses' current (pA), one period each, the oldest at
@@ -232,7 +251,7 @@ pub const Patch = struct {
         self.period = period;
         self.pre = period / 4;
         self.len = 0;
-        self.scan = 0;
+        self.buf_first = self.next;
         self.sweep_count = 0;
         self.sweep_head = 0;
     }
@@ -248,18 +267,37 @@ pub const Patch = struct {
     /// for again every time, whatever this file believes is playing.
     pub fn stopAll(self: *Patch) void {
         self.on = false;
-        self.request = .{ .on = false };
+        self.killed = true;
+        self.request = .{ .on = false, .kill = true };
     }
 
     pub fn setOn(self: *Patch, on: bool) void {
         self.on = on;
+        if (on) self.killed = false;
         self.request = if (on) self.wanted() else .{ .on = false };
+    }
+
+    /// What the 1401's source says of the requests: how many it has dealt with, about
+    /// which sample was being taken when it finished the last, and the sample its periods
+    /// count from. Called every turn.
+    pub fn applied(self: *Patch, count: u32, sample: i64, origin: i64) void {
+        if (origin != self.origin) {
+            self.origin = origin;
+            self.len = 0;
+            self.buf_first = self.next;
+        }
+        if (count == self.seen) return;
+        self.seen = count;
+        // The host's clock places the change to a few ms: 20 ms more.
+        self.clean_from = sample + @as(i64, @intFromFloat(0.02 * self.o.sample_rate));
+        self.settling = true;
     }
 
     /// The pulse is off without having been asked off here (acquisition was restarted
     /// after a read error, which never starts an output again).
     pub fn pulseStopped(self: *Patch) void {
         self.on = false;
+        self.killed = false;
         self.request = null;
     }
 
@@ -278,8 +316,8 @@ pub const Patch = struct {
     }
 
     fn durationPlayable(self: *const Patch, ms: f64) bool {
-        const points = @round(2 * ms / 1000 * self.o.sample_rate);
-        return points >= 64 and points <= dimna.ced1401.max_wave_samples and @mod(points, 2) == 0;
+        const points = testpulse.periodSamples(2 * ms, self.o.sample_rate, dimna.ced1401.max_wave_samples) orelse return false;
+        return self.o.region_samples == 0 or self.o.region_samples % points == 0;
     }
 
     pub fn stepDuration(self: *Patch, by: i32) void {
@@ -330,6 +368,7 @@ pub const Patch = struct {
 
     pub fn takeRequest(self: *Patch) ?dimna.types.PulseCommand {
         defer self.request = null;
+        if (self.request != null) self.sent +%= 1;
         return self.request;
     }
 
@@ -385,9 +424,14 @@ pub const Patch = struct {
             // A gap, or a new run: what is waiting does not join what comes. A new run
             // numbers its samples from 0 again: the strip's points are of another time.
             self.len = 0;
-            self.scan = 0;
+            self.buf_first = first;
             self.meter.reset();
             if (first < self.next) self.history_len = 0;
+        }
+        if (self.settling and self.sent == self.seen and first >= self.clean_from) {
+            // Past the change: measured afresh from here.
+            self.settling = false;
+            self.meter.reset();
         }
         self.next = first + @as(i64, @intCast(n));
         self.meter.feed(samples[0 .. n * nch], self, windowDone);
@@ -404,26 +448,47 @@ pub const Patch = struct {
         }
     }
 
-    /// Cuts the frames waiting into sweeps at the command's rising edges.
+    /// Cuts the frames waiting into sweeps, one for each period of the 1401's, whether a
+    /// pulse is in it or not: the periods count from `origin`, and a step shows `lag`
+    /// samples after its period begins.
     fn findSweeps(self: *Patch) void {
-        const mid: i32 = @intFromFloat(@max(4, @round(self.amplitude_mv / 2 / self.o.mv_per_count)));
-        var u = @max(self.scan, self.pre + 1);
-        while (u + self.period - self.pre <= self.len) {
-            if (self.buf_cmd[u - 1] < mid and self.buf_cmd[u] >= mid) {
-                self.addSweep(u - self.pre);
-                // Nothing rises again within half a period.
-                u += self.period / 2;
-            } else u += 1;
+        const period: i64 = @intCast(self.period);
+        const pre: i64 = @intCast(self.pre);
+        while (true) {
+            // The first sweep that starts at or after the first frame waiting.
+            const base = self.origin + self.lag - pre;
+            const start = base + period * @divFloor(self.buf_first - base + period - 1, period);
+            const skip: usize = @intCast(start - self.buf_first);
+            if (skip + self.period > self.len) {
+                self.dropFrames(@min(skip, self.len));
+                return;
+            }
+            // A step that shows a sample early or late (the ADC reads the DAC a sample
+            // after it moves, on the 1401): the sweeps follow it.
+            if (self.on and !self.settling and self.sent == self.seen) {
+                const mid: i32 = @intFromFloat(@max(4, @round(self.amplitude_mv / 2 / self.o.mv_per_count)));
+                const at = skip + self.pre;
+                var d: i64 = -2;
+                while (d <= 2) : (d += 1) {
+                    const u: usize = @intCast(@as(i64, @intCast(at)) + d);
+                    if (u >= 1 and self.buf_cmd[u - 1] < mid and self.buf_cmd[u] >= mid) break;
+                }
+                if (d != 0 and d <= 2) {
+                    self.lag += d;
+                    continue;
+                }
+            }
+            self.addSweep(skip);
+            self.dropFrames(skip + self.period);
         }
-        self.scan = u;
-        // Kept: what a sweep found next would begin with.
-        if (u > self.pre + 1) {
-            const drop = u - self.pre - 1;
-            std.mem.copyForwards(i16, self.buf_cur[0 .. self.len - drop], self.buf_cur[drop..self.len]);
-            std.mem.copyForwards(i16, self.buf_cmd[0 .. self.len - drop], self.buf_cmd[drop..self.len]);
-            self.len -= drop;
-            self.scan -= drop;
-        }
+    }
+
+    fn dropFrames(self: *Patch, n: usize) void {
+        if (n == 0) return;
+        std.mem.copyForwards(i16, self.buf_cur[0 .. self.len - n], self.buf_cur[n..self.len]);
+        std.mem.copyForwards(i16, self.buf_cmd[0 .. self.len - n], self.buf_cmd[n..self.len]);
+        self.len -= n;
+        self.buf_first += @intCast(n);
     }
 
     fn addSweep(self: *Patch, start: usize) void {
@@ -448,7 +513,8 @@ pub const Patch = struct {
         var taken = from_meter.*;
         // Switched off here: the window that was being averaged when the pulse stopped
         // holds some pulses and some flat periods, and measures neither.
-        if (!self.on) {
+        // The same of a change being made, and of the samples up to where it took effect.
+        if (!self.on or self.settling or self.sent != self.seen) {
             taken.ok = false;
             taken.fit_ok = false;
         }
@@ -459,9 +525,7 @@ pub const Patch = struct {
         self.history[(self.history_head + self.history_len) % self.history.len] = point;
         if (self.history_len < self.history.len) self.history_len += 1 else self.history_head = (self.history_head + 1) % self.history.len;
         if (!r.ok) {
-            // No pulse on the command: the sweeps shown are of a pulse that is gone.
-            self.sweep_count = 0;
-            self.sweep_head = 0;
+            self.rescaleFree();
         } else {
             if (self.stage == .bath) self.pipette_mohm = r.resistance_mohm;
             self.rescale(r);
@@ -490,6 +554,27 @@ pub const Patch = struct {
             var s: i32 = 0;
             while (stepValue(s) < need and s < 18) s += 1;
             self.scale_step = s;
+        }
+    }
+
+    /// The scale with nothing measured (the pulse off): the newest sweep's mean in the
+    /// middle, four times its spread in half the panel. Only ever wider by itself, or
+    /// narrower when five times too wide.
+    fn rescaleFree(self: *Patch) void {
+        if (self.sweep_count == 0) return;
+        const newest = self.sweeps[((self.sweep_head + self.sweep_count - 1) % sweeps_shown) * self.period ..][0..self.period];
+        var sum: f64 = 0;
+        for (newest) |v| sum += v;
+        const mean = sum / @as(f64, @floatFromInt(newest.len));
+        var sq: f64 = 0;
+        for (newest) |v| sq += (v - mean) * (v - mean);
+        const need = @max(4 * @sqrt(sq / @as(f64, @floatFromInt(newest.len))), 1);
+        self.centre_pa = mean;
+        const have = stepValue(self.scale_step);
+        if (need > have or need < have / 5) {
+            var st: i32 = 0;
+            while (stepValue(st) < need and st < 18) st += 1;
+            self.scale_step = st;
         }
     }
 
@@ -572,7 +657,7 @@ pub const Patch = struct {
         const x_edge = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre)) / period);
         const x_end = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre + self.period / 2)) / period);
         // The step: washed, with the line at its start.
-        batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
+        if (self.on) batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
         batch.rect(x_edge, r[1], 1, r[3], theme.trigger_line);
 
         const half = self.halfRange();
@@ -624,7 +709,7 @@ pub const Patch = struct {
         const period: f32 = @floatFromInt(self.period);
         const x_edge = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre)) / period);
         const x_end = @round(r[0] + r[2] * @as(f32, @floatFromInt(self.pre + self.period / 2)) / period);
-        batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
+        if (self.on) batch.rect(x_edge, r[1], x_end - x_edge, r[3], theme.tint_pulse);
         batch.rect(x_edge, r[1], 1, r[3], theme.trigger_line);
         // From half a step under 0 to half a step over the step.
         const amp = @max(self.amplitude_mv, 0.1);
@@ -779,7 +864,7 @@ pub const Patch = struct {
             }) catch "", theme.text_dim);
         } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
         ui.newline();
-        ui.text("On, or a change while on, starts sampling again: a short gap.", theme.text_dim);
+        if (self.killed) ui.text("Stopped (F12). On starts sampling again: a short gap.", theme.text_warn);
     }
 };
 
@@ -1006,6 +1091,19 @@ const TestRig = struct {
             .face = display_mod.frameFont(16, false),
             .vertices = try testing.allocator.alloc(font.Vertex, display_mod.max_text_vertices),
         };
+        // As after a press of on that the 1401 has taken.
+        self.patch.on = true;
+    }
+
+    /// The imitated 1401 takes what was asked: the request, if there is one.
+    fn take(self: *TestRig) ?dimna.types.PulseCommand {
+        const cmd = self.patch.takeRequest() orelse return null;
+        if (!cmd.on) self.step = 0 else {
+            self.step = @intFromFloat(@round(cmd.amplitude_mv / 20 / v_per_count));
+            self.period = @intFromFloat(cmd.period_ms * 20);
+        }
+        self.patch.applied(self.patch.sent, self.n, self.origin);
+        return cmd;
     }
 
     fn deinit(self: *TestRig) void {
@@ -1229,27 +1327,35 @@ test "the pulse's controls: off and on by the buttons; the keys only with the po
     rig.feed(1.0);
     testing.allocator.free(try rig.draw());
     const p = &rig.patch;
-    try testing.expect(p.on and p.takeRequest() == null);
+    try testing.expect(p.on and p.takeRequest() == null and p.sent == 0);
 
     // off: asked for, said, and with no pulse on the command the numbers go to dashes.
     try rig.press(&p.off_box);
-    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
-    try testing.expect(!p.on);
-    rig.step = 0;
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, rig.take().?);
+    try testing.expect(!p.on and !p.killed);
     rig.feed(1.2);
     var text = try rig.draw();
     try TestRig.expectHas(text, "off: DAC 0 is at 0 V");
     try TestRig.expectHas(text, "test pulse off");
     try TestRig.expectHas(text, "\u{2013}");
     try testing.expect(!TestRig.has(text, "5.00") and !TestRig.has(text, "M?"));
-    try testing.expectEqual(0, p.sweep_count);
+    // The traces go on, a sweep for every period of the 1401's.
+    try testing.expectEqual(sweeps_shown, p.sweep_count);
+    try TestRig.expectHas(text, "16 pulses and their mean");
     testing.allocator.free(text);
 
-    // on: asked for with the amplitude and the period.
+    // on: asked for with the amplitude and the period. Until the 1401 has it, and for
+    // the samples up to where it had, nothing is measured.
     try rig.press(&p.on_box);
-    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 5, .period_ms = 20 }, p.takeRequest().?);
-    rig.step = 1638;
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 5, .period_ms = 20 }, p.request.?);
     rig.feed(1.2);
+    try testing.expect(!p.result.?.ok);
+    _ = rig.take().?;
+    rig.feed(0.01);
+    try testing.expect(p.settling);
+    rig.feed(1.2);
+    try testing.expect(!p.settling and p.result.?.ok);
+    try testing.expectApproxEqRel(5.0, p.result.?.resistance_mohm, 0.01);
 
     // Keys with the pointer over the current's panel: nothing.
     const cur = p.current_box;
@@ -1261,7 +1367,12 @@ test "the pulse's controls: off and on by the buttons; the keys only with the po
     const cy = p.cell_box[1] + 300;
     try testing.expectEqual(6.0, p.maxAmplitude());
     rig.keyAt(']', cx, cy);
-    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 6, .period_ms = 20 }, p.takeRequest().?);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 6, .period_ms = 20 }, rig.take().?);
+    // Measured afresh from where the change was: no window holds 5 mV pulses and 6 mV
+    // ones.
+    rig.feed(0.6);
+    try testing.expectApproxEqAbs(6.0, p.result.?.step_mv, 0.01);
+    try testing.expectApproxEqRel(5.0, p.result.?.resistance_mohm, 0.01);
     rig.keyAt(']', cx, cy);
     try testing.expect(p.amplitude_mv == 6 and p.takeRequest() == null);
     for (0..8) |_| rig.keyAt('[', cx, cy);
@@ -1308,11 +1419,14 @@ test "stop all stimulation: the button and F12 ask for off every time, and F12 i
     testing.allocator.free(try rig.draw());
     const p = &rig.patch;
     try rig.press(&p.stop_box);
-    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
-    try testing.expect(!p.on);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false, .kill = true }, p.takeRequest().?);
+    try testing.expect(!p.on and p.killed);
     // Already off: asked for again all the same.
     try rig.press(&p.stop_box);
-    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false, .kill = true }, p.takeRequest().?);
+    const said = try rig.draw();
+    defer testing.allocator.free(said);
+    try TestRig.expectHas(said, "Stopped (F12). On starts sampling again: a short gap.");
     // The press was the stop button's alone: no stage changed, no note.
     try testing.expect(p.stage == .bath and p.takeNote() == null);
 
@@ -1326,7 +1440,7 @@ test "stop all stimulation: the button and F12 ask for off every time, and F12 i
     p.takeStopKey(&in);
     try testing.expectEqual(2, in.num_keys);
     try testing.expect(in.keys[0].is('x') and in.keys[1].is('y'));
-    try testing.expectEqual(dimna.types.PulseCommand{ .on = false }, p.takeRequest().?);
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = false, .kill = true }, rig.take().?);
     try testing.expect(!p.on);
     // The window being averaged when the pulse was switched off (the pulses go on a
     // moment longer, until the 1401 has the command) measures nothing: a dash.
@@ -1434,4 +1548,42 @@ test "a frame of each stage, written out when DIMNA_PATCH_FRAME_OUT names a file
     const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
     defer file.close(testing.io);
     try file.writeStreamingAll(testing.io, out.written());
+}
+
+test "when dimna starts the pulse is off and nothing is asked of the 1401; the traces draw all the same" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // As main.zig makes it: `init` alone.
+    rig.patch.on = false;
+    rig.step = 0;
+    rig.cell = .{ .rm = 500, .noise = 9 };
+    const p = &rig.patch;
+    try testing.expect(!p.on and p.request == null);
+    rig.feed(1.2);
+    try testing.expect(p.takeRequest() == null and p.sent == 0);
+    try testing.expectEqual(sweeps_shown, p.sweep_count);
+    try testing.expect(!p.result.?.ok);
+    // The scale found from the noise alone: 9 pA rms fits.
+    try testing.expect(p.halfRange() >= 36 and p.halfRange() <= 100);
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectHas(text, "test pulse off");
+    try TestRig.expectHas(text, "off: DAC 0 is at 0 V");
+    try TestRig.expectHas(text, "16 pulses and their mean");
+    try TestRig.expectHas(text, "\u{2013}");
+    try testing.expect(!TestRig.has(text, "Stopped (F12)"));
+    // Sweeps are cut where the 1401's periods are, pulse or none: on, the step is at
+    // the edge line from the first sweep.
+    try rig.press(&p.on_box);
+    _ = rig.take().?;
+    rig.feed(1.2);
+    try testing.expectEqual(1, p.lag);
+    try testing.expect(p.command[p.pre - 1] < 2.5 and p.command[p.pre] > 2.5);
+    // Sampling started again elsewhere (after F12): the periods count from there.
+    rig.origin = rig.n + 137;
+    p.applied(p.sent, rig.n, rig.origin);
+    rig.feed(1.2);
+    try testing.expectEqual(1, p.lag);
+    try testing.expect(p.command[p.pre - 1] < 2.5 and p.command[p.pre] > 2.5);
 }

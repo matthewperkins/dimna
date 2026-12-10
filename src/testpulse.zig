@@ -213,6 +213,42 @@ fn rms(x: []const f64, about: f64) f64 {
 /// Takes the frames of a recording as they come, finds the pulses on the command channel,
 /// and gives one `Result` for every `average` pulses, measured on their mean. It also
 /// watches that every rising edge of the command is exactly one period after the last.
+/// The durations of the step the display offers, in ms (the period is twice each).
+pub const durations_ms = [_]f64{ 1, 2, 5, 10, 20, 50, 100, 200 };
+
+/// A period of `ms` at `rate`, in samples; null if it cannot be played (not a whole,
+/// even number of samples from 64 to `most`).
+pub fn periodSamples(ms: f64, rate: f64, most: usize) ?usize {
+    const points = @round(ms / 1000 * rate);
+    if (!(points >= 64 and points <= @as(f64, @floatFromInt(most)))) return null;
+    const n: usize = @intFromFloat(points);
+    return if (n % 2 == 0) n else null;
+}
+
+/// The length, in samples, of the stretch that is played over and over so that the
+/// period can be changed while it plays: a multiple of `period` and of as many of the
+/// periods of `durations_ms` as fit in `most` samples, taken from the shortest up. Every
+/// period that divides it starts in step with every other at each pass.
+pub fn region(period: usize, rate: f64, most: usize) usize {
+    var len = period;
+    for (durations_ms) |d| {
+        const q = periodSamples(2 * d, rate, most) orelse continue;
+        const both = len / std.math.gcd(len, q) * q;
+        if (both <= most) len = both;
+    }
+    return len;
+}
+
+test "region: at 20 kHz every offered period from 4 ms divides 400 ms; an odd one keeps what fits" {
+    try testing.expectEqual(8000, region(400, 20_000, 16_384));
+    for ([_]usize{ 80, 200, 400, 800, 2000, 4000, 8000 }) |q| try testing.expectEqual(0, 8000 % q);
+    // 21 ms: with 4 and 10 ms it is 420 ms; nothing longer fits.
+    try testing.expectEqual(8400, region(420, 20_000, 16_384));
+    try testing.expectEqual(null, periodSamples(2, 20_000, 16_384));
+    try testing.expectEqual(null, periodSamples(1000, 20_000, 16_384));
+    try testing.expectEqual(400, periodSamples(20, 20_000, 16_384).?);
+}
+
 pub const Meter = struct {
     settings: Settings,
     /// Samples in a period of the pulse, and pulses in a window.

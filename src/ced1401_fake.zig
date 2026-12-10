@@ -498,6 +498,9 @@ pub const FakeCed = struct {
                 @memcpy(self.ram[t.address..][0..data.len], data);
                 t.address += data.len;
                 t.left -= data.len;
+                // Written under a waveform that plays: the cell follows the new one (as
+                // if it always had: the model keeps no state between passes).
+                if (self.playing) |p| self.settle(&p);
                 if (t.left == 0) self.transferDone();
                 return;
             },
