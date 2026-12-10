@@ -186,9 +186,8 @@ test "ced1401: a sweep, every value checked" {
     const out3 = try gpa.alloc(i16, 3 * 1000);
     defer gpa.free(out3);
     const blocks_before = rig.ced.blocks;
-    // 25 kHz a channel has no dividers (4 MHz / 75 kHz rounds to 53, a prime); this has 54.
-    try testing.expectError(error.NoClockDivider, rig.ced.sweep(&channels, 25_000, 1000, .H, null, out3));
-    const r3 = try rig.ced.sweep(&channels, 24_691, 1000, .H, null, out3);
+    // 25 kHz a channel has no dividers (4 MHz / 75 kHz rounds to 53, a prime): 54 is used.
+    const r3 = try rig.ced.sweep(&channels, 25_000, 1000, .H, null, out3);
     try testing.expectApproxEqAbs(24_691.358, r3.rate, 0.001);
     try testing.expectEqualStrings("ADCMEM,I,2,0,6000,5 0 2,1,H,2,27", rig.fake.lastStart());
     try testing.expectEqual(6, rig.ced.blocks - blocks_before);

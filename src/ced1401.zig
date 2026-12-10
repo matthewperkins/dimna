@@ -477,6 +477,10 @@ pub const Divider = struct {
 /// `channels` channels: the clock runs at `rate_hz * channels`, one channel per tick. As
 /// the prototype chooses them: the whole divider rounded to the nearest integer (a half
 /// goes to the even one, as Python rounds), and the smallest `pre` that divides it.
+/// Unlike the prototype, a whole divider that is no such product (a prime: 17, for three
+/// channels at 20 kHz on the 1 MHz clock) is not refused: the nearest one that is a
+/// product is taken (of two as near, the one whose rate is nearer), if its rate is within
+/// a tenth of the one asked for.
 pub fn clockDivider(rate_hz: f64, channels: usize, clock: ClockSource) Error!Divider {
     if (channels == 0 or !(rate_hz > 0)) return error.BadArgument;
     const nch: f64 = @floatFromInt(channels);
@@ -485,15 +489,29 @@ pub fn clockDivider(rate_hz: f64, channels: usize, clock: ClockSource) Error!Div
     var rounded = @floor(exact);
     const rest = exact - rounded;
     if (rest > 0.5 or (rest == 0.5 and @mod(rounded, 2) == 1)) rounded += 1;
-    const div: u64 = @intFromFloat(rounded);
-    var pre: u64 = 2;
-    while (pre <= 65535) : (pre += 1) {
-        if (div % pre == 0 and div / pre >= 2 and div / pre <= 65535) {
-            const d: f64 = @floatFromInt(div);
-            return .{ .pre = @intCast(pre), .cnt = @intCast(div / pre), .rate = clock.tickHz() / d / nch };
+    const nearest: u64 = @intFromFloat(rounded);
+    var off: u64 = 0;
+    while (off <= 64) : (off += 1) {
+        var best: ?Divider = null;
+        for ([_]?u64{ nearest + off, if (off > 0 and nearest > off) nearest - off else null }) |candidate| {
+            const div = candidate orelse continue;
+            const pair = dividerPair(div) orelse continue;
+            const rate = clock.tickHz() / @as(f64, @floatFromInt(div)) / nch;
+            if (off > 0 and @abs(rate - rate_hz) > 0.1 * rate_hz) continue;
+            if (best == null or @abs(rate - rate_hz) < @abs(best.?.rate - rate_hz)) best = .{ .pre = pair[0], .cnt = pair[1], .rate = rate };
         }
+        if (best) |d| return d;
     }
     return error.NoClockDivider;
+}
+
+/// `div` as `pre * cnt`, each 2 to 65535, with the smallest `pre`; null if it is no such product.
+fn dividerPair(div: u64) ?[2]u32 {
+    var pre: u64 = 2;
+    while (pre <= 65535 and pre <= div / 2) : (pre += 1) {
+        if (div % pre == 0 and div / pre <= 65535) return .{ @intCast(pre), @intCast(div / pre) };
+    }
+    return null;
 }
 
 // --- the 1401 --------------------------------------------------------------------------
@@ -1106,8 +1124,14 @@ test "clock dividers as the prototype chooses them" {
     d = try clockDivider(1, 1, .C);
     try testing.expectEqual(16, d.pre);
     try testing.expectEqual(62_500, d.cnt);
-    // A divider that is prime (1e6 / 90909 rounds to 11), or below 4, has no pair.
-    try testing.expectError(error.NoClockDivider, clockDivider(90_909, 1, .C));
+    // A divider that is prime (1e6 / 90909 rounds to 11) has no pair: the next that has
+    // one is taken (12), being within a tenth. One below 4 has none near enough.
+    d = try clockDivider(90_909, 1, .C);
+    try testing.expectEqual(12, d.pre * d.cnt);
+    try testing.expectApproxEqAbs(83_333.333, d.rate, 0.001);
+    // 17 for three channels at 20 kHz: 16 (20.8 kHz) is nearer in rate than 18 (18.5 kHz).
+    d = try clockDivider(20_000, 3, .C);
+    try testing.expectEqual(16, d.pre * d.cnt);
     try testing.expectError(error.NoClockDivider, clockDivider(400_000, 1, .C));
     try testing.expectError(error.NoClockDivider, clockDivider(1e-9, 1, .C));
     try testing.expectError(error.BadArgument, clockDivider(10_000, 0, .C));
