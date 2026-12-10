@@ -15,6 +15,8 @@
 //!   signal = "MultiClamp ch1 membrane current"    # what it carries (optional)
 //!   units = "pA"               # the units of that signal (optional, with per_volt)
 //!   per_volt = 2000            # how many of them one volt at the input is
+//!   scale = 500                # per row on the display at first, in `units` (optional;
+//!                              # in volts for a channel with no units; else 5 V a row)
 //!
 //! With no channel table: ADC input 0, named "ADC0". A channel is always stored as volts
 //! at the 1401's input; `units` and `per_volt` say how to read it as a current or a
@@ -81,6 +83,13 @@ pub const Channel = struct {
     signal: Text(max_signal) = .{},
     units: Text(max_units) = .{},
     per_volt: f64 = 0,
+    /// What a row of the display spans at first, in `units` (volts with none). 0: not said.
+    scale: f64 = 0,
+
+    /// `scale` in volts at the input; 0 if not said.
+    pub fn rowScaleVolts(self: *const Channel) f64 {
+        return if (self.per_volt != 0) self.scale / @abs(self.per_volt) else self.scale;
+    }
 };
 
 pub const Config = struct {
@@ -180,6 +189,9 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
         } else if (is(k, "per_volt") and e.value == .number) {
             if (!std.math.isFinite(e.value.number) or e.value.number == 0) return diag.fail("line {d}: per_volt {d} is not a number other than 0", .{ e.line, e.value.number });
             ch.per_volt = e.value.number;
+        } else if (is(k, "scale") and e.value == .number) {
+            if (!std.math.isFinite(e.value.number) or e.value.number <= 0) return diag.fail("line {d}: scale {d} is not above 0", .{ e.line, e.value.number });
+            ch.scale = e.value.number;
         } else return diag.fail("line {d}: unknown [[ced1401.channel]] key '{s}' or wrong type", .{ e.line, k });
     }
     c.num_channels = n;
@@ -235,6 +247,7 @@ test "the [ced1401] table and its channels, over the defaults" {
         \\signal = "MultiClamp ch1 membrane current"
         \\units = "pA"
         \\per_volt = 2000
+        \\scale = 500
         \\
         \\[[ced1401.channel]]
         \\input = 5
@@ -257,6 +270,9 @@ test "the [ced1401] table and its channels, over the defaults" {
     try testing.expectEqualStrings("MultiClamp ch1 membrane current", ch[0].signal.get());
     try testing.expectEqualStrings("pA", ch[0].units.get());
     try testing.expectEqual(2000.0, ch[0].per_volt);
+    // 500 pA a row is a quarter of a volt a row; with nothing said, 0.
+    try testing.expectEqual(0.25, ch[0].rowScaleVolts());
+    try testing.expectEqual(0.0, ch[1].rowScaleVolts());
     // In the order written; a channel with no name is named for its input.
     try testing.expectEqual(5, ch[1].input);
     try testing.expectEqualStrings("ADC5", ch[1].name.get());
@@ -289,6 +305,7 @@ test "what is wrong in a [ced1401] table is said, with its line" {
         .{ .text = "[[ced1401.channel]]\ninput = 1\nper_volt = 0\n", .says = "line 3: per_volt 0 is not" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\n[[ced1401.channel]]\ninput = 1\nname = \"b\"\n", .says = "ADC input 1 is in two" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\nname = \"x\"\n[[ced1401.channel]]\ninput = 2\nname = \"x\"\n", .says = "two channels are named \"x\"" },
+        .{ .text = "[[ced1401.channel]]\ninput = 1\nscale = 0\n", .says = "line 3: scale 0 is not above 0" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\ngain = 2\n", .says = "line 3: unknown [[ced1401.channel]] key 'gain'" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\nname = \"a name that is much too long for a label\"\n", .says = "line 3: name is empty or longer" },
     };

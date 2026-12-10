@@ -423,13 +423,37 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     defer if (board) |*b| b.close();
     var sim: ?dimna.sim.Sim = null;
     defer if (sim) |*sm| sm.deinit();
+    // A CED 1401 (`--source ced1401`), or its simulation (`--sim ced`): its channels, rate
+    // and clock are the config's `[ced1401]` tables; nothing of it is set from the windows.
+    var ced: ?dimna.ced_source.CedSource = null;
+    defer if (ced) |*c| c.close();
+    var ced_dir_buf: [600]u8 = undefined;
+    if (args.source == .ced1401) {
+        ced = .{
+            .gpa = gpa,
+            .io = io,
+            .config = args.ced,
+            .backend = if (args.sim_ced != null) .fake else .device,
+            .command_dir = args.ced.commandDir(&ced_dir_buf, init.environ_map.get("HOME")),
+        };
+        const c = &ced.?;
+        c.open() catch |e| {
+            log.err("could not open the 1401: {t}. {s}", .{ e, dimna.ced_source.advice(e) });
+            ced = null;
+            return 1;
+        };
+        log.info("{s}CED {s}: {d} channel(s) at {d:.4} Hz each (asked for {d}), clock {t} / {d} / {d}", .{
+            if (args.sim_ced != null) "simulated " else "", c.modelName(),  c.nch,         c.sampleRate(),
+            args.ced.sample_rate,                           args.ced.clock, c.divider.pre, c.divider.cnt,
+        });
+    }
     // The simulated headstages: those asked for, or, when dimna was started as the Mac app
     // and no board answered, the two the user chose to try it with (`simulateInstead`).
     var sim_spec: []const usize = args.sim[0..args.num_sim];
     // What the source is set to. With no headstage connected the analogue inputs are
     // acquired whatever the config says, so that there is something to show and record.
     var settings = args.settings;
-    if (sim_spec.len == 0 and !args.sim_none) {
+    if (ced == null and sim_spec.len == 0 and !args.sim_none) {
         var dirbuf: [std.fs.max_path_bytes:0]u8 = undefined;
         const driver = args.driver orelse dimna.board.Driver.pick();
         const driver_dir: ?[]const u8 = if (driver == .d3xx) dimna.oni.configureDriverSearch(io, init.environ_map, &dirbuf) else null;
@@ -447,7 +471,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             sim_spec = &.{ 32, 16 };
         }
     }
-    const source: dimna.source.Source = if (board) |*b| .{ .board = b } else blk: {
+    const source: dimna.source.Source = if (ced) |*c| .{ .ced = c } else if (board) |*b| .{ .board = b } else blk: {
         sim = try dimna.sim.Sim.init(gpa, io, sim_spec);
         if (sim_spec.len == 0) forceAnalogueInputs(&settings);
         try sim.?.applySettings(settings);
@@ -466,7 +490,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // What of the loss counters the user has acknowledged (the alarm shows the rest).
     var alarms: session.Alarms = .{};
     // How long until the recording's disk is full (looked at every 5 s while recording).
-    var disk: dimna.disk.DiskWatch = .{ .reserve = dimna.disk.reserveFrom(env.disk_reserve_gb, sim != null) };
+    var disk: dimna.disk.DiskWatch = .{ .reserve = dimna.disk.reserveFrom(env.disk_reserve_gb, sim != null or args.sim_ced != null) };
     // While not recording: the free space where recordings go, and how long it would last.
     var idle_disk: ?dimna.disk.Left = null;
     var idle_disk_next_s: f64 = 0;
@@ -545,7 +569,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     }
     // No headstage: said over the display, with how to bring one in.
     var headstage_notice: display_mod.Notice = .{};
-    if (pl.layout.num_headstages == 0) {
+    if (pl.layout.num_headstages == 0 and pl.layout.source_kind == .open_ephys) {
         log.warn("no headstage is connected: showing the analogue and TTL inputs. After plugging one in, \"Look for headstages\" in the control window's Board section looks at the ports again", .{});
         headstage_notice.set(
             "No headstage is connected: these are the board's analogue and TTL inputs.",
@@ -635,6 +659,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
 
     // Board settings as the control window changes them, and the question on quitting.
     var board_ctl: session.BoardControl = .init(acq.requested, config_path);
+    if (ced) |*c| board_ctl.status.device = .init(c.modelName(), c.backend == .fake, c.serial(), layout);
 
     var newest: i64 = 0;
     var newest_acquired_ns: i128 = 0;
@@ -760,13 +785,14 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 .panel => |p| display.applyPanelEdit(p.index, p.action),
                 .threshold => |t| display.applyThreshold(t),
                 .audio => |a| display.applyAudio(a),
-                .board => |b| board_ctl.edit(b, acq, pl.fs, recording.active(), io, gpa, config_path),
+                // A 1401 has none of the board's settings (its control window offers none).
+                .board => |b| if (ced == null) board_ctl.edit(b, acq, pl.fs, recording.active(), io, gpa, config_path),
                 .record => |on| {
                     if (on and !recording.active()) {
                         // Review of an earlier recording ends where a new one begins.
                         review.active = false;
                         alarms.seen.gaps = 0;
-                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, if (board) |*b| b else null, &display.set, &args.probes), &acq.events, nowNs())) alarms.recording_failed = true;
+                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes), &acq.events, nowNs())) alarms.recording_failed = true;
                     } else if (!on) recording.requestStop();
                 },
                 .note_preset => |n| notes.stampPreset(n, note_stamp, recording.sessionPath()),
@@ -1012,7 +1038,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                     const prev = prev_buf[0..resume_at.continues.path.len];
                     @memcpy(prev, resume_at.continues.path);
                     var text_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-                    var info = recordInfo(layout, source, if (board) |*b| b else null, &display.set, &args.probes);
+                    var info = recordInfo(layout, source, &display.set, &args.probes);
                     info.continue_in = std.fs.path.dirname(prev) orelse prev;
                     info.continues = .{ .path = prev, .end_sample = resume_at.continues.end_sample, .last_wall_ns = resume_at.continues.last_wall_ns };
                     info.start_text = std.fmt.bufPrint(&text_buf, "after a read error ({t}); continues {s}", .{ reopen.read_error.?, prev }) catch "after a read error";
@@ -1089,11 +1115,15 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             snap_target = display.target;
             // The line about the source (cut to the buffer, whose rest is not read).
             var about_b: [160]u8 = undefined;
+            var ced_name_buf: [48]u8 = undefined;
             const about_len = i18n.fmt(&about_b, .about_source, .{
-                .source = if (sim != null) i18n.text(.source_simulated) else i18n.text(.source_board),
+                .source = if (ced) |*c|
+                    format.fmt(&ced_name_buf, "{s}CED {s}", .{ if (c.backend == .fake) "simulated " else "", c.modelName() })
+                else if (sim != null) i18n.text(.source_simulated) else i18n.text(.source_board),
                 .channels = pl.nch,
                 .electrodes = layout.num_electrodes,
-                .rate = pl.fs,
+                // A 1401's rate is seldom whole.
+                .rate = @round(pl.fs * 100) / 100,
             }).len;
             shared.publish(&.{
                 .set = display.set,
@@ -1227,15 +1257,32 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
 }
 
 /// What a recording of the source as it is now says about itself (meta.toml).
-fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, board: ?*const dimna.board.Board, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes) dimna.record.Info {
+fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes) dimna.record.Info {
     return .{
         .probes = probes.*,
         .layout = layout.*,
         .settings = source.settings(),
-        .gateware = if (board) |b| b.fw else @splat(0),
-        .board_id = if (board) |b| b.device_id else 0,
-        .cable_delay = if (board) |b| b.cable_delay else @splat(0),
-        .board_kind = if (board != null) "Open Ephys acquisition board (ECP5, FT600, ONI)" else "simulated",
+        .gateware = switch (source) {
+            .board => |b| b.fw,
+            else => @splat(0),
+        },
+        .board_id = switch (source) {
+            .board => |b| b.device_id,
+            else => 0,
+        },
+        .cable_delay = switch (source) {
+            .board => |b| b.cable_delay,
+            else => @splat(0),
+        },
+        .board_kind = switch (source) {
+            .board => "Open Ephys acquisition board (ECP5, FT600, ONI)",
+            .sim => "simulated",
+            .ced => |c| c.boardKind(),
+        },
+        .ced1401 = switch (source) {
+            .ced => |c| c.recordInfo(),
+            else => null,
+        },
         .session = true,
         .ttl_names = names: {
             var names: [8][]const u8 = undefined;

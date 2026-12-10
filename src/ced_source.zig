@@ -155,6 +155,7 @@ pub const CedSource = struct {
                 .signal = c.signal.get(),
                 .signal_units = c.units.get(),
                 .signal_per_volt = c.per_volt,
+                .row_scale_v = c.rowScaleVolts(),
             };
         }
         self.divider = try ced1401.clockDivider(self.config.sample_rate, self.nch, self.config.clock);

@@ -57,6 +57,14 @@ pub const Args = struct {
     sim_none: bool = false,
     /// `--sim-hum HZ,UV`: the simulator's mains hum (null: its own, 50 Hz at 4 uV).
     sim_hum: ?Hum = null,
+    /// `--source`: what is acquired from, the Open Ephys board (or its simulator) or a CED
+    /// 1401 (`ced_source.zig`).
+    source: enum { board, ced1401 } = .board,
+    /// `--sim ced` or `ced:N`: a simulated 1401, with N plain channels (0: the config's).
+    sim_ced: ?usize = null,
+    /// The config's `[ced1401]` and `[[ced1401.channel]]` tables: the 1401's rate, clock
+    /// and channels.
+    ced: dimna.ced_config.Config = .{},
     present: gpu_mod.PresentMode = present_default,
     /// Fixed margin before the refresh at which to draw; negative = adapt.
     margin_ms: f64 = -1,
@@ -146,7 +154,11 @@ pub const usage =
     \\dimna: the dimna display. Without --sim it opens the acquisition board.
     \\
     \\  --sim 32,16         simulate headstages of these channel counts instead of the board
-    \\                      (--sim none: a board with no headstage)
+    \\                      (--sim none: a board with no headstage; --sim ced or ced:N: a
+    \\                      simulated CED 1401, with the config's channels or N plain ones)
+    \\  --source ced1401    acquire from a CED 1401's ADC inputs instead of the board, as the
+    \\                      config's [ced1401] and [[ced1401.channel]] tables say
+    \\                      (docs/ced1401.md); --source board is the default
     \\  --sim-hum HZ,UV     with --sim: mains hum of this frequency and size on every
     \\                      channel, e.g. 60,200 (the simulator's own is 50 Hz at 4 uV)
     \\  --16ch A1,B1        these RHD2132 headstages carry 16 electrodes (half-channel mode)
@@ -245,7 +257,8 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
         if (e.table.len != 0) {
             if (!std.mem.eql(u8, e.table, "panel") and !std.mem.eql(u8, e.table, "board") and
                 !std.mem.eql(u8, e.table, "ttl") and !std.mem.eql(u8, e.table, "probe") and
-                !std.mem.eql(u8, e.table, "notes")) log.warn("config line {d}: unknown table [{s}]", .{ e.line, e.table });
+                !std.mem.eql(u8, e.table, "notes") and !std.mem.eql(u8, e.table, dimna.ced_config.table) and
+                !std.mem.eql(u8, e.table, dimna.ced_config.channel_table)) log.warn("config line {d}: unknown table [{s}]", .{ e.line, e.table });
             continue;
         }
         if (std.mem.eql(u8, e.key, "monitor") and e.value == .string) {
@@ -311,6 +324,11 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
     var board_diag: dimna.board_config.Diagnostics = .{};
     dimna.board_config.read(doc, &a.settings, &board_diag) catch {
         log.err("config: {s}", .{board_diag.message()});
+        return error.BadArgs;
+    };
+    var ced_diag: dimna.ced_config.Diagnostics = .{};
+    a.ced = dimna.ced_config.read(doc, &ced_diag) catch {
+        log.err("config: {s}", .{ced_diag.message()});
         return error.BadArgs;
     };
     var probe_diag: dimna.probe.Diagnostics = .{};
@@ -395,10 +413,27 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
                 log.err("--present: '{s}' is not auto, mailbox, immediate or fifo", .{name});
                 return error.BadArgs;
             };
+        } else if (std.mem.eql(u8, arg, "--source")) {
+            const name = try next(args, &i, arg);
+            a.source = if (std.mem.eql(u8, name, "board")) .board else if (std.mem.eql(u8, name, "ced1401")) .ced1401 else {
+                log.err("--source: '{s}' is not board or ced1401", .{name});
+                return error.BadArgs;
+            };
         } else if (std.mem.eql(u8, arg, "--sim")) {
             const list = try next(args, &i, arg);
             if (std.mem.eql(u8, list, "none")) {
                 a.sim_none = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, list, "ced")) {
+                const n: usize = if (list.len == 3) 0 else if (list[3] == ':') std.fmt.parseInt(usize, list[4..], 10) catch 99 else 99;
+                if (n > dimna.ced1401.max_channels or (n == 0 and list.len != 3)) {
+                    log.err("--sim: '{s}' is not ced, or ced:N with N from 1 to {d}", .{ list, dimna.ced1401.max_channels });
+                    return error.BadArgs;
+                }
+                a.source = .ced1401;
+                a.sim_ced = n;
+                if (n > 0) a.ced.setPlainChannels(n);
                 continue;
             }
             var it = std.mem.tokenizeScalar(u8, list, ',');
@@ -643,4 +678,37 @@ test "the usage text lists every option the parser accepts" {
         rest = rest[name_end..];
     }
     try std.testing.expect(found >= 15);
+}
+
+test "--source ced1401 and --sim ced: the 1401, as the config's [ced1401] tables have it" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const none: dimna.toml.Document = .{ .entries = &.{} };
+    const plain = try parseArgs(&.{"dimna"}, none);
+    try std.testing.expect(plain.source == .board and plain.sim_ced == null);
+    const doc = try dimna.toml.parse(arena_state.allocator(),
+        \\[ced1401]
+        \\sample_rate = 20000
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+    , null);
+    const real = try parseArgs(&.{ "dimna", "--source", "ced1401" }, doc);
+    try std.testing.expect(real.source == .ced1401 and real.sim_ced == null);
+    try std.testing.expectEqual(20_000.0, real.ced.sample_rate);
+    try std.testing.expectEqual(2, real.ced.num_channels);
+    try std.testing.expectEqualStrings("Im1", real.ced.channels[0].name.get());
+    // Simulated, with the config's channels, or with so many plain ones.
+    const fake = try parseArgs(&.{ "dimna", "--sim", "ced" }, doc);
+    try std.testing.expect(fake.source == .ced1401 and fake.sim_ced.? == 0);
+    try std.testing.expectEqualStrings("Vcmd1", fake.ced.channels[1].name.get());
+    const four = try parseArgs(&.{ "dimna", "--sim", "ced:4" }, doc);
+    try std.testing.expectEqual(4, four.ced.num_channels);
+    try std.testing.expectEqualStrings("ADC3", four.ced.channels[3].name.get());
+    try std.testing.expectEqual(20_000.0, four.ced.sample_rate);
 }

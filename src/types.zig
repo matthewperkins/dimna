@@ -142,6 +142,9 @@ pub const AdcChannel = struct {
     /// (0 = not known): signal = raw * adc_v_per_bit * signal_per_volt.
     signal_units: []const u8 = "",
     signal_per_volt: f64 = 0,
+    /// Volts at the input that a row of the display spans at first (the config's); 0: the
+    /// display's default.
+    row_scale_v: f64 = 0,
 
     /// Whether the channel is to be shown and read in `signal_units` rather than volts.
     pub fn scaled(self: *const AdcChannel) bool {

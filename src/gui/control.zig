@@ -143,7 +143,49 @@ pub const BoardStatus = struct {
     note_buf: [120]u8 = undefined,
     note_len: usize = 0,
 
+    /// The source is not the Open Ephys board but a device with nothing to set here (a CED
+    /// 1401): what it is, shown in place of the headstages' settings. Null: the board.
+    device: ?Device = null,
+
     pub const Headstage = struct { slot: u8, rhd2132: bool };
+
+    /// A device whose settings are the config file's and are only shown.
+    pub const Device = struct {
+        /// "Power1401", "simulated Power1401".
+        model_buf: [40]u8 = undefined,
+        model_len: usize = 0,
+        /// "" if it gave none.
+        serial_buf: [24]u8 = undefined,
+        serial_len: usize = 0,
+        /// Hz for each channel, as the device's clock gives it.
+        rate: f64 = 0,
+        num_channels: usize = 0,
+        /// The first channels (all of them, up to `channels.len`).
+        channels: [16]Channel = undefined,
+
+        pub const Channel = struct {
+            name_buf: [24]u8 = undefined,
+            name_len: usize = 0,
+            input: u8 = 0,
+            units_buf: [12]u8 = undefined,
+            units_len: usize = 0,
+            /// 0: not scaled (shown in volts).
+            per_volt: f64 = 0,
+        };
+
+        pub fn init(model: []const u8, simulated: bool, serial: []const u8, layout: *const dimna.types.Layout) Device {
+            var d: Device = .{ .rate = layout.sample_rate, .num_channels = layout.adc_channels.len };
+            d.model_len = format.fmt(&d.model_buf, "{s}{s}", .{ if (simulated) "simulated " else "", model }).len;
+            d.serial_len = format.fmt(&d.serial_buf, "{s}", .{serial}).len;
+            for (layout.adc_channels[0..@min(d.channels.len, layout.adc_channels.len)], 0..) |*c, i| {
+                const ch = &d.channels[i];
+                ch.* = .{ .input = c.input, .per_volt = if (c.scaled()) c.signal_per_volt else 0 };
+                ch.name_len = format.fmt(&ch.name_buf, "{s}", .{c.name}).len;
+                ch.units_len = format.fmt(&ch.units_buf, "{s}", .{c.signal_units}).len;
+            }
+            return d;
+        }
+    };
 
     pub fn restartPending(self: *const BoardStatus) bool {
         return self.pending.sample_rate != self.settings.sample_rate or
@@ -809,6 +851,7 @@ fn thresholdSection(ui: *ui_mod.Ui, th: *const dimna.thresholds.Thresholds, shar
 /// while `rec` records.
 fn boardSection(ui: *ui_mod.Ui, bd: *const BoardStatus, rec: RecStatus.State, shared: *Shared, open: *bool) void {
     var buf: [160]u8 = undefined;
+    if (bd.device) |*device| return deviceSection(ui, device, open);
     // Open by itself while "Apply" or "Save as default" matters; a click then does nothing.
     const forced = bd.restartPending() or bd.unsaved;
     if (ui.heading(i18n.text(.section_headstages), open.* or forced) and !forced) open.* = !open.*;
@@ -823,6 +866,47 @@ fn boardSection(ui: *ui_mod.Ui, bd: *const BoardStatus, rec: RecStatus.State, sh
         ui.newline();
     }
     ui.separator();
+}
+
+/// A device with nothing to set here (a CED 1401): what it is, and, open, its channels.
+/// Nothing in it answers a click but the heading: its settings are the config file's.
+fn deviceSection(ui: *ui_mod.Ui, d: *const BoardStatus.Device, open: *bool) void {
+    var buf: [160]u8 = undefined;
+    if (ui.heading(i18n.text(.section_device), open.*)) open.* = !open.*;
+    ui.column(summary_column);
+    var w: std.Io.Writer = .fixed(&buf);
+    // Cut where the buffer ends (the writer keeps what fit).
+    w.writeAll(d.model_buf[0..d.model_len]) catch {};
+    if (d.serial_len > 0) i18n.print(&w, .device_serial, .{ .serial = d.serial_buf[0..d.serial_len] }) catch {};
+    var rate_buf: [24]u8 = undefined;
+    i18n.print(&w, .device_rate_channels, .{ .rate = fmtRate(&rate_buf, d.rate), .channels = d.num_channels }) catch {};
+    ui.text(w.buffered(), theme.text_dim);
+    ui.newline();
+    if (open.*) {
+        for (d.channels[0..@min(d.channels.len, d.num_channels)]) |*c| {
+            ui.text(c.name_buf[0..c.name_len], theme.text_bright);
+            ui.column(summary_column);
+            const line = if (c.per_volt != 0)
+                i18n.fmt(&buf, .device_channel_scaled, .{ .input = c.input, .per_volt = c.per_volt, .units = c.units_buf[0..c.units_len] })
+            else
+                i18n.fmt(&buf, .device_channel_volts, .{ .input = c.input });
+            ui.text(line, theme.text_dim);
+            ui.newline();
+        }
+        if (d.num_channels > d.channels.len) {
+            ui.text(i18n.fmt(&buf, .device_more_channels, .{ .more = d.num_channels - d.channels.len }), theme.text_dim);
+            ui.newline();
+        }
+        ui.text(i18n.text(.device_from_config), theme.text_dim);
+        ui.newline();
+    }
+    ui.separator();
+}
+
+/// A rate for showing: whole if it is within a thousandth of a Hz of a whole number, else
+/// with two decimals (a 1401's clock dividers seldom give a round rate).
+pub fn fmtRate(buf: []u8, rate: f64) []const u8 {
+    return if (@abs(rate - @round(rate)) < 0.001) format.fmt(buf, "{d:.0}", .{rate}) else format.fmt(buf, "{d:.2}", .{rate});
 }
 
 /// "30000 Hz   0.58 Hz–7.60 kHz   DSP off   A1 16 of 32": the settings in use.
@@ -1882,4 +1966,59 @@ test "which sections are open is saved with the view, but is not by itself somet
     try testing.expect(std.mem.endsWith(u8, written, want));
     open = .{};
     try testing.expect(!view_file.unsaved(view));
+}
+
+test "a CED 1401 as the source: the Device section shows what it is and its channels, and offers nothing to set" {
+    const gpa = testing.allocator;
+    const no_env: Env = .{};
+    const rig = try createRig(gpa, &no_env);
+    defer destroyRig(gpa, rig);
+
+    const adc = [_]dimna.types.AdcChannel{
+        .{ .input = 0, .name = "Im1", .signal = "membrane current", .signal_units = "pA", .signal_per_volt = 2000 },
+        .{ .input = 1, .name = "Vcmd1", .signal_units = "mV", .signal_per_volt = 20 },
+        .{ .input = 5, .name = "ADC5" },
+    };
+    const layout: dimna.types.Layout = .{ .sample_rate = 1e6 / 48.0, .hw_clock_hz = 1e6 / 48.0, .source_kind = .ced1401, .num_adc = 3, .adc_channels = &adc };
+    var snap = layoutBase();
+    snap.set.items[0] = layoutPanel("ADC", .adc, 3);
+    snap.set.len = 1;
+    snap.board.device = .init("Power1401", false, "0267", &layout);
+
+    for ([_]bool{ true, false }) |open| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try writeLayout(&out.writer, rig, "1401", &snap, .{ .headstages = open });
+        const got = out.written();
+        const has = struct {
+            fn f(text: []const u8, want: []const u8) bool {
+                return std.mem.indexOf(u8, text, want) != null;
+            }
+        }.f;
+        errdefer std.debug.print("{s}\n", .{got});
+        // The heading and the summary, open or closed; a rate that is not whole has two decimals.
+        try testing.expect(has(got, " Device\""));
+        try testing.expect(has(got, "\"Power1401   serial 0267   20833.33 Hz   channels: 3\""));
+        // Open: each channel, its input and its scaling.
+        try testing.expectEqual(open, has(got, "\"Im1\""));
+        try testing.expectEqual(open, has(got, "\"ADC input 0   2000 pA per volt\""));
+        try testing.expectEqual(open, has(got, "\"ADC input 1   20 mV per volt\""));
+        try testing.expectEqual(open, has(got, "\"ADC input 5   in volts\""));
+        try testing.expectEqual(open, has(got, "[ced1401] tables"));
+        // None of the headstages' settings, and no click anywhere is a change to the board.
+        try testing.expect(!has(got, "Headstages"));
+        try testing.expect(!has(got, "sample rate"));
+        try testing.expect(!has(got, ".board ="));
+    }
+
+    // Simulated, with no serial number, and more channels than are listed.
+    var many: [20]dimna.types.AdcChannel = undefined;
+    for (&many, 0..) |*c, i| c.* = .{ .input = @intCast(i), .name = "x" };
+    const wide: dimna.types.Layout = .{ .sample_rate = 10_000, .hw_clock_hz = 10_000, .source_kind = .ced1401, .num_adc = 20, .adc_channels = &many };
+    snap.board.device = .init("Power1401", true, "", &wide);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeLayout(&out.writer, rig, "1401", &snap, .{ .headstages = true });
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"simulated Power1401   10000 Hz   channels: 20\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\"and 4 more\"") != null);
 }

@@ -379,8 +379,29 @@ pub fn rowLabel(buf: []u8, p: *const Panel, row: u32, layout: *const dimna.types
             return format.fmt(buf, "{d}", .{ch + 1});
         },
         .aux => return format.fmt(buf, "AUX{d}", .{row + 1}),
-        .adc => return format.fmt(buf, "ADC{d}", .{row + 1}),
+        // Named by the source (a 1401's channels, from the config), or by its place.
+        .adc => return if (layout.adcChannel(ch)) |c| c.name else format.fmt(buf, "ADC{d}", .{row + 1}),
     }
+}
+
+/// The channel of row `row` of an ADC panel, if it carries a signal with units of its own
+/// (so many pA or mV per volt at the input).
+pub fn signalOf(p: *const Panel, row: u32, layout: *const dimna.types.Layout) ?*const dimna.types.AdcChannel {
+    if (p.kind != .adc) return null;
+    const c = layout.adcChannel(p.first_ch + row) orelse return null;
+    return if (c.scaled()) c else null;
+}
+
+/// A row's scale in its signal's units, "/row" left out as for a row's own scale:
+/// "250 pA", "12.5 mV", "0.50 nA". Three figures or so; the size is the absolute value.
+pub fn fmtSignalScale(buf: []u8, value: f64, units: []const u8) []const u8 {
+    const v = @abs(value);
+    return if (v >= 99.95)
+        format.fmt(buf, "{d:.0} {s}", .{ v, units })
+    else if (v >= 9.995)
+        format.fmt(buf, "{d:.1} {s}", .{ v, units })
+    else
+        format.fmt(buf, "{d:.2} {s}", .{ v, units });
 }
 
 /// The panels of the display, and which one input goes to.
@@ -1241,7 +1262,7 @@ pub const Display = struct {
         // Where the rows are: the panel's rectangle, less a triggered panel's header strip.
         const body = p.bodyRect(r, o.line_h);
         const t = panelTime(p, i, scene.newest, scene.review, fs);
-        const params = traceParams(p, i, body, t, scene.surface);
+        const params = traceParams(p, i, body, t, scene.surface, scene.layout.adc_v_per_bit);
         setRowGains(scene.surface.row_gains, p, i);
         const rect: gpu_mod.PixelRect = .{ .x = body.x, .y = body.y, .w = body.w, .h = body.h };
         var shown_sweeps: usize = 0;
@@ -1430,7 +1451,7 @@ pub const Display = struct {
             const mid = y + 0.5 * line_h;
             if (mid < py or mid > py + @as(f32, @floatFromInt(r.h))) continue;
             var name_buf: [16]u8 = undefined;
-            var label_buf: [24]u8 = undefined;
+            var label_buf: [40]u8 = undefined;
             // The focused row is amber; a row listened to has a note before its label.
             const name = rowLabel(&name_buf, p, row, layout, &self.set);
             const heard = p.kind == .electrode and self.audio.enabled and self.listening(p.first_ch + row);
@@ -1447,9 +1468,13 @@ pub const Display = struct {
             // show the detector's band, says so.
             if (focused and self.thresholdUv(p.first_ch + row) != null and !showsDetectorBand(p, row))
                 after = batch.label(after + 4, y, i18n.text(.tag_threshold), theme.text_dim);
-            // A row with a scale of its own says so.
-            if (row < panels_mod.max_rows and p.per_row.gain[row] != 1) {
-                var own_buf: [24]u8 = undefined;
+            // A row with a scale of its own says so; one whose channel carries a signal in
+            // other units than volts (a 1401's, by its config) always says its scale, in
+            // those units: the panel's title has it in volts at the input.
+            var own_buf: [40]u8 = undefined;
+            if (signalOf(p, row, layout)) |c| {
+                _ = batch.label(after + 4, y, fmtSignalScale(&own_buf, p.rowScale(row) * c.signal_per_volt, c.signal_units), theme.row_scale_text);
+            } else if (row < panels_mod.max_rows and p.per_row.gain[row] != 1) {
                 _ = batch.label(after + 4, y, fmtScale(&own_buf, p.kind, p.rowScale(row)), theme.row_scale_text);
             }
         }
@@ -1553,7 +1578,8 @@ fn panelTime(p: *const Panel, i: usize, newest: i64, review: ?ReviewView, fs: f6
 
 /// The shader's parameters for panel `i`, showing the stretch `t` (a triggered panel's
 /// sweeps change some of them).
-fn traceParams(p: *const Panel, i: usize, r: panels_mod.Rect, t: PanelTime, surface: Surface) gpu_mod.TraceParams {
+/// `adc_v_per_bit`: the layout's (the Open Ephys board's ADCs and a 1401's differ).
+fn traceParams(p: *const Panel, i: usize, r: panels_mod.Rect, t: PanelTime, surface: Surface, adc_v_per_bit: f64) gpu_mod.TraceParams {
     // What is read from the recording's file is in the review history: samples only.
     const cap = if (t.from_file and surface.rev_cap > 0) surface.rev_cap else surface.hist_cap;
     return .{
@@ -1566,7 +1592,7 @@ fn traceParams(p: *const Panel, i: usize, r: panels_mod.Rect, t: PanelTime, surf
         .cols = r.w,
         .rows = p.shownRows(),
         .span = @floatCast(t.span),
-        .lsb_per_row = @floatCast(p.scale / p.unitsPerLsb()),
+        .lsb_per_row = @floatCast(p.scale / (if (p.kind == .adc) adc_v_per_bit else p.unitsPerLsb())),
         .half_px = 1.5 / @as(f32, @floatFromInt(r.h)),
         .phase = @floatCast(t.phase),
         .gain_base = @intCast(i * gpu_mod.max_rows),
@@ -2838,7 +2864,7 @@ fn shaderPixelY(p: *const Panel, r: panels_mod.Rect, row: usize, value: f64) f32
     var gains: [gpu_mod.max_rows]f32 = @splat(1);
     setRowGains(&gains, p, 0);
     const surface: Surface = .{ .width = 1000, .height = 700, .nch = frame_nch, .hist_cap = 1 << 20, .dec_cap = 1 << 17, .row_gains = &gains };
-    const params = traceParams(p, 0, r, panelTime(p, 0, frame_newest, null, frame_fs), surface);
+    const params = traceParams(p, 0, r, panelTime(p, 0, frame_newest, null, frame_fs), surface, dimna.types.adc_v_per_bit);
     const k: f32 = @floatFromInt(p.shownIndex(row).?);
     const lsb: f32 = @floatCast(value / p.unitsPerLsb());
     const row_h = 2.0 / @as(f32, @floatFromInt(params.rows));
@@ -4250,4 +4276,65 @@ test "rows further apart than fit: a row scrolled out of the panel has no thresh
     // Scrolled to the end: neither row 5 nor row 9.
     p.scrollBy(3);
     try testing.expectEqual(0, d.panelLines(p, r).len);
+}
+
+test "a 1401's rows: named as the config names them, their scale in the signal's units" {
+    const adc = [_]dimna.types.AdcChannel{
+        .{ .input = 0, .name = "Im1", .signal_units = "pA", .signal_per_volt = 2000, .row_scale_v = 0.25 },
+        .{ .input = 1, .name = "Vcmd1", .signal_units = "mV", .signal_per_volt = 20 },
+        .{ .input = 5, .name = "ADC5" },
+    };
+    const layout: dimna.types.Layout = .{ .sample_rate = 20_000, .hw_clock_hz = 20_000, .source_kind = .ced1401, .adc_v_per_bit = 5.0 / 32768.0, .num_adc = 3, .adc_channels = &adc };
+    // The config's panels are the board's: not used, even one of the ADC inputs.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const doc = try dimna.toml.parse(arena_state.allocator(),
+        \\[[panel]]
+        \\source = "A1"
+        \\rect = [0, 0, 1, 0.75]
+        \\[[panel]]
+        \\source = "adc"
+        \\rect = [0, 0.75, 1, 0.25]
+        \\scale = 1
+    , null);
+    var diag: panels_mod.Diagnostics = .{};
+    const set = try panels_mod.fromConfig(doc, &layout, &diag);
+    try testing.expectEqualStrings("1401", set.items[0].name());
+    try testing.expectEqual(1.0, set.items[0].place.h);
+    // One panel, the ADC inputs; no TTL panel (a 1401's digital inputs are not read).
+    try testing.expectEqual(1, set.len);
+    const p = &set.items[0];
+    try testing.expectEqual(panels_mod.Kind.adc, p.kind);
+    try testing.expectEqual(3, p.rows);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("Im1", rowLabel(&buf, p, 0, &layout, &set));
+    try testing.expectEqualStrings("Vcmd1", rowLabel(&buf, p, 1, &layout, &set));
+    try testing.expectEqualStrings("ADC5", rowLabel(&buf, p, 2, &layout, &set));
+    // The Open Ephys board's analogue inputs are named by their place, as before.
+    const board: dimna.types.Layout = .{ .sample_rate = 30_000, .hw_clock_hz = 50_000_000, .num_adc = 8 };
+    const board_set = panels_mod.default(&board, .scroll);
+    try testing.expectEqual(2, board_set.len);
+    try testing.expectEqualStrings("ADC3", rowLabel(&buf, &board_set.items[0], 2, &board, &board_set));
+    try testing.expect(signalOf(&board_set.items[0], 2, &board) == null);
+
+    // Im1 starts at the config's 500 pA a row (a quarter of a volt); 5 V a row is 100 mV
+    // a row of Vcmd1; ADC5 is in volts.
+    try testing.expectEqual(2000.0, signalOf(p, 0, &layout).?.signal_per_volt);
+    try testing.expect(signalOf(p, 2, &layout) == null);
+    var sbuf: [40]u8 = undefined;
+    try testing.expectApproxEqAbs(0.25, p.rowScale(0), 1e-6);
+    try testing.expectEqualStrings("500 pA", fmtSignalScale(&sbuf, p.rowScale(0) * 2000, "pA"));
+    try testing.expectEqualStrings("10000 pA", fmtSignalScale(&sbuf, 5.0 * 2000, "pA"));
+    try testing.expectEqualStrings("100 mV", fmtSignalScale(&sbuf, p.rowScale(1) * 20, "mV"));
+    try testing.expectEqualStrings("12.5 mV", fmtSignalScale(&sbuf, 12.5, "mV"));
+    try testing.expectEqualStrings("0.50 nA", fmtSignalScale(&sbuf, -0.5, "nA"));
+
+    // The traces' scale is the layout's volts per count: 5 V a row is 32768 counts of a
+    // 1401 (its range is +-5 V), and 16000 of the board's ADC (0.3125 mV a count).
+    var gains: [gpu_mod.max_rows]f32 = @splat(1);
+    const surface: Surface = .{ .width = 1000, .height = 700, .nch = 3, .hist_cap = 1 << 20, .dec_cap = 1 << 17, .row_gains = &gains };
+    const r: panels_mod.Rect = .{ .x = 0, .y = 0, .w = 1000, .h = 700 };
+    const t = panelTime(p, 0, 100_000, null, 20_000);
+    try testing.expectApproxEqAbs(32768.0, traceParams(p, 0, r, t, surface, layout.adc_v_per_bit).lsb_per_row, 0.01);
+    try testing.expectApproxEqAbs(5.0 / dimna.types.adc_v_per_bit, traceParams(p, 0, r, t, surface, board.adc_v_per_bit).lsb_per_row, 0.01);
 }

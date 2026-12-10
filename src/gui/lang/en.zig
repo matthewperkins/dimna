@@ -267,6 +267,14 @@ pub const section_spikes = "Spikes";
 pub const label_threshold = "threshold";
 pub const hint_below_zero = "below zero, where it follows the noise";
 pub const section_headstages = "Headstages";
+/// The same section when the source is a device with nothing to set (a CED 1401).
+pub const section_device = "Device";
+pub const device_serial = "   serial {[serial]s}";
+pub const device_rate_channels = "   {[rate]s} Hz   channels: {[channels]d}";
+pub const device_channel_scaled = "ADC input {[input]d}   {[per_volt]d} {[units]s} per volt";
+pub const device_channel_volts = "ADC input {[input]d}   in volts";
+pub const device_more_channels = "and {[more]d} more";
+pub const device_from_config = "Set in the config file's [ced1401] tables; nothing here changes them.";
 pub const board_restart_pending = "(restart pending)";
 pub const board_not_saved = "(not saved as default)";
 pub const board_summary_head = "{[rate]d} Hz   {[lower]s}–{[upper]s}   DSP ";

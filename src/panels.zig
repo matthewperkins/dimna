@@ -685,7 +685,9 @@ pub fn default(layout: *const types.Layout, mode: Mode) Set {
     var set: Set = .{};
     // No headstage: what the board has without one, its analogue inputs over its TTL lines.
     if (layout.num_headstages == 0) {
-        const adc_h: f64 = if (layout.num_adc > 0) 0.7 else 0;
+        // A 1401's digital inputs are not read: its ADC inputs have the whole display.
+        const no_ttl = layout.source_kind == .ced1401 and layout.num_adc > 0;
+        const adc_h: f64 = if (no_ttl) 1 else if (layout.num_adc > 0) 0.7 else 0;
         if (layout.num_adc > 0) {
             var p: Panel = .{
                 .place = .{ .x = 0, .y = 0, .w = 1, .h = adc_h },
@@ -696,11 +698,17 @@ pub fn default(layout: *const types.Layout, mode: Mode) Set {
                 .scale = Panel.defaultScale(.adc),
                 .mode = mode,
             };
-            p.setName("ADC");
+            p.setName(if (no_ttl) "1401" else "ADC");
             p.short = shortSource(layout, .adc, p.first_ch, p.rows);
+            // Rows the source's config gives a scale of their own start with it.
+            const lim = p.scaleLimits();
+            for (layout.adc_channels[0..@min(layout.adc_channels.len, max_rows)], 0..) |*c, row| {
+                if (c.row_scale_v > 0) p.per_row.gain[row] = @floatCast(std.math.clamp(c.row_scale_v, lim[0], lim[1]) / p.scale);
+            }
             set.items[set.len] = p;
             set.len += 1;
         }
+        if (no_ttl) return set;
         var t: Panel = .{
             .place = .{ .x = 0, .y = adc_h, .w = 1, .h = 1 - adc_h },
             .kind = .ttl,
@@ -867,7 +875,9 @@ fn applyKeys(p: *Panel, doc: toml.Document, table: []const u8, i: usize, diag: *
 /// names them for the caller to say so. With every panel left out, the default layout.
 /// A source that is no name at all is still an error.
 pub fn fromConfig(doc: toml.Document, layout: *const types.Layout, diag: *Diagnostics) Error!Set {
-    const count = doc.count("panel");
+    // The config's panels are of the Open Ephys board's channels. A 1401 has its own one
+    // panel (its channels and their scales are in its own tables of the config).
+    const count = if (layout.source_kind == .ced1401) 0 else doc.count("panel");
     if (count == 0) {
         var set = default(layout, (try parseMode(doc.get("", 0, "mode"), "mode", 0, diag)) orelse .scroll);
         set.readTtlNames(doc);
