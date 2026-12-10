@@ -46,6 +46,7 @@
 
 const std = @import("std");
 const toml = @import("toml.zig");
+const config_report = @import("config_report.zig");
 const ced1401 = @import("ced1401.zig");
 
 pub const table = "ced1401";
@@ -58,8 +59,10 @@ pub const max_units = 12;
 
 /// What `read` found wrong, for the caller's message.
 pub const Diagnostics = struct {
-    buf: [200]u8 = undefined,
+    buf: [480]u8 = undefined,
     len: usize = 0,
+    /// Which part of the config the mistake is in (`readLenient` falls back by it).
+    part: enum { source, acquisition, pulse } = .acquisition,
 
     /// After `error.BadCedConfig`, what was wrong.
     pub fn message(self: *const Diagnostics) []const u8 {
@@ -184,6 +187,88 @@ const max_input = 31;
 /// The `[ced1401]` and `[[ced1401.channel]]` tables of `doc` over the defaults. After
 /// `error.BadCedConfig`, `diag` says what was wrong.
 pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
+    return readParts(doc, diag, .{});
+}
+
+/// What `readParts` reads: the top-level `source`, and what enables an output (the test
+/// pulse's table and `dac_limit_mv`). Without `output` the limit stays 0 and there is no
+/// pulse, whatever the tables say.
+pub const Parts = struct { source: bool = true, output: bool = true };
+
+pub const source_names = [_][]const u8{ "board", "ced1401" };
+
+/// The keys of the three tables and what each takes, for the message about one that is
+/// not read.
+pub const table_keys = [_]config_report.Key{
+    .{ .name = "sample_rate", .kind = .number },
+    .{ .name = "clock", .kind = .string },
+    .{ .name = "buffer_s", .kind = .number },
+    .{ .name = "poll_ms", .kind = .number },
+    .{ .name = "command_dir", .kind = .string },
+    .{ .name = "dac_limit_mv", .kind = .number },
+};
+pub const channel_keys = [_]config_report.Key{
+    .{ .name = "input", .kind = .number },
+    .{ .name = "name", .kind = .string },
+    .{ .name = "signal", .kind = .string },
+    .{ .name = "units", .kind = .string },
+    .{ .name = "per_volt", .kind = .number },
+    .{ .name = "scale", .kind = .number },
+};
+pub const pulse_keys = [_]config_report.Key{
+    .{ .name = "amplitude_mv", .kind = .number },
+    .{ .name = "period_ms", .kind = .number },
+    .{ .name = "dac", .kind = .number },
+    .{ .name = "command_mv_per_v", .kind = .number },
+    .{ .name = "current", .kind = .string },
+    .{ .name = "command", .kind = .string },
+    .{ .name = "average", .kind = .number },
+    .{ .name = "edge_offset", .kind = .number },
+};
+
+/// What dimna does about a mistake in the 1401's part of the config, said after the
+/// mistake itself. Nothing that sets an output's limit or chooses the hardware is ever
+/// read as what it resembles.
+pub const no_output = "NO OUTPUT IS ENABLED: no test pulse, and DAC 0 is not driven (its limit is 0)";
+
+/// `read`, but a mistake does not stop dimna: it is a warning in `report`, and
+/// - in `source`: the key is not in force, as if it were not there (the board, unless
+///   the command line says otherwise);
+/// - in `[ced1401.test_pulse]`, or the pulse does not fit the channels or the limit: the
+///   channels and rates are as written, and no output is enabled;
+/// - in `[ced1401]` or a `[[ced1401.channel]]`: none of the three tables is used (one
+///   channel, ADC0, in volts, at the default rate), and no output is enabled.
+/// A suggestion in the warning is words: it is never acted on.
+pub fn readLenient(doc: toml.Document, report: *config_report.Report) Config {
+    var parts: Parts = .{};
+    var diag: Diagnostics = .{};
+    if (readParts(doc, &diag, parts)) |c| return c else |_| {}
+    if (diag.part == .source) {
+        report.warn("{s}" ++ config_report.then ++ "Not acted on: which hardware is used is never guessed. The key is not in force: dimna acquires from the board, as if the line were not there, unless --source says otherwise", .{diag.message()});
+        parts.source = false;
+        diag = .{};
+        if (readParts(doc, &diag, parts)) |c| return c else |_| {}
+    }
+    if (diag.part == .pulse) {
+        report.warn("{s}" ++ config_report.then ++ "With a 1401: {s}; nothing in this table is guessed. The channels and the rate are as the config has them", .{ diag.message(), no_output });
+        parts.output = false;
+        diag = .{};
+        if (readParts(doc, &diag, parts)) |c| return c else |_| {}
+    }
+    report.warn("{s}" ++ config_report.then ++ "With a 1401: none of the [ced1401] tables is used (one channel, ADC0, in volts, at {d} Hz), and {s}", .{ diag.message(), (Config{}).sample_rate, no_output });
+    var c: Config = .{};
+    c.setPlainChannels(1);
+    // The source is as the config has it, if that much could be read.
+    for (doc.entries) |e| {
+        if (parts.source and e.table.len == 0 and std.mem.eql(u8, e.key, "source") and e.value == .string) {
+            if (std.mem.eql(u8, e.value.string, "ced1401")) c.source_is_1401 = true;
+            if (std.mem.eql(u8, e.value.string, "board")) c.source_is_1401 = false;
+        }
+    }
+    return c;
+}
+
+pub fn readParts(doc: toml.Document, diag: *Diagnostics, parts: Parts) error{BadCedConfig}!Config {
     var c: Config = .{};
     const is = struct {
         fn f(a: []const u8, b: []const u8) bool {
@@ -191,30 +276,40 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
         }
     }.f;
     for (doc.entries) |e| {
-        if (e.table.len == 0 and is(e.key, "source")) {
+        if (e.table.len == 0 and is(e.key, "source") and parts.source) {
             const name = if (e.value == .string) e.value.string else "";
-            c.source_is_1401 = if (is(name, "ced1401")) true else if (is(name, "board")) false else return diag.fail("line {d}: source is not \"board\" or \"ced1401\"", .{e.line});
+            c.source_is_1401 = if (is(name, "ced1401")) true else if (is(name, "board")) false else {
+                diag.part = .source;
+                var value_buf: [80]u8 = undefined;
+                var hint_buf: [120]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&hint_buf);
+                config_report.suggest(&w, name, &source_names, '"');
+                return diag.fail("line {d}: source = {s} is not a source{s}", .{ e.line, config_report.valueText(&value_buf, e.value), w.buffered() });
+            };
         }
         if (!is(e.table, table)) continue;
         const k = e.key;
         if (is(k, "sample_rate") and e.value == .number) {
-            if (!(e.value.number >= 1 and e.value.number <= 1_000_000)) return diag.fail("line {d}: sample_rate {d} is not from 1 to 1000000 Hz", .{ e.line, e.value.number });
+            if (!(e.value.number >= 1 and e.value.number <= 1_000_000)) return diag.fail("line {d}: [ced1401]: sample_rate = {d} is not from 1 to 1000000 Hz", .{ e.line, e.value.number });
             c.sample_rate = e.value.number;
         } else if (is(k, "clock") and e.value == .string) {
             c.clock = std.meta.stringToEnum(ced1401.ClockSource, e.value.string) orelse
-                return diag.fail("line {d}: clock \"{s}\" is not \"C\" (1 MHz), \"H\" (4 MHz) or \"T\" (10 MHz)", .{ e.line, e.value.string });
+                return diag.fail("line {d}: [ced1401]: clock = \"{s}\" is not \"C\" (1 MHz), \"H\" (4 MHz) or \"T\" (10 MHz)", .{ e.line, e.value.string });
         } else if (is(k, "buffer_s") and e.value == .number) {
-            if (!(e.value.number >= 0.5 and e.value.number <= 60)) return diag.fail("line {d}: buffer_s {d} is not from 0.5 to 60 s", .{ e.line, e.value.number });
+            if (!(e.value.number >= 0.5 and e.value.number <= 60)) return diag.fail("line {d}: [ced1401]: buffer_s = {d} is not from 0.5 to 60 s", .{ e.line, e.value.number });
             c.buffer_s = e.value.number;
         } else if (is(k, "poll_ms") and e.value == .number) {
-            if (!(e.value.number >= 1 and e.value.number <= 1000) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: poll_ms {d} is not a whole number from 1 to 1000 ms", .{ e.line, e.value.number });
+            if (!(e.value.number >= 1 and e.value.number <= 1000) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: [ced1401]: poll_ms = {d} is not a whole number from 1 to 1000 ms", .{ e.line, e.value.number });
             c.poll_ms = @intFromFloat(e.value.number);
         } else if (is(k, "command_dir") and e.value == .string) {
-            if (e.value.string.len == 0 or !c.command_dir.set(e.value.string)) return diag.fail("line {d}: command_dir is empty or too long", .{e.line});
+            if (e.value.string.len == 0 or !c.command_dir.set(e.value.string)) return diag.fail("line {d}: [ced1401]: command_dir is empty or too long", .{e.line});
         } else if (is(k, "dac_limit_mv") and e.value == .number) {
-            if (!(e.value.number >= 0 and e.value.number <= 10_000) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: dac_limit_mv {d} is not a whole number from 0 to 10000 mV", .{ e.line, e.value.number });
-            c.dac_limit_mv = @intFromFloat(e.value.number);
-        } else return diag.fail("line {d}: unknown [ced1401] key '{s}' or wrong type", .{ e.line, k });
+            if (!(e.value.number >= 0 and e.value.number <= 10_000) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: [ced1401]: dac_limit_mv = {d} is not a whole number from 0 to 10000 mV", .{ e.line, e.value.number });
+            if (parts.output) c.dac_limit_mv = @intFromFloat(e.value.number);
+        } else {
+            var buf: [400]u8 = undefined;
+            return diag.fail("{s}", .{config_report.keyMistake(&buf, "[ced1401]", e, &table_keys)});
+        }
     }
     // The fetches must come several times in the life of the buffer, or one late fetch is
     // an overrun.
@@ -228,22 +323,25 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
         const ch = &c.channels[e.index];
         const k = e.key;
         if (is(k, "input") and e.value == .number) {
-            if (!(e.value.number >= 0 and e.value.number <= max_input) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: input {d} is not an ADC port from 0 to {d}", .{ e.line, e.value.number, max_input });
+            if (!(e.value.number >= 0 and e.value.number <= max_input) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: [[ced1401.channel]]: input = {d} is not an ADC port from 0 to {d}", .{ e.line, e.value.number, max_input });
             ch.input = @intFromFloat(e.value.number);
             has_input[e.index] = true;
         } else if (is(k, "name") and e.value == .string) {
-            if (e.value.string.len == 0 or !ch.name.set(e.value.string)) return diag.fail("line {d}: name is empty or longer than {d} bytes", .{ e.line, max_name });
+            if (e.value.string.len == 0 or !ch.name.set(e.value.string)) return diag.fail("line {d}: [[ced1401.channel]]: name is empty or longer than {d} bytes", .{ e.line, max_name });
         } else if (is(k, "signal") and e.value == .string) {
-            if (!ch.signal.set(e.value.string)) return diag.fail("line {d}: signal is longer than {d} bytes", .{ e.line, max_signal });
+            if (!ch.signal.set(e.value.string)) return diag.fail("line {d}: [[ced1401.channel]]: signal is longer than {d} bytes", .{ e.line, max_signal });
         } else if (is(k, "units") and e.value == .string) {
-            if (!ch.units.set(e.value.string)) return diag.fail("line {d}: units is longer than {d} bytes", .{ e.line, max_units });
+            if (!ch.units.set(e.value.string)) return diag.fail("line {d}: [[ced1401.channel]]: units is longer than {d} bytes", .{ e.line, max_units });
         } else if (is(k, "per_volt") and e.value == .number) {
-            if (!std.math.isFinite(e.value.number) or e.value.number == 0) return diag.fail("line {d}: per_volt {d} is not a number other than 0", .{ e.line, e.value.number });
+            if (!std.math.isFinite(e.value.number) or e.value.number == 0) return diag.fail("line {d}: [[ced1401.channel]]: per_volt = {d} is not a number other than 0", .{ e.line, e.value.number });
             ch.per_volt = e.value.number;
         } else if (is(k, "scale") and e.value == .number) {
-            if (!std.math.isFinite(e.value.number) or e.value.number <= 0) return diag.fail("line {d}: scale {d} is not above 0", .{ e.line, e.value.number });
+            if (!std.math.isFinite(e.value.number) or e.value.number <= 0) return diag.fail("line {d}: [[ced1401.channel]]: scale = {d} is not above 0", .{ e.line, e.value.number });
             ch.scale = e.value.number;
-        } else return diag.fail("line {d}: unknown [[ced1401.channel]] key '{s}' or wrong type", .{ e.line, k });
+        } else {
+            var buf: [400]u8 = undefined;
+            return diag.fail("{s}", .{config_report.keyMistake(&buf, "[[ced1401.channel]]", e, &channel_keys)});
+        }
     }
     c.num_channels = n;
     if (n == 0) c.setPlainChannels(1);
@@ -256,7 +354,11 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
             if (std.mem.eql(u8, other.name.get(), ch.name.get())) return diag.fail("two channels are named \"{s}\"", .{ch.name.get()});
         }
     }
-    try readPulse(doc, &c, diag);
+    if (parts.output) {
+        diag.part = .pulse;
+        try readPulse(doc, &c, diag);
+        diag.part = .acquisition;
+    }
     return c;
 }
 
@@ -274,27 +376,30 @@ fn readPulse(doc: toml.Document, c: *Config, diag: *Diagnostics) error{BadCedCon
         const k = e.key;
         const num: f64 = if (e.value == .number) e.value.number else std.math.nan(f64);
         if (is(k, "amplitude_mv") and e.value == .number) {
-            if (!(@abs(num) > 0 and @abs(num) <= 200)) return diag.fail("line {d}: amplitude_mv {d} is not a step of up to 200 mV, either sign", .{ e.line, num });
+            if (!(@abs(num) > 0 and @abs(num) <= 200)) return diag.fail("line {d}: [ced1401.test_pulse]: amplitude_mv = {d} is not a step of up to 200 mV, either sign", .{ e.line, num });
             p.amplitude_mv = num;
         } else if (is(k, "period_ms") and e.value == .number) {
-            if (!(num >= 1 and num <= 1000)) return diag.fail("line {d}: period_ms {d} is not from 1 to 1000 ms", .{ e.line, num });
+            if (!(num >= 1 and num <= 1000)) return diag.fail("line {d}: [ced1401.test_pulse]: period_ms = {d} is not from 1 to 1000 ms", .{ e.line, num });
             p.period_ms = num;
         } else if (is(k, "dac") and e.value == .number) {
-            if (num != 0) return diag.fail("line {d}: dac {d}: only DAC 0 can be driven", .{ e.line, num });
+            if (num != 0) return diag.fail("line {d}: [ced1401.test_pulse]: dac = {d}: only DAC 0 can be driven", .{ e.line, num });
         } else if (is(k, "command_mv_per_v") and e.value == .number) {
-            if (!(num > 0 and num <= 10_000)) return diag.fail("line {d}: command_mv_per_v {d} is not above 0", .{ e.line, num });
+            if (!(num > 0 and num <= 10_000)) return diag.fail("line {d}: [ced1401.test_pulse]: command_mv_per_v = {d} is not above 0", .{ e.line, num });
             p.command_mv_per_v = num;
         } else if (is(k, "current") and e.value == .string) {
-            if (!p.current.set(e.value.string)) return diag.fail("line {d}: current is too long for a channel's name", .{e.line});
+            if (!p.current.set(e.value.string)) return diag.fail("line {d}: [ced1401.test_pulse]: current is too long for a channel's name", .{e.line});
         } else if (is(k, "command") and e.value == .string) {
-            if (!p.command.set(e.value.string)) return diag.fail("line {d}: command is too long for a channel's name", .{e.line});
+            if (!p.command.set(e.value.string)) return diag.fail("line {d}: [ced1401.test_pulse]: command is too long for a channel's name", .{e.line});
         } else if (is(k, "average") and e.value == .number) {
-            if (!(num >= 1 and num <= 1000) or num != @floor(num)) return diag.fail("line {d}: average {d} is not a whole number of pulses from 1 to 1000", .{ e.line, num });
+            if (!(num >= 1 and num <= 1000) or num != @floor(num)) return diag.fail("line {d}: [ced1401.test_pulse]: average = {d} is not a whole number of pulses from 1 to 1000", .{ e.line, num });
             p.average = @intFromFloat(num);
         } else if (is(k, "edge_offset") and e.value == .number) {
-            if (!(@abs(num) <= 8)) return diag.fail("line {d}: edge_offset {d} is not within 8 samples", .{ e.line, num });
+            if (!(@abs(num) <= 8)) return diag.fail("line {d}: [ced1401.test_pulse]: edge_offset = {d} is not within 8 samples", .{ e.line, num });
             p.edge_offset = num;
-        } else return diag.fail("line {d}: unknown [ced1401.test_pulse] key '{s}' or wrong type", .{ e.line, k });
+        } else {
+            var buf: [400]u8 = undefined;
+            return diag.fail("{s}", .{config_report.keyMistake(&buf, "[ced1401.test_pulse]", e, &pulse_keys)});
+        }
     }
     if (!present) return;
     if (p.command_mv_per_v == 0) return diag.fail("[ced1401.test_pulse] has no command_mv_per_v (mV at the cell per volt at the DAC)", .{});
@@ -305,12 +410,31 @@ fn readPulse(doc: toml.Document, c: *Config, diag: *Diagnostics) error{BadCedCon
         if (std.mem.eql(u8, ch.name.get(), p.current.get())) cur = ch;
         if (std.mem.eql(u8, ch.name.get(), p.command.get())) cmd = ch;
     }
-    const current = cur orelse return diag.fail("[ced1401.test_pulse] current = \"{s}\" is not the name of a channel", .{p.current.get()});
-    if (cmd == null) return diag.fail("[ced1401.test_pulse] command = \"{s}\" is not the name of a channel", .{p.command.get()});
+    // The channels' names, for what may have been meant (said, not used).
+    var names_buf: [ced1401.max_channels][]const u8 = undefined;
+    for (c.channelSlice(), 0..) |*ch, i| names_buf[i] = ch.name.get();
+    const names = names_buf[0..c.num_channels];
+    var hint_buf: [300]u8 = undefined;
+    var hint: std.Io.Writer = .fixed(&hint_buf);
+    var line_buf: [24]u8 = undefined;
+    const current = cur orelse {
+        config_report.suggest(&hint, p.current.get(), names, '"');
+        return diag.fail("{s}[ced1401.test_pulse]: current = \"{s}\" is not the name of a channel{s}", .{ lineOf(&line_buf, doc, "current"), p.current.get(), hint.buffered() });
+    };
+    if (cmd == null) {
+        config_report.suggest(&hint, p.command.get(), names, '"');
+        return diag.fail("{s}[ced1401.test_pulse]: command = \"{s}\" is not the name of a channel{s}", .{ lineOf(&line_buf, doc, "command"), p.command.get(), hint.buffered() });
+    }
     if (cmd.? == current) return diag.fail("[ced1401.test_pulse] current and command are one channel", .{});
     if (paPerVolt(current) == null) return diag.fail("channel \"{s}\" carries the test pulse's current: it needs units \"pA\" or \"nA\" and per_volt", .{current.name.get()});
     if (@abs(p.dacMv()) > @as(f64, @floatFromInt(c.dac_limit_mv))) return diag.fail("the test pulse needs {d:.1} mV at the DAC, and dac_limit_mv in [ced1401] is {d}", .{ @abs(p.dacMv()), c.dac_limit_mv });
     c.test_pulse = p;
+}
+
+/// "line N: " for a key of the test pulse's table, or "" if the key is not written.
+fn lineOf(buf: []u8, doc: toml.Document, key: []const u8) []const u8 {
+    const e = doc.entry(pulse_table, 0, key) orelse return "";
+    return std.fmt.bufPrint(buf, "line {d}: ", .{e.line}) catch "";
 }
 
 /// pA for one volt of channel `ch`, if its units are a current's.
@@ -404,23 +528,23 @@ test "what is wrong in a [ced1401] table is said, with its line" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_]struct { text: []const u8, says: []const u8 }{
-        .{ .text = "[ced1401]\nsample_rate = 0\n", .says = "line 2: sample_rate 0 is not" },
-        .{ .text = "[ced1401]\nclock = \"E\"\n", .says = "line 2: clock \"E\" is not" },
-        .{ .text = "[ced1401]\nclock = 4\n", .says = "line 2: unknown [ced1401] key 'clock' or wrong type" },
-        .{ .text = "[ced1401]\nrate = 4\n", .says = "line 2: unknown [ced1401] key 'rate'" },
-        .{ .text = "[ced1401]\nbuffer_s = 0.1\n", .says = "line 2: buffer_s 0.1 is not" },
-        .{ .text = "[ced1401]\npoll_ms = 0\n", .says = "line 2: poll_ms 0 is not" },
+        .{ .text = "[ced1401]\nsample_rate = 0\n", .says = "line 2: [ced1401]: sample_rate = 0 is not from 1 to 1000000 Hz" },
+        .{ .text = "[ced1401]\nclock = \"E\"\n", .says = "line 2: [ced1401]: clock = \"E\" is not \"C\" (1 MHz)" },
+        .{ .text = "[ced1401]\nclock = 4\n", .says = "line 2: [ced1401]: clock = 4: clock takes a text in quotes, and this is a number" },
+        .{ .text = "[ced1401]\nrate = 4\n", .says = "line 2: [ced1401] has no key 'rate' (it is given 4); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv'" },
+        .{ .text = "[ced1401]\nbuffer_s = 0.1\n", .says = "line 2: [ced1401]: buffer_s = 0.1 is not" },
+        .{ .text = "[ced1401]\npoll_ms = 0\n", .says = "line 2: [ced1401]: poll_ms = 0 is not" },
         .{ .text = "[ced1401]\npoll_ms = 500\nbuffer_s = 1\n", .says = "poll_ms 500 is more than a quarter of buffer_s 1" },
         .{ .text = "[[ced1401.channel]]\nname = \"a\"\n", .says = "number 1 has no input" },
-        .{ .text = "[[ced1401.channel]]\ninput = 32\n", .says = "line 2: input 32 is not an ADC port" },
-        .{ .text = "[[ced1401.channel]]\ninput = 1.5\n", .says = "line 2: input 1.5 is not an ADC port" },
+        .{ .text = "[[ced1401.channel]]\ninput = 32\n", .says = "line 2: [[ced1401.channel]]: input = 32 is not an ADC port from 0 to 31" },
+        .{ .text = "[[ced1401.channel]]\ninput = 1.5\n", .says = "line 2: [[ced1401.channel]]: input = 1.5 is not an ADC port" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\nunits = \"pA\"\n", .says = "channel \"ADC1\": units and per_volt go together" },
-        .{ .text = "[[ced1401.channel]]\ninput = 1\nper_volt = 0\n", .says = "line 3: per_volt 0 is not" },
+        .{ .text = "[[ced1401.channel]]\ninput = 1\nper_volt = 0\n", .says = "line 3: [[ced1401.channel]]: per_volt = 0 is not" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\n[[ced1401.channel]]\ninput = 1\nname = \"b\"\n", .says = "ADC input 1 is in two" },
         .{ .text = "[[ced1401.channel]]\ninput = 1\nname = \"x\"\n[[ced1401.channel]]\ninput = 2\nname = \"x\"\n", .says = "two channels are named \"x\"" },
-        .{ .text = "[[ced1401.channel]]\ninput = 1\nscale = 0\n", .says = "line 3: scale 0 is not above 0" },
-        .{ .text = "[[ced1401.channel]]\ninput = 1\ngain = 2\n", .says = "line 3: unknown [[ced1401.channel]] key 'gain'" },
-        .{ .text = "[[ced1401.channel]]\ninput = 1\nname = \"a name that is much too long for a label\"\n", .says = "line 3: name is empty or longer" },
+        .{ .text = "[[ced1401.channel]]\ninput = 1\nscale = 0\n", .says = "line 3: [[ced1401.channel]]: scale = 0 is not above 0" },
+        .{ .text = "[[ced1401.channel]]\ninput = 1\ngain = 2\n", .says = "line 3: [[ced1401.channel]] has no key 'gain' (it is given 2); it can be: 'input', 'name', 'signal', 'units', 'per_volt', 'scale'" },
+        .{ .text = "[[ced1401.channel]]\ninput = 1\nname = \"a name that is much too long for a label\"\n", .says = "line 3: [[ced1401.channel]]: name is empty or longer" },
     };
     for (cases) |case| {
         var diag: Diagnostics = .{};
@@ -480,11 +604,11 @@ test "the test pulse's table: read, and refused when it cannot be right" {
         .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "amplitude_mv = -7\n", .says = "needs 350.0 mV at the DAC" },
         .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "dac = 1\n", .says = "only DAC 0 can be driven" },
         .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncurrent = \"Im1\"\ncommand = \"Vcmd1\"\n", .says = "has no command_mv_per_v" },
-        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im2\"\ncommand = \"Vcmd1\"\n", .says = "current = \"Im2\" is not the name of a channel" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im2\"\ncommand = \"Vcmd1\"\n", .says = "[ced1401.test_pulse]: current = \"Im2\" is not the name of a channel (did you mean \"Im1\"?); it can be: \"Im1\", \"Vcmd1\"" },
         .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Vcmd1\"\ncommand = \"Im1\"\n", .says = "needs units \"pA\" or \"nA\"" },
         .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im1\"\ncommand = \"Im1\"\n", .says = "are one channel" },
-        .{ .text = "[ced1401]\ndac_limit_mv = -1\n", .says = "dac_limit_mv -1 is not" },
-        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "volts = 3\n", .says = "unknown [ced1401.test_pulse] key 'volts'" },
+        .{ .text = "[ced1401]\ndac_limit_mv = -1\n", .says = "[ced1401]: dac_limit_mv = -1 is not a whole number from 0 to 10000 mV" },
+        .{ .text = "[ced1401]\ndac_limit_mv = 300\n" ++ channels ++ pulse ++ "volts = 3\n", .says = "[ced1401.test_pulse] has no key 'volts' (it is given 3); it can be: 'amplitude_mv', 'period_ms', 'dac', 'command_mv_per_v', 'current', 'command', 'average', 'edge_offset'" },
     };
     for (cases) |case| {
         var d: Diagnostics = .{};
@@ -504,7 +628,48 @@ test "source at the top level: the 1401, the board, or absent; anything else is 
     try testing.expectEqual(true, (try parsed(arena, "source = \"ced1401\"\n", &diag)).source_is_1401.?);
     try testing.expectEqual(false, (try parsed(arena, "source = \"board\"\n", &diag)).source_is_1401.?);
     try testing.expect((try parsed(arena, "[ced1401]\nsample_rate = 1000\n", &diag)).source_is_1401 == null);
-    try testing.expectError(error.BadCedConfig, parsed(arena, "source = \"scope\"\n", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.message(), "source is not \"board\" or \"ced1401\"") != null);
+    try testing.expectError(error.BadCedConfig, parsed(arena, "source = \"ced1402\"\n", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "line 1: source = \"ced1402\" is not a source (did you mean \"ced1401\"?); it can be: \"board\", \"ced1401\"") != null);
     try testing.expectError(error.BadCedConfig, parsed(arena, "source = 3\n", &diag));
+}
+
+test "readLenient: a mistake never enables an output, and the tables with one are not half used" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const channels = "[[ced1401.channel]]\ninput = 0\nname = \"Im1\"\nunits = \"pA\"\nper_volt = 2000\n[[ced1401.channel]]\ninput = 1\nname = \"Vcmd1\"\n";
+    const pulse = "[ced1401.test_pulse]\ncommand_mv_per_v = 20\ncurrent = \"Im1\"\ncommand = \"Vcmd1\"\n";
+    // Nothing wrong: nothing said, and the same as `read`.
+    var report: config_report.Report = .{};
+    var diag: Diagnostics = .{};
+    const good = try toml.parse(arena, "[ced1401]\ndac_limit_mv = 300\nsample_rate = 5000\n" ++ channels ++ pulse, null);
+    const c = readLenient(good, &report);
+    try testing.expectEqual(0, report.count);
+    try testing.expect(c.test_pulse != null and c.dac_limit_mv == 300 and c.sample_rate == 5000);
+    try testing.expectEqual((try read(good, &diag)).num_channels, c.num_channels);
+    // The limit misspelt: not 300, and not the rate of the same table either.
+    const limit = readLenient(try toml.parse(arena, "[ced1401]\ndac_limit = 300\nsample_rate = 5000\n" ++ channels ++ pulse, null), &report);
+    try testing.expectEqual(1, report.count);
+    try testing.expect(std.mem.indexOf(u8, report.first(), "line 2: [ced1401] has no key 'dac_limit' (it is given 300) (did you mean 'dac_limit_mv'?)") != null);
+    try testing.expect(std.mem.endsWith(u8, report.first(), no_output));
+    try testing.expect(limit.test_pulse == null and limit.dac_limit_mv == 0 and limit.sample_rate == 10_000 and limit.num_channels == 1);
+    try testing.expectEqualStrings("ADC0", limit.channels[0].name.get());
+    // The pulse's table: the channels and the limit's table are right, and still no
+    // output: the limit goes to 0 with the pulse.
+    report = .{};
+    const p = readLenient(try toml.parse(arena, "[ced1401]\ndac_limit_mv = 300\nsample_rate = 5000\n" ++ channels ++ pulse ++ "averag = 10\n", null), &report);
+    try testing.expectEqual(1, report.count);
+    try testing.expect(std.mem.indexOf(u8, report.first(), "[ced1401.test_pulse] has no key 'averag' (it is given 10) (did you mean 'average'?)") != null);
+    try testing.expect(std.mem.indexOf(u8, report.first(), no_output) != null);
+    try testing.expect(p.test_pulse == null and p.dac_limit_mv == 0 and p.sample_rate == 5000 and p.num_channels == 2);
+    // The source that is nearly "ced1401" is not the 1401.
+    report = .{};
+    const s = readLenient(try toml.parse(arena, "source = \"CED1401\"\n", null), &report);
+    try testing.expectEqual(1, report.count);
+    try testing.expect(s.source_is_1401 == null);
+    try testing.expect(std.mem.indexOf(u8, report.first(), "source = \"CED1401\" is not a source (did you mean \"ced1401\"?)") != null);
+    // A right source with a wrong table keeps the source: the 1401, with no output.
+    report = .{};
+    const kept = readLenient(try toml.parse(arena, "source = \"ced1401\"\n[ced1401]\nclock = \"X\"\ndac_limit_mv = 300\n", null), &report);
+    try testing.expect(kept.source_is_1401.? and kept.dac_limit_mv == 0 and kept.test_pulse == null);
 }

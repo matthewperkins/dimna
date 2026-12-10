@@ -533,7 +533,8 @@ fn cedConfig(init: std.process.Init, args: Args) !dimna.ced_config.Config {
     };
     var toml_diag: dimna.toml.Diagnostics = .{};
     const doc = dimna.toml.parse(arena, text, &toml_diag) catch |e| {
-        log.err("--config: {s}, line {d}: {t}", .{ path, toml_diag.line, e });
+        if (e == error.OutOfMemory) return e;
+        log.err("--config: {s}: line {d} cannot be read: {s}. The line is: {s}", .{ path, toml_diag.line, toml_diag.what(), toml_diag.text() });
         return error.BadArgs;
     };
     var diag: dimna.ced_config.Diagnostics = .{};

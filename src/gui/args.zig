@@ -360,10 +360,9 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.record_dir = e.value.string;
         } else if (std.mem.eql(u8, e.key, "control") and e.value == .boolean) {
             a.control = e.value.boolean;
-        } else if (std.mem.eql(u8, e.key, "source") and e.value == .string) {
-            // "ced1401" or "board"; anything else is refused with the [ced1401] tables
-            // (ced_config.zig). The command line's --source and --sim go over it.
-            if (std.mem.eql(u8, e.value.string, "ced1401")) a.source = .ced1401;
+        } else if (std.mem.eql(u8, e.key, "source")) {
+            // Which hardware: read with the [ced1401] tables (`parseArgs`), where a
+            // name that is not one is never taken for the one it resembles.
         } else if (std.mem.eql(u8, e.key, "mode")) {
             // Read with the panels.
         } else if (std.mem.eql(u8, e.key, "trace_reach") and e.value == .number and e.value.number >= 0.5 and e.value.number <= 64) {
@@ -424,11 +423,11 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             board_diag.message(), a.settings.sample_rate, a.settings.lower_bandwidth, a.settings.upper_bandwidth,
         });
     };
-    var ced_diag: dimna.ced_config.Diagnostics = .{};
-    a.ced = dimna.ced_config.read(doc, &ced_diag) catch {
-        log.err("config: {s}", .{ced_diag.message()});
-        return error.BadArgs;
-    };
+    // The 1401: a mistake in its tables enables no output, and one in `source` chooses
+    // nothing (ced_config.zig, `readLenient`). The command line's --source and --sim go
+    // over the config's `source`.
+    a.ced = dimna.ced_config.readLenient(doc, &report_mod.report);
+    if (a.ced.source_is_1401 orelse false) a.source = .ced1401;
     var probe_diag: dimna.probe.Diagnostics = .{};
     a.probes = dimna.probe.read(doc, &probe_diag) catch blk: {
         report_mod.report.warn("{s}" ++ report_mod.then ++ "The [[probe]] tables are not used at all: a recording will not say which channels belong together", .{probe_diag.message()});
@@ -923,4 +922,116 @@ test "what is wrong in the config is said with its line, key and value, and what
         \\sample_rate = 20000
     , null));
     try std.testing.expectEqual(0, report_mod.report.count);
+}
+
+test "a mistake in the 1401's part of the config: no output is enabled, the hardware is not guessed, and dimna starts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const good =
+        \\source = "ced1401"
+        \\[ced1401]
+        \\sample_rate = 20000
+        \\dac_limit_mv = 300
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+        \\units = "mV"
+        \\per_volt = 20
+        \\[ced1401.test_pulse]
+        \\amplitude_mv = 5
+        \\command_mv_per_v = 20
+        \\current = "Im1"
+        \\command = "Vcmd1"
+        \\
+    ;
+    // As written: the 1401, two channels, the pulse within its limit.
+    report_mod.report = .{};
+    const whole = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena, good, null));
+    try std.testing.expectEqual(0, report_mod.report.count);
+    try std.testing.expect(whole.source == .ced1401 and whole.ced.test_pulse != null and whole.ced.dac_limit_mv == 300 and whole.ced.num_channels == 2);
+
+    const no_output = "NO OUTPUT IS ENABLED: no test pulse, and DAC 0 is not driven (its limit is 0)";
+    const tables_unused = ". With a 1401: none of the [ced1401] tables is used (one channel, ADC0, in volts, at 10000 Hz), and " ++ no_output;
+    const pulse_unused = ". With a 1401: " ++ no_output ++ "; nothing in this table is guessed. The channels and the rate are as the config has them";
+    const Edit = struct { from: []const u8, to: []const u8, says: []const u8, channels: usize, is_1401: bool = true };
+    const cases = [_]Edit{
+        // [ced1401]: a misspelt limit is not the limit.
+        .{
+            .from = "dac_limit_mv = 300",
+            .to = "dac_limt_mv = 300",
+            .says = "line 4: [ced1401] has no key 'dac_limt_mv' (it is given 300) (did you mean 'dac_limit_mv'?); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv'" ++ tables_unused,
+            .channels = 1,
+        },
+        .{ .from = "sample_rate = 20000", .to = "sample_rate = \"20000\"", .says = "line 3: [ced1401]: sample_rate = \"20000\": sample_rate takes a number, and this is a text in quotes" ++ tables_unused, .channels = 1 },
+        .{ .from = "dac_limit_mv = 300", .to = "dac_limit_mv = 30000", .says = "line 4: [ced1401]: dac_limit_mv = 30000 is not a whole number from 0 to 10000 mV" ++ tables_unused, .channels = 1 },
+        // [[ced1401.channel]].
+        .{
+            .from = "per_volt = 2000",
+            .to = "per_vlt = 2000",
+            .says = "line 9: [[ced1401.channel]] has no key 'per_vlt' (it is given 2000) (did you mean 'per_volt'?); it can be: 'input', 'name', 'signal', 'units', 'per_volt', 'scale'" ++ tables_unused,
+            .channels = 1,
+        },
+        .{ .from = "input = 1", .to = "input = 40", .says = "line 11: [[ced1401.channel]]: input = 40 is not an ADC port from 0 to 31" ++ tables_unused, .channels = 1 },
+        // [ced1401.test_pulse]: the channels stay, the output does not.
+        .{
+            .from = "amplitude_mv = 5",
+            .to = "amplitude = 5",
+            .says = "line 16: [ced1401.test_pulse] has no key 'amplitude' (it is given 5) (did you mean 'amplitude_mv'?); it can be: 'amplitude_mv', 'period_ms', 'dac', 'command_mv_per_v', 'current', 'command', 'average', 'edge_offset'" ++ pulse_unused,
+            .channels = 2,
+        },
+        .{ .from = "amplitude_mv = 5", .to = "amplitude_mv = \"5\"", .says = "line 16: [ced1401.test_pulse]: amplitude_mv = \"5\": amplitude_mv takes a number, and this is a text in quotes" ++ pulse_unused, .channels = 2 },
+        .{ .from = "amplitude_mv = 5", .to = "amplitude_mv = 500", .says = "line 16: [ced1401.test_pulse]: amplitude_mv = 500 is not a step of up to 200 mV, either sign" ++ pulse_unused, .channels = 2 },
+        .{ .from = "current = \"Im1\"", .to = "current = \"Im\"", .says = "line 18: [ced1401.test_pulse]: current = \"Im\" is not the name of a channel (did you mean \"Im1\"?); it can be: \"Im1\", \"Vcmd1\"" ++ pulse_unused, .channels = 2 },
+        .{ .from = "amplitude_mv = 5", .to = "amplitude_mv = 7", .says = "the test pulse needs 350.0 mV at the DAC, and dac_limit_mv in [ced1401] is 300" ++ pulse_unused, .channels = 2 },
+        // The source: the name it resembles is said and not taken.
+        .{
+            .from = "source = \"ced1401\"",
+            .to = "source = \"ced1402\"",
+            .says = "line 1: source = \"ced1402\" is not a source (did you mean \"ced1401\"?); it can be: \"board\", \"ced1401\". Not acted on: which hardware is used is never guessed. The key is not in force: dimna acquires from the board, as if the line were not there, unless --source says otherwise",
+            .channels = 2,
+            .is_1401 = false,
+        },
+        .{
+            .from = "source = \"ced1401\"",
+            .to = "source = 1401",
+            .says = "line 1: source = 1401 is not a source; it can be: \"board\", \"ced1401\". Not acted on: which hardware is used is never guessed. The key is not in force: dimna acquires from the board, as if the line were not there, unless --source says otherwise",
+            .channels = 2,
+            .is_1401 = false,
+        },
+    };
+    for (cases) |c| {
+        const text = try std.mem.replaceOwned(u8, arena, good, c.from, c.to);
+        try std.testing.expect(!std.mem.eql(u8, text, good));
+        report_mod.report = .{};
+        const a = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena, text, null));
+        std.testing.expectEqual(1, report_mod.report.count) catch |e| {
+            std.debug.print("for: {s}\nfirst: {s}\n", .{ c.to, report_mod.report.first() });
+            return e;
+        };
+        try std.testing.expectEqualStrings(c.says, report_mod.report.first());
+        try std.testing.expectEqual(c.is_1401, a.source == .ced1401);
+        try std.testing.expectEqual(c.channels, a.ced.num_channels);
+        // Never an output, except where the mistake is in `source` alone (the tables are
+        // as written, and the 1401 is not what is acquired from).
+        if (c.is_1401) {
+            try std.testing.expectEqual(0, a.ced.dac_limit_mv);
+            try std.testing.expect(a.ced.test_pulse == null);
+        }
+        // The same with the 1401 asked for on the command line.
+        const asked = try parseArgs(&.{ "dimna", "--sim", "ced" }, try dimna.toml.parse(arena, text, null));
+        try std.testing.expect(asked.source == .ced1401);
+        if (c.is_1401) try std.testing.expect(asked.ced.dac_limit_mv == 0 and asked.ced.test_pulse == null);
+    }
+    // Two mistakes, in the source and in the pulse: both said, neither guessed.
+    report_mod.report = .{};
+    const both = try std.mem.replaceOwned(u8, arena, try std.mem.replaceOwned(u8, arena, good, "\"ced1401\"", "\"ced1402\""), "amplitude_mv", "amplitud_mv");
+    const a = try parseArgs(&.{ "dimna", "--source", "ced1401" }, try dimna.toml.parse(arena, both, null));
+    try std.testing.expectEqual(2, report_mod.report.count);
+    try std.testing.expect(a.source == .ced1401 and a.ced.num_channels == 2 and a.ced.dac_limit_mv == 0 and a.ced.test_pulse == null);
 }

@@ -4643,3 +4643,15 @@ test "configNotice: the first mistake on one line, what is done about it on the 
     r.warn("and another", .{});
     try testing.expectEqualStrings("(+2 more on the terminal) The line is ignored: that setting is NOT in force", configNotice(&r).line2());
 }
+
+test "configNotice, the 1401: that no output is enabled is on the second line, whole" {
+    const report_mod = dimna.config_report;
+    var ced: report_mod.Report = .{ .path = "config.toml" };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const c = dimna.ced_config.readLenient(try dimna.toml.parse(arena_state.allocator(), "[ced1401]\ndac_limt_mv = 300\n", null), &ced);
+    try testing.expectEqual(0, c.dac_limit_mv);
+    const n = configNotice(&ced);
+    try testing.expectEqualStrings("config.toml: line 2: [ced1401] has no key 'dac_limt_mv' (it is given 300) (did you mean 'dac_limit_mv'?); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv'", n.line1());
+    try testing.expectEqualStrings("With a 1401: none of the [ced1401] tables is used (one channel, ADC0, in volts, at 10000 Hz), and NO OUTPUT IS ENABLED: no test pulse, and DAC 0 is not driven (its limit is 0)", n.line2());
+}
