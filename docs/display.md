@@ -71,7 +71,37 @@ this run (a `trigger_channel`, or a row in `hide`, `raw_rows`, `car_ref` or
 or a mistake (a source that is no such name, a rect outside the display). Then none of
 the config's panels are shown: dimna starts with its default layout, one panel per
 headstage, and says which table and why in a warning on the terminal (and in the log)
-and in a notice over the display for the first seconds. Each panel is
+and in a notice over the display for the first seconds.
+
+**Mistakes in the config.** None of them stops dimna, and none is passed over in
+silence. Each is a warning on the terminal (and in the log) that begins with the file
+and the line, and names the table, the key and the value as it is written; the first is
+also shown over the display for 20 seconds, with how many more there are. For a name
+that is not one of a known set (a key of a table, a table, a source, a mode) the warning
+gives the nearest one, and all of them when they are few:
+
+    config.toml: line 7: [[panel]] table 1 has no key 'scael' (it is given 400) (did you mean 'scale'?)
+    The line is ignored: that setting is NOT in force
+
+The suggestion is words only: a misspelt key is never read as the key it resembles.
+What dimna does about each kind:
+
+- a key that there is no such thing as, or a value of the wrong kind (`scale = "400"`),
+  outside the tables or in `[[panel]]`, `[ttl]`, `[notes]`: that line is ignored;
+- a number out of its range in `[[panel]]` (`span_s = 300`): the nearest that is in
+  range is used, and the warning says so;
+- a table that there is no such thing as (`[[panels]]`): everything in it is ignored;
+- a `[[panel]]` that cannot be made (a `source` or `mode` that is no such name, a `rect`
+  outside the display): none of the config's panels are shown, as above;
+- a mistake in `[board]` or `[[probe]]`: that table is not used at all (not the part of
+  it before the mistake), and the board runs with dimna's defaults;
+- a line that cannot be read at all (a text or a list or a table's name that is not
+  closed, a text without its quotes, a `[table]` that is there twice, a key set twice
+  in one table): the warning says what is wrong with the line and shows it, and **the
+  whole file is not used**: dimna starts with its defaults, as if there were no config.
+  What the rest of the file means cannot be known when one line of it cannot be read.
+
+Each panel is
 titled with what it shows (`A1`; `A` when the port has one headstage; `all`, `AUX`, `ADC`,
 `TTL`; not the config's `name`), its time base and its scale per row, and its rows are
 numbered as on the headstage. The bottom right corner shows the latency and frame rate of
