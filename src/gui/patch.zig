@@ -443,6 +443,8 @@ pub const Patch = struct {
     /// A script may set the amplifier: it is the imitated one, or the run is the rig's
     /// check (main.zig).
     amp_script_ok: bool = false,
+    /// A script's set went otherwise than asked: it sets nothing more.
+    amp_script_stopped: bool = false,
     /// The value stepped or typed to, not yet sent. One at a time.
     amp_pending: ?mc.Setting = null,
     amp_typing: bool = false,
@@ -665,14 +667,23 @@ pub const Patch = struct {
     /// presses would. Only with the imitated amplifier, unless the run was started for
     /// the rig's check (DIMNA_RIG_CHECK_MULTICLAMP_SET=1; main.zig).
     pub fn ampScript(self: *Patch, what: mc.Setting) void {
+        if (self.amp_script_stopped) {
+            log.warn("script: a set before did not go as asked, so this one is not sent", .{});
+            return self.ampSay(true, "the script's sets stopped after one that did not go as asked: nothing was sent", .{});
+        }
         if (!self.amp_script_ok) {
-            log.err("a script may set the amplifier only when it is the imitated one (DIMNA_TEST_MULTICLAMP=fake): nothing was sent", .{});
+            log.warn("a script may set the amplifier only when it is the imitated one (DIMNA_TEST_MULTICLAMP=fake): nothing was sent", .{});
             return self.ampSay(true, "a script may not set a real amplifier: nothing was sent", .{});
         }
         self.ampPend(what);
-        if (self.amp_pending == null) return;
-        self.ampApply();
+        if (self.amp_pending != null) self.ampApply();
         log.info("script: amplifier: {s}", .{self.amp_message_buf[0..self.amp_message_len]});
+        // A step refused, failed or read back otherwise: the script sets nothing more,
+        // so that nothing is sent after something unexpected.
+        if (self.amp_message_bad) {
+            self.amp_script_stopped = true;
+            log.warn("script: that set did not go as asked, so the script's later sets of the amplifier are refused", .{});
+        }
     }
 
     /// The holding's value is typed: click on it.
@@ -7050,6 +7061,35 @@ test "the Amplifier section sets: a step is pending as 'was, will be', Apply or 
     try testing.expectEqual(6, amp.fake.sets);
     // Every command that was not a question was one of those pressed for.
     try testing.expectEqual(6, amp.fake.not_questions);
+}
+
+test "a script's sets of the amplifier: none with a real one unless for the rig's check; after one that reads back otherwise, none more" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setView(.sealing);
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    // Not the imitated amplifier, nor the rig's check: nothing.
+    p.amp_script_ok = false;
+    p.ampScript(.{ .primary_gain = 2 });
+    try testing.expectEqual(0, amp.fake.sets);
+    p.amp_script_ok = true;
+    p.ampScript(.{ .primary_gain = 2 });
+    try testing.expectEqual(1, amp.fake.sets);
+    amp.step(p);
+    // Read back otherwise: said, and the script's later steps send nothing.
+    amp.fake.ignore_sets = true;
+    p.ampScript(.{ .primary_gain = 5 });
+    try testing.expectEqual(2, amp.fake.sets);
+    amp.fake.ignore_sets = false;
+    try testing.expect(p.amp_script_stopped);
+    p.ampScript(.{ .primary_gain = 1 });
+    p.ampScript(.{ .holding_mv = -10 });
+    try testing.expectEqual(2, amp.fake.sets);
+    try testing.expectEqual(2, amp.fake.not_questions);
 }
 
 test "the Amplifier section's sets: none in current clamp or with the amplifier silent; a read-back that differs is said, and nothing more is sent" {

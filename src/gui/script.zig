@@ -22,7 +22,9 @@
 //!   pulse=on, pulse=off             its test pulse buttons
 //!   amp=holding:-10, amp=gain:5, amp=filter:2000, amp=command:100
 //!                                   one of the amplifier's settings, as Apply in the
-//!                                   Amplifier section (the imitated amplifier only)
+//!                                   Amplifier section (the imitated amplifier only, or
+//!                                   with DIMNA_RIG_CHECK_MULTICLAMP_SET=1 for the rig's
+//!                                   check); after one that does not go as asked, none
 //!   protocol=run, protocol=stop     its Protocol section's Run and Stop
 //!   protocol=next                   the next protocol file of the folder
 //!   protocol=revert                 the chosen protocol's values as its file has them
