@@ -466,6 +466,7 @@ pub const Patch = struct {
         var msg: protocol.Message = .{};
         if (protocol.check(&e.request.p, self.rig(), &msg) == null) {
             self.proto_message = msg;
+            log.warn("protocol \"{s}\" ({s}): {s}. Nothing was asked of the 1401", .{ e.request.p.name(), e.request.path(), msg.get() });
             return;
         }
         self.proto_message = .{};
@@ -1389,7 +1390,7 @@ pub const Patch = struct {
         const room = (batch.vertices.len - batch.len) / 6;
         const rest = 2500 + 4 * width;
         const dims = @max(1, (begun + stride - 1) / stride);
-        const cols = std.math.clamp((room -| rest) / (2 * dims), 16, @min(1024, width));
+        const cols = std.math.clamp((room -| rest) / (2 * dims), 16, @min(512, width));
         var dim = traceColour(0);
         dim[3] = 70;
         var cdim = traceColour(1);

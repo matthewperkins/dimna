@@ -97,6 +97,36 @@ class Recording:
             row += n
         return out
 
+    def protocol_runs(self):
+        """The protocols a 1401 played during the recording: the [[ced1401.protocol_run]]
+        tables of meta.toml, one dict a run (docs/ced1401.md). [] if there were none, or
+        the recording was not closed (then events.tsv still has every line)."""
+        return list(self.meta.get("ced1401", {}).get("protocol_run", []))
+
+    def protocol_sweeps(self, run=0):
+        """The sweeps of protocol run `run` (an index into protocol_runs()) as
+        (sweeps, levels_mv, first_samples): `sweeps` is int16 [sweep, sample, channel],
+        each sweep from its first sample (the step begins pre_samples in) for
+        pre_samples + step_samples + post_samples samples; multiply by bit_volts for
+        the channels' units. Only sweeps that were played to their end and are whole
+        in the recording are returned (a run that was stopped leaves its last one out)."""
+        r = self.protocol_runs()[run]
+        n = r["pre_samples"] + r["step_samples"] + r["post_samples"]
+        numbers = self.sample_numbers()
+        out, levels, firsts = [], [], []
+        for k in range(r["sweeps_begun"]):
+            first = r["start_sample"] + k * r["interval_samples"]
+            if "end_sample" in r and first + n > r["end_sample"]:
+                continue
+            row = int(np.searchsorted(numbers, first))
+            if row + n > numbers.size or numbers[row] != first or numbers[row + n - 1] != first + n - 1:
+                continue
+            out.append(np.asarray(self.samples[row:row + n]))
+            levels.append(r["first_mv"] + (k % r["count"]) * r["step_mv"])
+            firsts.append(first)
+        sweeps = np.stack(out) if out else np.empty((0, n, self.num_channels), dtype=np.int16)
+        return sweeps, np.asarray(levels, dtype=np.float64), np.asarray(firsts, dtype=np.int64)
+
     def ttl_line(self, line):
         """(sample, level) at each change of TTL input `line` (1..8)."""
         bit = (self.ttl_word >> (line - 1)) & 1
