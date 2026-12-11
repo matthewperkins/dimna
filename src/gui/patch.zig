@@ -3,9 +3,10 @@
 //! patch-clamp work in dimna: sealing onto a cell.
 //!
 //! Left, three panels over one another:
-//!   - the current the pulse draws: the last `sweeps_shown` pulses, dim, and their mean,
-//!     bright, over one period that begins a quarter period before the step; the step is
-//!     washed as dimna washes a pulse; the levels before and during the step are marked;
+//!   - the current the pulse draws: the mean of the last `sweeps_shown` pulses, bright,
+//!     over the newest few of them, dim and the dimmer the older (how many: `overlay`),
+//!     over one period that begins a quarter period before the step; the step is washed
+//!     as dimna washes a pulse; the levels before and during the step are marked;
 //!   - the command, as the command channel reads it, in mV at the cell;
 //!   - the resistance of the last 90 s on a logarithmic scale, one point for every
 //!     measurement (every `average` pulses), with the notes as the panels draw notes.
@@ -30,6 +31,8 @@
 //!   - the keys p ([ ] - =), only while the pointer is over the Cell column, which then
 //!     has the blue bar that marks where keys go (as a panel has). While a note is typed
 //!     no key reaches here at all (`Notes.handle` takes them first; main.zig).
+//! How many pulses are overlaid (the third stepper; , and . with the others' focus) changes
+//! what is drawn and nothing else: no output, and no number.
 //!
 //! This file draws and keeps state; it sends nothing. What it wants done is taken from it
 //! each turn by main.zig: `takeRequest` (to the acquisition thread, which alone talks to
@@ -48,8 +51,32 @@ const log = std.log.scoped(.patch);
 
 pub const Stage = enum { bath, seal, whole_cell };
 
-/// Pulses overlaid in the current's panel.
+/// Pulses kept for the current's panel: their mean is the bright trace.
 pub const sweeps_shown = 16;
+/// How many of them can be drawn under the mean, the newest ones: what the overlay's
+/// stepper goes through. 0 is the mean alone.
+pub const overlay_choices = [_]usize{ 0, 1, 2, 4, 8, 16 };
+/// The newest overlaid pulse's alpha and the oldest's; those between fall from one to the
+/// other by the same ratio each, however many are overlaid.
+const overlay_alpha_newest = 90.0;
+const overlay_alpha_oldest = 6.0;
+
+/// How many pulses are overlaid when none has been chosen: a long step's pulses lie
+/// thicker over one another (each is as many columns of noise as a short one's), so
+/// fewer of them. 16 up to 20 ms, 8 up to 50 ms, 4 above.
+pub fn overlayDefault(duration_ms: f64) usize {
+    return if (duration_ms <= 20) 16 else if (duration_ms <= 50) 8 else 4;
+}
+
+/// The alpha of overlaid pulse `age` (0 the newest) of `count`: 90 for the newest, 6 for
+/// the oldest, the same ratio from each to the next (16 of them: 90, 75, 63, 52, 44 ...
+/// 9, 7, 6, which add up to 513 where 16 at the 70 they all had were 1120). One alone is
+/// the newest. No two of a count have the same alpha.
+pub fn overlayAlpha(age: usize, count: usize) u8 {
+    if (count < 2 or age == 0) return overlay_alpha_newest;
+    const f = @as(f64, @floatFromInt(@min(age, count - 1))) / @as(f64, @floatFromInt(count - 1));
+    return @intFromFloat(@round(overlay_alpha_newest * std.math.pow(f64, overlay_alpha_oldest / overlay_alpha_newest, f)));
+}
 /// The resistance strip's span.
 pub const history_s = 90.0;
 /// The step's durations the stepper offers, ms (those the 1401 can play at this rate).
@@ -94,6 +121,7 @@ pub const help_keys = [_][2][]const u8{
     .{ "p", "test pulse off / on                  } only with the pointer over" },
     .{ "[  ]", "amplitude down / up 1 mV (+ and -)   } the Cell column (the blue" },
     .{ "-  =", "the step's duration down / up        } bar along its top)" },
+    .{ ",  .", "fewer / more pulses drawn under their mean (0 to 16; display only)" },
     .{ "wheel", "over the current: its scale" },
     .{ "/", "type a note (Enter saves)" },
     .{ "`", "stamp the first draft note" },
@@ -135,6 +163,10 @@ pub const Patch = struct {
     lag: i64 = 1,
     amplitude_mv: f64,
     duration_ms: f64,
+    /// How many pulses are drawn under their mean, once chosen here; until then (null) as
+    /// many as suit the step's duration (`overlayDefault`). Kept for the session, through
+    /// changes of the duration; not saved.
+    overlay: ?usize = null,
     /// For the acquisition thread and the notes; taken by main.zig each turn.
     request: ?dimna.types.PulseCommand = null,
     note_buf: [notes_mod.max_text]u8 = undefined,
@@ -370,6 +402,24 @@ pub const Patch = struct {
         if (self.on) self.request = self.wanted();
     }
 
+    /// How many pulses are overlaid under their mean.
+    pub fn overlayCount(self: *const Patch) usize {
+        return self.overlay orelse overlayDefault(self.duration_ms);
+    }
+
+    /// The next choice down or up of `overlay_choices`. From then on it is the user's:
+    /// the duration no longer changes it. At either end nothing changes, and nothing is
+    /// chosen. Of the display only: asks nothing of the 1401.
+    pub fn stepOverlay(self: *Patch, by: i32) void {
+        const now = self.overlayCount();
+        var best: ?usize = null;
+        for (overlay_choices) |c| {
+            if (by > 0 and c > now and (best == null or c < best.?)) best = c;
+            if (by < 0 and c < now and (best == null or c > best.?)) best = c;
+        }
+        if (best) |to| self.overlay = to;
+    }
+
     /// The stage the experimenter says the pipette is at, and a note of it with the value
     /// of the moment (none when there is none).
     pub fn setStage(self: *Patch, stage: Stage) void {
@@ -446,6 +496,8 @@ pub const Patch = struct {
             if (k.is(']')) self.stepAmplitude(1);
             if (k.is('-')) self.stepDuration(-1);
             if (k.is('=')) self.stepDuration(1);
+            if (k.is(',')) self.stepOverlay(-1);
+            if (k.is('.')) self.stepOverlay(1);
         }
     }
 
@@ -739,10 +791,12 @@ pub const Patch = struct {
             const y = @round(top + (bottom - top) * @as(f32, @floatFromInt(k)) / 8);
             batch.rect(r[0], y, 5, 1, theme.text_dim);
         }
+        // The newest pulses under their mean, the oldest of them first and faintest.
+        const shown = @min(self.overlayCount(), self.sweep_count);
         var dim = traceColour(0);
-        dim[3] = 70;
-        for (0..self.sweep_count) |k| {
+        for (self.sweep_count - shown..self.sweep_count) |k| {
             const s = self.sweeps[((self.sweep_head + k) % sweeps_shown) * self.period ..][0..self.period];
+            dim[3] = overlayAlpha(self.sweep_count - 1 - k, shown);
             view.trace(batch, s, self.sweep_cols, 1, dim);
         }
         if (self.sweep_count > 0) view.trace(batch, self.mean, @intFromFloat(r[2]), 1.5, traceColour(0));
@@ -770,7 +824,7 @@ pub const Patch = struct {
             x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "test pulse {s}{d} mV, {d} ms, {d:.0} Hz", .{ plus(self.amplitude_mv), self.amplitude_mv, self.duration_ms, 500 / self.duration_ms }) catch "", theme.text_dim) + 8;
         } else x = batch.label(x, r[1] + 5, "test pulse off", theme.text_warn) + 8;
         x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "", theme.text_dim) + 8;
-        if (self.sweep_count > 0) _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pulses and their mean", .{self.sweep_count}) catch "", theme.text_dim);
+        if (self.sweep_count > 0) _ = batch.label(x, r[1] + 5, overlayText(&buf, shown, self.sweep_count), theme.text_dim);
         const y_axis = r[1] + r[3] - line_h - 3;
         _ = batch.label(r[0] + 10, y_axis, std.fmt.bufPrint(&buf, "-{d} ms", .{self.duration_ms / 2}) catch "", theme.text_dim);
         _ = batch.label(x_edge + 6, y_axis, "0", theme.text_dim);
@@ -933,6 +987,12 @@ pub const Patch = struct {
         const dur_step = ui.stepper("", std.fmt.bufPrint(&text, "{d} ms", .{self.duration_ms}) catch "", 52);
         if (dur_step != 0) self.stepDuration(dur_step);
         ui.newline();
+        // How many pulses are drawn under their mean: of the display only.
+        const over = self.overlayCount();
+        const over_step = ui.stepper("overlay", if (over == 0) "mean only" else std.fmt.bufPrint(&text, "{d} pulse{s}", .{ over, if (over == 1) "" else "s" }) catch "", 76);
+        if (over_step != 0) self.stepOverlay(over_step);
+        if (self.overlay == null) ui.text("by the step's duration", theme.text_dim);
+        ui.newline();
         if (self.on) {
             ui.text(std.fmt.bufPrint(&text, "{s}{d:.0} mV on DAC 0; limit \u{B1}{d} mV (\u{B1}{d} mV at the cell)", .{
                 plus(self.amplitude_mv), self.amplitude_mv / self.o.command_mv_per_v * 1000, self.o.dac_limit_mv, self.maxAmplitude(),
@@ -992,6 +1052,13 @@ fn readout(batch: *font.Batch, x: f32, y: f32, label: []const u8, value: Value, 
             return ny + @round(f.bigLineHeight());
         },
     }
+}
+
+/// What the current's panel says it draws: `shown` single pulses and the mean of `kept`.
+fn overlayText(buf: []u8, shown: usize, kept: usize) []const u8 {
+    if (shown == kept) return std.fmt.bufPrint(buf, "{d} pulses and their mean", .{kept}) catch "";
+    if (shown == 0) return std.fmt.bufPrint(buf, "the mean of {d} pulses", .{kept}) catch "";
+    return std.fmt.bufPrint(buf, "the newest {d} of {d} pulses, and the mean of the {d}", .{ shown, kept, kept }) catch "";
 }
 
 /// "+" before a number that is above 0, so that a step's sign is always written.
@@ -1257,6 +1324,25 @@ const TestRig = struct {
         in.clicks = 1;
         self.patch.input(&in, box[0] + box[2] / 2, box[1] + box[3] / 2);
         testing.allocator.free(try self.draw());
+    }
+
+    /// The single pulses of the last frame drawn: how many quads of the first trace's
+    /// colour there are at each alpha below the mean's 255.
+    fn dimAlphas(self: *const TestRig) [255]usize {
+        var seen: [255]usize = @splat(0);
+        const colour = traceColour(0);
+        for (0..self.quads) |q| {
+            const c = self.vertices[q * 6].colour;
+            if (c[3] < 255 and std.mem.eql(u8, c[0..3], colour[0..3])) seen[c[3]] += 1;
+        }
+        return seen;
+    }
+
+    /// How many single pulses the last frame drew: each has an alpha of its own.
+    fn dimPulses(self: *const TestRig) usize {
+        var n: usize = 0;
+        for (self.dimAlphas()) |quads| n += @intFromBool(quads > 0);
+        return n;
     }
 
     fn keyAt(self: *TestRig, c: u8, x: f32, y: f32) void {
@@ -1600,6 +1686,25 @@ test "the wheel over the current's panel changes its scale by 1-2-5 steps" {
     try testing.expectEqual(2000.0, stepValue(10));
 }
 
+/// The rig's patch display drawn at 1400 by 870 and written as a frame named `name`: a
+/// line for each quad (its four corners, its colour, the glyph or -1).
+fn writeFrameQuads(w: *std.Io.Writer, rig: *TestRig, name: []const u8) !void {
+    var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
+    rig.patch.mouse = .{ 1000, 400 };
+    rig.patch.draw(&batch, 1400, 870, &rig.notes, rig.n);
+    rig.patch.drawStop(&batch, 1400);
+    try w.print("frame {s}\n", .{name});
+    var q: usize = 0;
+    while (q < batch.len / 6) : (q += 1) {
+        const v = rig.vertices[q * 6 ..][0..6];
+        const glyph: i64 = if (v[0].uv[0] * font.atlas_size < 8) -1 else @intFromFloat(v[0].uv[0] * font.atlas_size - 8);
+        try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+            v[0].pos[0],    v[0].pos[1],    v[1].pos[0],    v[1].pos[1],    v[2].pos[0], v[2].pos[1], v[5].pos[0], v[5].pos[1],
+            v[0].colour[0], v[0].colour[1], v[0].colour[2], v[0].colour[3], glyph,
+        });
+    }
+}
+
 test "a frame of each stage, written out when DIMNA_PATCH_FRAME_OUT names a file (for looking at the layout)" {
     const path = std.c.getenv("DIMNA_PATCH_FRAME_OUT") orelse return;
     var rig: TestRig = undefined;
@@ -1617,24 +1722,256 @@ test "a frame of each stage, written out when DIMNA_PATCH_FRAME_OUT names a file
         rig.patch.stage = s.stage;
         rig.notes.stamp(rig.n, s.note, "");
         rig.feed(20);
-        var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
-        rig.patch.mouse = .{ 1000, 400 };
-        rig.patch.draw(&batch, 1400, 870, &rig.notes, rig.n);
-        rig.patch.drawStop(&batch, 1400);
-        try out.writer.print("frame {t}\n", .{s.stage});
-        var q: usize = 0;
-        while (q < batch.len / 6) : (q += 1) {
-            const v = rig.vertices[q * 6 ..][0..6];
-            const glyph: i64 = if (v[0].uv[0] * font.atlas_size < 8) -1 else @intFromFloat(v[0].uv[0] * font.atlas_size - 8);
-            try out.writer.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
-                v[0].pos[0],    v[0].pos[1],    v[1].pos[0],    v[1].pos[1],    v[2].pos[0], v[2].pos[1], v[5].pos[0], v[5].pos[1],
-                v[0].colour[0], v[0].colour[1], v[0].colour[2], v[0].colour[3], glyph,
-            });
-        }
+        try writeFrameQuads(&out.writer, &rig, @tagName(s.stage));
     }
     const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
     defer file.close(testing.io);
     try file.writeStreamingAll(testing.io, out.written());
+}
+
+test "frames of the overlay on a seal at steps of 10, 50 and 100 ms, written out when DIMNA_PATCH_OVERLAY_OUT names a file" {
+    // The seal of the imitated 1401 (`--sim ced` with DIMNA_TEST_CED_CELL=seal): 2 gigohms,
+    // 0.6 pA rms. Each duration as it comes by itself, and the longest with all 16 chosen.
+    const path = std.c.getenv("DIMNA_PATCH_OVERLAY_OUT") orelse return;
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    rig.cell = .{ .rm = 2000, .noise = 0.6 };
+    rig.patch.stage = .seal;
+    const p = &rig.patch;
+    var name: [32]u8 = undefined;
+    for ([_]f64{ 10, 50, 100 }) |ms| {
+        while (p.duration_ms < ms) {
+            p.stepDuration(1);
+            _ = rig.take().?;
+            rig.origin = rig.n;
+        }
+        rig.feed(12);
+        try writeFrameQuads(&out.writer, &rig, try std.fmt.bufPrint(&name, "{d}ms", .{ms}));
+    }
+    for ([_]usize{ 16, 1, 0 }) |count| {
+        p.overlay = count;
+        try writeFrameQuads(&out.writer, &rig, try std.fmt.bufPrint(&name, "100ms-overlay{d}", .{count}));
+    }
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
+}
+
+test "the overlaid pulses fade with age: the newest plain, the oldest barely there, over however many are overlaid" {
+    try testing.expectEqual(90, overlayAlpha(0, 1));
+    var sum16: usize = 0;
+    for (overlay_choices[2..]) |count| {
+        try testing.expectEqual(90, overlayAlpha(0, count));
+        try testing.expectEqual(6, overlayAlpha(count - 1, count));
+        // Each fainter than the one newer, by the same ratio (as near as whole alphas go).
+        const ratio = std.math.pow(f64, 6.0 / 90.0, 1 / @as(f64, @floatFromInt(count - 1)));
+        for (1..count) |age| {
+            const newer: f64 = @floatFromInt(overlayAlpha(age - 1, count));
+            const this: f64 = @floatFromInt(overlayAlpha(age, count));
+            try testing.expect(this < newer);
+            try testing.expectApproxEqAbs(90 * std.math.pow(f64, ratio, @floatFromInt(age)), this, 0.5);
+        }
+        if (count == 16) for (0..16) |age| {
+            sum16 += overlayAlpha(age, 16);
+        };
+    }
+    // Sixteen of them are under half of what sixteen at the old alpha of 70 were.
+    try testing.expectEqual(513, sum16);
+    try testing.expect(sum16 * 2 < 70 * 16);
+
+    // Drawn: sixteen pulses at sixteen alphas, the newest's 90 and the oldest's 6 among
+    // them, each pulse with as many quads as any other; the mean over them as it was.
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 5, .noise = 8 };
+    rig.feed(1.0);
+    testing.allocator.free(try rig.draw());
+    var seen = rig.dimAlphas();
+    try testing.expectEqual(16, rig.dimPulses());
+    try testing.expect(seen[90] > 0 and seen[6] > 0);
+    for (0..16) |age| try testing.expectEqual(seen[90], seen[overlayAlpha(age, 16)]);
+    // Four: the same fade over four, and they are the newest four.
+    rig.patch.overlay = 4;
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    seen = rig.dimAlphas();
+    try testing.expectEqual(4, rig.dimPulses());
+    for ([_]u8{ 90, 36, 15, 6 }, 0..) |alpha, age| {
+        try testing.expectEqual(alpha, overlayAlpha(age, 4));
+        try testing.expect(seen[alpha] > 0);
+    }
+    try TestRig.expectHas(text, "the newest 4 of 16 pulses, and the mean of the 16");
+    // Which pulse has which alpha: one sent wholly off the scale is not drawn. The newest
+    // is the plainest, the fourth newest the faintest, and the fifth is not among them.
+    const p = &rig.patch;
+    const Case = struct { back: usize, gone: ?u8 };
+    for ([_]Case{ .{ .back = 1, .gone = 90 }, .{ .back = 4, .gone = 6 }, .{ .back = 5, .gone = null } }) |case| {
+        const row = p.sweeps[((p.sweep_head + sweeps_shown - case.back) % sweeps_shown) * p.period ..][0..p.period];
+        const kept = try testing.allocator.dupe(f32, row);
+        defer testing.allocator.free(kept);
+        @memset(row, 1e9);
+        testing.allocator.free(try rig.draw());
+        seen = rig.dimAlphas();
+        for ([_]u8{ 90, 36, 15, 6 }) |alpha| try testing.expectEqual(alpha != case.gone, seen[alpha] > 0);
+        @memcpy(row, kept);
+    }
+    // The pulses are drawn the oldest first, and the mean after them all.
+    var last_alpha: u8 = 0;
+    const colour = traceColour(0);
+    for (0..rig.quads) |q| {
+        const c = rig.vertices[q * 6].colour;
+        if (!std.mem.eql(u8, c[0..3], colour[0..3])) continue;
+        try testing.expect(c[3] >= last_alpha);
+        last_alpha = c[3];
+    }
+    try testing.expectEqual(255, last_alpha);
+}
+
+test "how many pulses are overlaid follows the step's duration until it is chosen; , and . choose, of the display only" {
+    try testing.expectEqual(16, overlayDefault(1));
+    try testing.expectEqual(16, overlayDefault(20));
+    try testing.expectEqual(8, overlayDefault(50));
+    try testing.expectEqual(4, overlayDefault(100));
+    try testing.expectEqual(4, overlayDefault(200));
+
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 5, .noise = 8 };
+    rig.feed(1.0);
+    var text = try rig.draw();
+    const p = &rig.patch;
+    const cx = p.cell_box[0] + 40;
+    const cy = p.cell_box[1] + 300;
+    // Not chosen: 16 at 10 ms, and the column says where the number comes from.
+    try testing.expect(p.overlay == null);
+    try testing.expectEqual(16, rig.dimPulses());
+    try TestRig.expectHas(text, "overlay");
+    try TestRig.expectHas(text, "16 pulses");
+    try TestRig.expectHas(text, "by the step's duration");
+    try TestRig.expectHas(text, "16 pulses and their mean");
+    testing.allocator.free(text);
+
+    // Longer steps: 16 still at 20 ms, 8 at 50, 4 at 100 and 200; and 16 again on the way
+    // back. The mean is of 16 pulses throughout.
+    const Step = struct { key: u8, ms: f64, shown: usize, column: []const u8, panel: []const u8 };
+    for ([_]Step{
+        .{ .key = '=', .ms = 20, .shown = 16, .column = "16 pulses", .panel = "16 pulses and their mean" },
+        .{ .key = '=', .ms = 50, .shown = 8, .column = "8 pulses", .panel = "the newest 8 of 16 pulses, and the mean of the 16" },
+        .{ .key = '=', .ms = 100, .shown = 4, .column = "4 pulses", .panel = "the newest 4 of 16 pulses, and the mean of the 16" },
+        .{ .key = '=', .ms = 200, .shown = 4, .column = "4 pulses", .panel = "the newest 4 of 16 pulses, and the mean of the 16" },
+        .{ .key = '-', .ms = 100, .shown = 4, .column = "4 pulses", .panel = "the newest 4 of 16 pulses, and the mean of the 16" },
+        .{ .key = '-', .ms = 50, .shown = 8, .column = "8 pulses", .panel = "the newest 8 of 16 pulses, and the mean of the 16" },
+        .{ .key = '-', .ms = 20, .shown = 16, .column = "16 pulses", .panel = "16 pulses and their mean" },
+    }) |s| {
+        rig.keyAt(s.key, cx, cy);
+        try testing.expectEqual(s.ms, p.duration_ms);
+        _ = rig.take().?;
+        rig.origin = rig.n;
+        rig.feed(s.ms * 2 / 1000 * 17);
+        try testing.expectEqual(sweeps_shown, p.sweep_count);
+        try testing.expectEqual(s.shown, p.overlayCount());
+        text = try rig.draw();
+        defer testing.allocator.free(text);
+        try testing.expectEqual(s.shown, rig.dimPulses());
+        try TestRig.expectHas(text, s.column);
+        try TestRig.expectHas(text, s.panel);
+        try TestRig.expectHas(text, "by the step's duration");
+        try testing.expect(p.overlay == null);
+    }
+
+    // , and . with the pointer over the current's panel: nothing. Over the Cell column:
+    // down and up through 0, 1, 2, 4, 8, 16, and no further either way. Nothing is asked
+    // of the 1401 by any of it.
+    const cur = p.current_box;
+    for (",.") |c| rig.keyAt(c, cur[0] + 50, cur[1] + 50);
+    try testing.expect(p.overlay == null);
+    // At the top already: nothing changes, and nothing is chosen.
+    rig.keyAt('.', cx, cy);
+    try testing.expect(p.overlay == null);
+    for ([_]usize{ 8, 4, 2, 1, 0, 0 }) |want| {
+        rig.keyAt(',', cx, cy);
+        try testing.expectEqual(want, p.overlay.?);
+        testing.allocator.free(try rig.draw());
+        try testing.expectEqual(want, rig.dimPulses());
+    }
+    text = try rig.draw();
+    try TestRig.expectHas(text, "mean only");
+    try TestRig.expectHas(text, "the mean of 16 pulses");
+    try testing.expect(!TestRig.has(text, "by the step's duration"));
+    testing.allocator.free(text);
+    rig.keyAt('.', cx, cy);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "1 pulse");
+    try TestRig.expectHas(text, "the newest 1 of 16 pulses, and the mean of the 16");
+    try testing.expectEqual(1, rig.dimPulses());
+    try testing.expectEqual(1, p.overlay.?);
+    testing.allocator.free(text);
+    for ([_]usize{ 2, 4, 8, 16, 16 }) |want| {
+        rig.keyAt('.', cx, cy);
+        try testing.expectEqual(want, p.overlay.?);
+    }
+    try testing.expect(p.takeRequest() == null);
+    // With Ctrl it is not ours.
+    var in: Input = .{ .ctrl = true };
+    in.keys[0] = .{ .char = ',' };
+    in.num_keys = 1;
+    p.input(&in, cx, cy);
+    try testing.expectEqual(16, p.overlay.?);
+
+    // Chosen: it holds through every duration, both ways.
+    rig.keyAt(',', cx, cy);
+    rig.keyAt(',', cx, cy);
+    rig.keyAt(',', cx, cy);
+    try testing.expectEqual(2, p.overlay.?);
+    for ("===---") |c| {
+        rig.keyAt(c, cx, cy);
+        _ = rig.take().?;
+        rig.origin = rig.n;
+        rig.feed(p.duration_ms * 2 / 1000 * 17);
+        testing.allocator.free(try rig.draw());
+        try testing.expectEqual(2, p.overlayCount());
+        try testing.expectEqual(2, rig.dimPulses());
+    }
+    try testing.expectEqual(20.0, p.duration_ms);
+}
+
+test "the overlay changes nothing that is measured: the same samples read the same with none overlaid as with sixteen" {
+    var results: [2][]testpulse.Result = undefined;
+    var means: [2][]f32 = undefined;
+    for ([_]usize{ 16, 0 }, &results, &means) |count, *result, *mean| {
+        var rig: TestRig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.cell = .{ .ra = 10, .rm = 505, .cm = 34, .noise = 10 };
+        rig.patch.overlay = count;
+        var got: std.ArrayList(testpulse.Result) = .empty;
+        errdefer got.deinit(testing.allocator);
+        // Twenty-five pulses to a measurement, as ever: one every half second at 20 ms.
+        for (0..42) |_| {
+            rig.feed(0.1);
+            testing.allocator.free(try rig.draw());
+            if (rig.patch.windows > got.items.len) try got.append(testing.allocator, rig.patch.result.?);
+        }
+        try testing.expectEqual(8, rig.patch.windows);
+        try testing.expectEqual(8, got.items.len);
+        try testing.expectEqual(25, rig.patch.meter.average);
+        try testing.expectEqual(8, rig.patch.history_len);
+        result.* = try got.toOwnedSlice(testing.allocator);
+        mean.* = try testing.allocator.dupe(f32, rig.patch.mean);
+    }
+    defer for (results, means) |r, m| {
+        testing.allocator.free(r);
+        testing.allocator.free(m);
+    };
+    try testing.expect(results[0][7].ok and results[0][7].fit_ok);
+    for (results[0], results[1]) |a, b| try testing.expectEqual(a, b);
+    // The bright trace is the mean of the 16 kept, whatever is drawn under it.
+    try testing.expectEqualSlices(f32, means[0], means[1]);
 }
 
 test "when dimna starts the pulse is off and nothing is asked of the 1401; the traces draw all the same" {
@@ -1705,7 +2042,7 @@ test "a long pulse on a wide scale: the traces never take the room the text need
         const text = try rig.drawAt(size[0], size[1]);
         defer testing.allocator.free(text);
         // Everything of the Cell column, which is drawn after the traces.
-        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "+5 mV", "50 ms", "Stop test pulse   F12" }) |string| try TestRig.expectHas(text, string);
+        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "+5 mV", "50 ms", "overlay", "8 pulses", "by the step's duration", "Stop test pulse   F12" }) |string| try TestRig.expectHas(text, string);
         try TestRig.expectHas(text, "+250 mV on DAC 0; limit \u{B1}300 mV (\u{B1}6 mV at the cell)");
         // And room to spare.
         try testing.expect(rig.quads + 500 <= rig.vertices.len / 6);
@@ -1752,7 +2089,7 @@ test "the keypad's 7, 8 and 9 are the stage buttons, wherever the pointer is; th
     defer out.deinit();
     _ = try display_mod.writeQuads(&out.writer, rig.vertices[0..batch.len]);
     const text = out.written();
-    for ([_][]const u8{ help_title, "F12", "keypad 7", "keypad 8", "keypad 9", "p", "[  ]", "-  =", "?" }) |string| try TestRig.expectHas(text, string);
+    for ([_][]const u8{ help_title, "F12", "keypad 7", "keypad 8", "keypad 9", "p", "[  ]", "-  =", ",  .", "?" }) |string| try TestRig.expectHas(text, string);
     for (help_keys) |k| try TestRig.expectHas(text, k[1]);
 }
 
