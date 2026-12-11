@@ -172,8 +172,9 @@ pub const FakeCed = struct {
     digtim_loaded: bool = false,
     /// The command a bare name last asked for and did not find: what the next `CLOAD` loads.
     wanted: enum { adcmem, memdac, digtim } = .adcmem,
-    /// The start of user memory, as written by `TO1401`.
-    ram: [ram_len]u8 = @splat(0),
+    /// The start of user memory, as written by `TO1401`: as much of it as has been
+    /// written to (`ramFor`), from the page allocator; `deinit` gives it back.
+    ram: []u8 = &.{},
     /// DAC 0: its value while no waveform plays (before one, and after it was killed).
     dac0: i16 = 0,
     /// Every value `DAC,0,...` set, counted, and the largest size of any.
@@ -184,6 +185,10 @@ pub const FakeCed = struct {
     forbidden: usize = 0,
     digtim_bits: u16 = 0,
     to1401s: usize = 0,
+    /// The most bytes one `TO1401` was asked to take.
+    biggest_transfer: usize = 0,
+    /// Where `DIGTIM,SI` put its table.
+    digtim_table_at: usize = 0,
     memdac_starts: usize = 0,
     memdac_kills: usize = 0,
     digtim_runs: usize = 0,
@@ -193,10 +198,10 @@ pub const FakeCed = struct {
     /// `EVENT,D`: the events not taken from the connector (24: E3 and E4 come from DIGTIM).
     event_d: u8 = 0,
     digtim: Digtim = .{},
-    /// The cell's potential at the start of each point of the waveform, in mV: the first
-    /// pass from rest, and the periodic steady state.
-    vm_first: [ced.max_wave_samples]f32 = undefined,
-    vm_steady: [ced.max_wave_samples]f32 = undefined,
+    /// The cell's potential (mV) at the start of point `abs` of the waveform, counted
+    /// from its start through every pass: the last one worked out, from which the next
+    /// follows. Forgotten whenever the waveform's memory, the cell or the playing changes.
+    vm_known: ?struct { abs: u64, vm: f64 } = null,
     /// User memory in bytes, as `MEMTOP,?;` reports it (the Power1401 on the rig).
     memtop: usize = 268_043_876,
 
@@ -238,7 +243,30 @@ pub const FakeCed = struct {
     transfer: Transfer = .none,
     sampling: ?Sampling = null,
 
-    pub const ram_len = 65_536 + 256;
+    /// The most user memory the fake keeps (a waveform of 30 s at 50 kHz); more is an error
+    /// 253, which a real 1401 with more memory would not give.
+    pub const ram_max = 3 * 1024 * 1024;
+
+    /// Room in `ram` up to byte `end`. False: more than the fake keeps.
+    fn ramFor(self: *FakeCed, end: usize) bool {
+        if (end <= self.ram.len) return true;
+        if (end > ram_max) return false;
+        const unit = 65_536;
+        const len = (end + unit - 1) / unit * unit;
+        const new = std.heap.page_allocator.alloc(u8, len) catch return false;
+        @memcpy(new[0..self.ram.len], self.ram);
+        @memset(new[self.ram.len..], 0);
+        if (self.ram.len > 0) std.heap.page_allocator.free(self.ram);
+        self.ram = new;
+        return true;
+    }
+
+    /// Gives back the memory the fake took. It can be used again after (its memory is
+    /// then all zeros).
+    pub fn deinit(self: *FakeCed) void {
+        if (self.ram.len > 0) std.heap.page_allocator.free(self.ram);
+        self.ram = &.{};
+    }
 
     /// A waveform `MEMDAC` plays (or waits to play).
     const Playing = struct {
@@ -334,6 +362,7 @@ pub const FakeCed = struct {
 
     fn wavePoint(self: *const FakeCed, p: *const Playing, index: u64) i16 {
         const at = p.start + 2 * @as(usize, @intCast(index));
+        if (at + 2 > self.ram.len) return 0;
         return std.mem.readInt(i16, self.ram[at..][0..2], .little);
     }
 
@@ -341,25 +370,36 @@ pub const FakeCed = struct {
         return @as(f64, @floatFromInt(v)) * 5.0 / 32768.0 * l.command_mv_per_v;
     }
 
-    /// The model cell's potential at the start of every point: the first pass from the
-    /// state the DAC's value before it had settled to, and the pass that repeats itself.
-    fn settle(self: *FakeCed, p: *const Playing) void {
-        const l = &(self.loopback orelse return);
-        if (l.resistor()) return;
+    /// The model cell's potential at the start of point `abs` of the waveform (counted
+    /// through every pass): from the state the DAC's value before the waveform had
+    /// settled to, through every point played since; or, far from the start, through as
+    /// many points back as 25 time constants (what came before those has decayed away).
+    /// The points are read from the memory as it is now: one that is rewritten is taken
+    /// to have been what it now is, so the memory must not be changed within those 25
+    /// time constants behind a point whose sample has not been fetched yet.
+    fn vmAt(self: *const FakeCed, p: *const Playing, abs: u64) f64 {
+        const l = &self.loopback.?;
         const share = l.rm_mohm / (l.rs_mohm + l.rm_mohm);
-        const decay = @exp(-(@as(f64, @floatFromInt(p.div)) / @as(f64, @floatFromInt(p.tick_hz))) / l.tau());
+        const dt = @as(f64, @floatFromInt(p.div)) / @as(f64, @floatFromInt(p.tick_hz));
+        const decay = @exp(-dt / l.tau());
+        const back: u64 = @intFromFloat(@min(1e7, @ceil(25 * l.tau() / dt) + 1));
+        var from: u64 = 0;
         var vm = commandMv(l, p.before) * share;
-        const n: usize = @intCast(p.n);
-        for (0..64) |pass| {
-            const table = if (pass == 0) &self.vm_first else &self.vm_steady;
-            const began = vm;
-            for (0..n) |k| {
-                table[k] = @floatCast(vm);
-                const settled = commandMv(l, self.wavePoint(p, k)) * share;
-                vm = settled + (vm - settled) * decay;
-            }
-            if (pass > 0 and @abs(vm - began) < 1e-9) break;
+        const known = self.vm_known;
+        if (known != null and known.?.abs <= abs and abs - known.?.abs <= back) {
+            from = known.?.abs;
+            vm = known.?.vm;
+        } else if (abs > back) {
+            from = abs - back;
+            vm = commandMv(l, self.wavePoint(p, from % p.n)) * share;
         }
+        while (from < abs) : (from += 1) {
+            const settled = commandMv(l, self.wavePoint(p, from % p.n)) * share;
+            vm = settled + (vm - settled) * decay;
+        }
+        // Only what was worked out is kept: the fake is otherwise unchanged by a reading.
+        @constCast(self).vm_known = .{ .abs = abs, .vm = vm };
+        return vm;
     }
 
     /// The model cell's current at `t_ns`, as the ADC input reads it, in counts.
@@ -376,7 +416,7 @@ pub const FakeCed = struct {
             const p = p_opt.?;
             const at = self.pointAt(&p, t_ns);
             const vc = commandMv(l, self.wavePoint(&p, at.index));
-            const vm0: f64 = if (at.pass == 0) self.vm_first[@intCast(at.index)] else self.vm_steady[@intCast(at.index)];
+            const vm0 = self.vmAt(&p, at.pass * p.n + at.index);
             const settled = vc * l.rm_mohm / total;
             const vm = settled + (vm0 - settled) * @exp(-(@as(f64, @floatFromInt(at.into_ns)) / 1e9) / l.tau());
             pa = (vc - vm) / l.rs_mohm * 1000.0;
@@ -395,7 +435,7 @@ pub const FakeCed = struct {
         l.rm_mohm = rm;
         l.cm_pf = cm;
         l.noise_pa = noise;
-        if (self.playing) |p| self.settle(&p);
+        self.vm_known = null;
     }
 
     pub fn transport(self: *FakeCed) ced.Transport {
@@ -494,13 +534,13 @@ pub const FakeCed = struct {
         const left = switch (self.transfer) {
             .load => |n| n,
             .to1401 => |*t| {
-                if (data.len > t.left or t.address + data.len > self.ram.len) return error.Io;
+                if (data.len > t.left or !self.ramFor(t.address + data.len)) return error.Io;
                 @memcpy(self.ram[t.address..][0..data.len], data);
                 t.address += data.len;
                 t.left -= data.len;
                 // Written under a waveform that plays: the cell follows the new one (as
                 // if it always had: the model keeps no state between passes).
-                if (self.playing) |p| self.settle(&p);
+                self.vm_known = null;
                 if (t.left == 0) self.transferDone();
                 return;
             },
@@ -689,8 +729,9 @@ pub const FakeCed = struct {
         } else if (std.mem.eql(u8, name, "TO1401") and f.len == 4) {
             const start = std.fmt.parseInt(usize, f[1], 10) catch return self.fail(253, 1);
             const size = std.fmt.parseInt(usize, f[2], 10) catch return self.fail(253, 1);
-            if (!std.mem.eql(u8, f[3], "0") or size == 0 or start + size > self.ram.len) return self.fail(253, 1);
+            if (!std.mem.eql(u8, f[3], "0") or size == 0 or start + size > self.memtop or !self.ramFor(start + size)) return self.fail(253, 1);
             self.to1401s += 1;
+            self.biggest_transfer = @max(self.biggest_transfer, size);
             self.transfer = .{ .to1401 = .{ .address = start, .left = size } };
             self.requestBlock(9, 0, size);
         } else if (std.mem.eql(u8, name, "EVENT") and f.len == 3) {
@@ -753,11 +794,11 @@ pub const FakeCed = struct {
         const clock = parseClock(f[7]) orelse return self.fail(253, 1);
         const pre = std.fmt.parseInt(u64, f[8], 10) catch return self.fail(253, 1);
         const cnt = std.fmt.parseInt(u64, f[9], 10) catch return self.fail(253, 1);
-        if (size == 0 or size % 2 != 0 or size / 2 > ced.max_wave_samples or start + size > self.ram.len or
+        if (size == 0 or size % 2 != 0 or start + size > self.memtop or !self.ramFor(start + size) or
             pre < 2 or pre > 65535 or cnt < 2 or cnt > 65535) return self.fail(253, 1);
         const p: Playing = .{ .start = start, .n = size / 2, .repeats = repeats, .tick_hz = clock.tick_hz, .div = pre * cnt, .armed = clock.armed, .t_start = self.clock.now(), .before = self.dacAt(self.clock.now()) };
         self.playing = p;
-        self.settle(&p);
+        self.vm_known = null;
         self.memdac_starts += 1;
         @memcpy(self.last_memdac[0..command.len], command);
         self.last_memdac_len = command.len;
@@ -782,6 +823,7 @@ pub const FakeCed = struct {
         const what = f[1];
         if (std.mem.eql(u8, what, "SI") and f.len == 4) {
             const size = std.fmt.parseInt(usize, f[3], 10) catch return self.fail(253, 1);
+            self.digtim_table_at = std.fmt.parseInt(usize, f[2], 10) catch return self.fail(253, 1);
             d.* = .{ .booked = size / 16, .events = d.events };
         } else if (std.mem.eql(u8, what, "A") and f.len == 5) {
             const mask = std.fmt.parseInt(u16, f[2], 10) catch return self.fail(253, 1);

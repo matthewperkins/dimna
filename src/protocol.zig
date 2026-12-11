@@ -44,11 +44,13 @@ pub const max_family_samples = 16_000_000;
 /// The folder protocols are looked for in when the config does not name one.
 pub const default_dir = "~/dimna-protocols";
 
-/// Between sweeps the step in the 1401's memory is changed while that memory plays. The
-/// write is begun no later than `guard_ms` before the 1401 comes to play what it changes,
-/// and not until `settle_ms` after the step it replaces has ended; `window_ms` is the
-/// least time there must be between a step's end and the next thing played from the same
-/// memory, for the write to fall in with room to spare.
+/// The steps are written into the 1401's memory while that memory plays, over and over
+/// (`CedSource.syncStep`). A point is written no later than `guard_ms` before the 1401
+/// comes to play it, and not until `settle_ms` after the sample it was last played on
+/// has been fetched; `window_ms` is the least time there must be between a step's end
+/// and the next thing played from the same memory (the step again, a pass later; or the
+/// next sweep's step): how long the computer may stand still without the 1401 coming
+/// round to a step it has already played.
 pub const guard_ms = 50.0;
 pub const settle_ms = 5.0;
 pub const window_ms = 150.0;
@@ -276,7 +278,7 @@ pub fn check(p: *const Protocol, rig: Rig, msg: *Message) ?Timing {
     const window = samples(window_ms, rig.sample_rate);
     if (rig.region_samples < t.step + window) {
         const longest = @as(f64, @floatFromInt(rig.region_samples -| window)) * ms_per_sample;
-        msg.set("refused: step_ms = {d} is longer than the 1401 can play here: at most {d:.0} ms (its waveform memory plays {d:.0} ms over and over, and {d} ms of that must be free for the step to be changed between sweeps)", .{
+        msg.set("refused: step_ms = {d} is longer than the 1401 plays here: at most {d:.0} ms (the stretch of memory it plays over and over is {d:.0} ms, less {d} ms to change it in; wave_s of [ced1401] makes it longer)", .{
             p.step_ms, @floor(longest), @as(f64, @floatFromInt(rig.region_samples)) * ms_per_sample, window_ms,
         });
         return null;
@@ -821,7 +823,9 @@ test "a rig refuses a protocol whole: a level beyond the DAC's limit, or times i
         .{ .from = "repeats = 1", .to = "repeats = 2", .rig = .{ .sample_rate = 20_000, .region_samples = 16_000, .dac_limit_mv = 0, .command_mv_per_v = 20 }, .says = "refused: sweep 1 is -10 mV at the cell, and no output is allowed: dac_limit_mv of [ced1401] is 0" },
         .{ .from = "repeats = 1", .to = "repeats = 2", .rig = .{ .sample_rate = 20_000, .region_samples = 16_000, .dac_limit_mv = 300, .command_mv_per_v = 20 }, .says = "refused: sweep 1 is -10 mV at the cell (-500.0 mV at the DAC). dac_limit_mv = 300 at 20 mV/V allows -6 to +6 mV" },
         // 800 ms play over and over: a step of more than 650 ms cannot be changed in time.
-        .{ .from = "step_ms = 100\npost_ms = 80\ninterval_ms = 500", .to = "step_ms = 700\npost_ms = 80\ninterval_ms = 2000", .says = "refused: step_ms = 700 is longer than the 1401 can play here: at most 650 ms" },
+        .{ .from = "step_ms = 100\npost_ms = 80\ninterval_ms = 500", .to = "step_ms = 700\npost_ms = 80\ninterval_ms = 2000", .says = "refused: step_ms = 700 is longer than the 1401 plays here: at most 650 ms (the stretch of memory it plays over and over is 800 ms, less 150 ms to change it in; wave_s of [ced1401] makes it longer)" },
+        // With wave_s = 4: steps of up to 3850 ms.
+        .{ .from = "step_ms = 100\npost_ms = 80\ninterval_ms = 500", .to = "step_ms = 3851\npost_ms = 80\ninterval_ms = 5000", .rig = .{ .sample_rate = 20_000, .region_samples = 80_000, .dac_limit_mv = 500, .command_mv_per_v = 20 }, .says = "at most 3850 ms (the stretch of memory it plays over and over is 4000 ms" },
         .{ .from = "step_ms = 100", .to = "step_ms = 300", .rig = .{ .sample_rate = 20_000, .region_samples = 8000, .dac_limit_mv = 500, .command_mv_per_v = 20 }, .says = "at most 250 ms" },
         .{ .from = "interval_ms = 500", .to = "interval_ms = 240", .says = "refused: interval_ms = 240 leaves less than 150 ms between one step's end and the next sweep's step: with step_ms = 100 the shortest interval is 250 ms" },
     };

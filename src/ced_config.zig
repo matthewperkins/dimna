@@ -26,6 +26,9 @@
 //!   [ced1401]
 //!   dac_limit_mv = 300         # the most DAC 0 may give, either sign, in mV at the DAC;
 //!                              # 0 (the default) refuses every output
+//!   wave_s = 4.0               # how long a stretch of its memory the 1401 plays over
+//!                              # and over on DAC 0 in the patch display, in seconds: a
+//!                              # protocol's step can be nearly as long (0.5 to 30)
 //!   [ced1401.test_pulse]
 //!   amplitude_mv = 5           # the step, in mV at the cell
 //!   period_ms = 20             # one period: the step for its first half
@@ -148,6 +151,11 @@ pub const Config = struct {
     sample_rate: f64 = 10_000,
     clock: ced1401.ClockSource = .C,
     buffer_s: f64 = 4.0,
+    /// How long a stretch of the 1401's memory `MEMDAC` plays over and over where the
+    /// pulse is switched and protocols are played while sampling (`CedSource.interactive`),
+    /// in seconds: the longest step of a protocol is this less the time the computer is
+    /// left to change it (protocol.zig).
+    wave_s: f64 = 4.0,
     poll_ms: u32 = 20,
     command_dir: Text(512) = default_dir,
     channels: [ced1401.max_channels]Channel = @splat(.{}),
@@ -221,6 +229,7 @@ pub const table_keys = [_]config_report.Key{
     .{ .name = "poll_ms", .kind = .number },
     .{ .name = "command_dir", .kind = .string },
     .{ .name = "dac_limit_mv", .kind = .number },
+    .{ .name = "wave_s", .kind = .number },
 };
 pub const channel_keys = [_]config_report.Key{
     .{ .name = "input", .kind = .number },
@@ -326,6 +335,9 @@ pub fn readParts(doc: toml.Document, diag: *Diagnostics, parts: Parts) error{Bad
         } else if (is(k, "buffer_s") and e.value == .number) {
             if (!(e.value.number >= 0.5 and e.value.number <= 60)) return diag.fail("line {d}: [ced1401]: buffer_s = {d} is not from 0.5 to 60 s", .{ e.line, e.value.number });
             c.buffer_s = e.value.number;
+        } else if (is(k, "wave_s") and e.value == .number) {
+            if (!(e.value.number >= 0.5 and e.value.number <= 30)) return diag.fail("line {d}: [ced1401]: wave_s = {d} is not from 0.5 to 30 s", .{ e.line, e.value.number });
+            c.wave_s = e.value.number;
         } else if (is(k, "poll_ms") and e.value == .number) {
             if (!(e.value.number >= 1 and e.value.number <= 1000) or e.value.number != @floor(e.value.number)) return diag.fail("line {d}: [ced1401]: poll_ms = {d} is not a whole number from 1 to 1000 ms", .{ e.line, e.value.number });
             c.poll_ms = @intFromFloat(e.value.number);
@@ -559,8 +571,9 @@ test "what is wrong in a [ced1401] table is said, with its line" {
         .{ .text = "[ced1401]\nsample_rate = 0\n", .says = "line 2: [ced1401]: sample_rate = 0 is not from 1 to 1000000 Hz" },
         .{ .text = "[ced1401]\nclock = \"E\"\n", .says = "line 2: [ced1401]: clock = \"E\" is not \"C\" (1 MHz)" },
         .{ .text = "[ced1401]\nclock = 4\n", .says = "line 2: [ced1401]: clock = 4: clock takes a text in quotes, and this is a number" },
-        .{ .text = "[ced1401]\nrate = 4\n", .says = "line 2: [ced1401] has no key 'rate' (it is given 4); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv'" },
+        .{ .text = "[ced1401]\nrate = 4\n", .says = "line 2: [ced1401] has no key 'rate' (it is given 4); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv', 'wave_s'" },
         .{ .text = "[ced1401]\nbuffer_s = 0.1\n", .says = "line 2: [ced1401]: buffer_s = 0.1 is not" },
+        .{ .text = "[ced1401]\nwave_s = 45\n", .says = "line 2: [ced1401]: wave_s = 45 is not from 0.5 to 30 s" },
         .{ .text = "[ced1401]\npoll_ms = 0\n", .says = "line 2: [ced1401]: poll_ms = 0 is not" },
         .{ .text = "[ced1401]\npoll_ms = 500\nbuffer_s = 1\n", .says = "poll_ms 500 is more than a quarter of buffer_s 1" },
         .{ .text = "[[ced1401.channel]]\nname = \"a\"\n", .says = "number 1 has no input" },

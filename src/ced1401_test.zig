@@ -690,3 +690,72 @@ test "ced1401 fake: the model cell's current is a series resistance into R and C
     try testing.expect(out[2 * 200] < -1500 and out[2 * 399] == 0);
     try ced1401.stopTogether(&rig.ced, &stream);
 }
+
+test "ced1401: the waveform, DIGTIM's table and the buffer never overlap, however long the waveform" {
+    // Up to 32,768 points: where the rig first ran them.
+    for ([_]usize{ 64, 400, 16_000, 32_768 }) |points| {
+        const l = ced1401.memoryLayout(points);
+        try testing.expectEqual(65_536, l.table.start);
+        try testing.expectEqual(131_072, l.buffer_at);
+    }
+    for ([_]usize{ 1, 400, 32_768, 32_769, 80_000, 98_304, 600_000, 1_500_000 }) |points| {
+        const l = ced1401.memoryLayout(points);
+        try testing.expectEqual(ced1401.Region{ .start = 0, .size = 2 * points }, l.wave);
+        try testing.expect(l.wave.start + l.wave.size <= l.table.start);
+        try testing.expect(l.table.start + l.table.size <= l.buffer_at);
+        try testing.expect(!l.wave.overlaps(l.table));
+        try testing.expect(!l.wave.overlaps(.{ .start = l.buffer_at, .size = 1 << 20 }));
+        try testing.expect(!l.table.overlaps(.{ .start = l.buffer_at, .size = 1 << 20 }));
+        try testing.expectEqual(0, l.table.start % 65_536);
+        try testing.expectEqual(l.buffer_at + 1000, l.end(1000));
+    }
+    // 4 s at 20 kHz.
+    try testing.expectEqual(196_608, ced1401.memoryLayout(80_000).table.start);
+    try testing.expectEqual(262_144, ced1401.memoryLayout(80_000).buffer_at);
+}
+
+test "ced1401: a long waveform is written in pieces, and a part of it rewritten: each piece checked, bounded and read back" {
+    var rig: Rig = .{};
+    rig.init();
+    defer rig.fake.deinit();
+    rig.fake.loaded = true;
+    rig.fake.memdac_loaded = true;
+    rig.ced.dac_limit_mv = 300;
+    // No waveform yet: nothing to rewrite.
+    try testing.expectError(error.NoWaveform, rig.ced.rewriteWaveform(0, &.{ 1, 2 }));
+    const wave = try testing.allocator.alloc(i16, 80_000);
+    defer testing.allocator.free(wave);
+    for (wave, 0..) |*v, i| v.* = @intCast(i % 1900);
+    // One point beyond the limit anywhere: nothing is sent.
+    wave[79_999] = 1967;
+    try testing.expectError(error.DacLimit, rig.ced.uploadWaveform(0, wave));
+    try testing.expectEqual(0, rig.fake.to1401s);
+    wave[79_999] = 7;
+    try rig.ced.uploadWaveform(0, wave);
+    try testing.expectEqual(8, rig.fake.to1401s);
+    try testing.expectEqual(8, rig.fake.tohosts);
+    try testing.expectEqual(2 * ced1401.wave_piece, rig.fake.biggest_transfer);
+    try testing.expect(2 * ced1401.wave_piece <= ced1401.Ced1401.tohost_max);
+    for (wave, 0..) |v, i| try testing.expectEqual(v, std.mem.readInt(i16, rig.fake.ram[2 * i ..][0..2], .little));
+    try testing.expectEqual(ced1401.Region{ .start = 0, .size = 160_000 }, rig.ced.wave.?);
+
+    // A part rewritten: those points and no others.
+    const part = [_]i16{ -5, -6, -7 };
+    try rig.ced.rewriteWaveform(70_000, &part);
+    try testing.expectEqual(9, rig.fake.to1401s);
+    try testing.expectEqual(wave[69_999], std.mem.readInt(i16, rig.fake.ram[2 * 69_999 ..][0..2], .little));
+    try testing.expectEqual(-5, std.mem.readInt(i16, rig.fake.ram[2 * 70_000 ..][0..2], .little));
+    try testing.expectEqual(-7, std.mem.readInt(i16, rig.fake.ram[2 * 70_002 ..][0..2], .little));
+    try testing.expectEqual(wave[70_003], std.mem.readInt(i16, rig.fake.ram[2 * 70_003 ..][0..2], .little));
+    // Past the waveform's end, nothing, more than a piece, or beyond the limit: refused,
+    // and nothing is sent.
+    const sent = rig.fake.chars_received;
+    try testing.expectError(error.BadArgument, rig.ced.rewriteWaveform(79_998, &part));
+    try testing.expectError(error.BadArgument, rig.ced.rewriteWaveform(0, &.{}));
+    try testing.expectError(error.BadArgument, rig.ced.rewriteWaveform(0, wave[0 .. ced1401.wave_piece + 1]));
+    try testing.expectError(error.DacLimit, rig.ced.rewriteWaveform(10, &.{ 0, 1967 }));
+    try testing.expectError(error.DacLimit, rig.ced.rewriteWaveform(10, &.{ 0, -1967 }));
+    try testing.expectEqual(sent, rig.fake.chars_received);
+    try rig.ced.rewriteWaveform(79_997, &part);
+    try rig.ced.rewriteWaveform(0, wave[0..ced1401.wave_piece]);
+}

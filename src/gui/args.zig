@@ -1006,7 +1006,7 @@ test "a mistake in the 1401's part of the config: no output is enabled, the hard
         .{
             .from = "dac_limit_mv = 300",
             .to = "dac_limt_mv = 300",
-            .says = "line 4: [ced1401] has no key 'dac_limt_mv' (it is given 300) (did you mean 'dac_limit_mv'?); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv'" ++ tables_unused,
+            .says = "line 4: [ced1401] has no key 'dac_limt_mv' (it is given 300) (did you mean 'dac_limit_mv'?); it can be: 'sample_rate', 'clock', 'buffer_s', 'poll_ms', 'command_dir', 'dac_limit_mv', 'wave_s'" ++ tables_unused,
             .channels = 1,
         },
         .{ .from = "sample_rate = 20000", .to = "sample_rate = \"20000\"", .says = "line 3: [ced1401]: sample_rate = \"20000\": sample_rate takes a number, and this is a text in quotes" ++ tables_unused, .channels = 1 },

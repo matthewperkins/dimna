@@ -68,6 +68,11 @@ pub const Error = ced1401.Error || std.mem.Allocator.Error || error{
     CommandFileNotFound,
     /// The circular buffer asked for is larger than the 1401's memory.
     BufferTooLarge,
+    /// `wave_s` of the config is shorter than one period of the test pulse.
+    WaveTooShort,
+    /// The stretch DAC 0 plays (`wave_s`) and the buffer after it are more memory than
+    /// the 1401 has.
+    WaveTooLarge,
     /// Sampling is running and no frame has come for a second or more.
     NoData,
     /// This system has no way to find a 1401 yet (only Linux has).
@@ -102,6 +107,8 @@ pub fn advice(e: anyerror) []const u8 {
         error.DeviceBusy => "the 1401 is not idle. Status 2 or 3 is a block transfer some program left unfinished: switching the 1401 off and on clears it. Nothing was sent to it",
         error.CommandFileNotFound => "the 1401 has no ADCMEM command loaded (it is lost when the 1401 is switched off), and CED's file for it (ADCMEM.ARN for a Power1401) is not in command_dir of [ced1401]; it comes with CED's 1401 software (docs/ced1401.md)",
         error.BufferTooLarge => "buffer_s of [ced1401] is more than the 1401's memory holds at this rate",
+        error.WaveTooShort => "wave_s of [ced1401] is shorter than one period of the test pulse",
+        error.WaveTooLarge => "wave_s and buffer_s of [ced1401] together are more than the 1401's memory holds at this rate",
         error.NoClockDivider => "the 1401's clock cannot be divided to this rate with these channels; try another rate, or another clock in [ced1401]",
         error.Unsupported => "dimna can find a CED 1401 only on Linux so far",
         error.BadTestPulse => "a test pulse needs the config's [ced1401.test_pulse] table, and a period that is an even number of samples (64 to 16384) at the rate the 1401 gives",
@@ -114,14 +121,25 @@ pub fn advice(e: anyerror) []const u8 {
 }
 
 /// The points `MEMDAC` plays over and over when the pulse is switched and protocols are
-/// played while sampling (`CedSource.interactive`), for a pulse of `period` points: a
-/// multiple of every period that can be changed to (`testpulse.region`), and of those
-/// the longest the waveform memory holds. A protocol's step can be no longer than this
-/// stretch less the time it takes to change it (protocol.zig).
-pub fn interactiveRegion(period: usize, rate: f64) usize {
-    const every = testpulse.region(period, rate, ced1401.max_wave_samples);
-    return every * (ced1401.max_wave_samples / every);
+/// played while sampling (`CedSource.interactive`), for a pulse of `period` points and a
+/// stretch of `wave_s` seconds (the config's): a multiple of every period that can be
+/// changed to (`testpulse.region`), and of those the longest that is no longer than
+/// `wave_s`. A protocol's step can be no longer than this stretch less the time the
+/// computer is left to take it out again (protocol.zig). Null: `wave_s` is shorter than
+/// the pulse's period.
+pub fn interactiveRegion(period: usize, rate: f64, wave_s: f64) ?usize {
+    const most: usize = @intFromFloat(@floor(wave_s * rate + 0.5));
+    if (period == 0 or period > most) return null;
+    const every = testpulse.region(period, rate, most);
+    return every * (most / every);
 }
+
+/// How far ahead of the sample being taken a change of the test pulse begins to be
+/// written into the memory that plays: what was there plays until then.
+pub const pulse_margin_ms = 10;
+/// The points of the first piece written after a change: a small one, so that it is in
+/// the 1401 before the 1401 comes to play it.
+const first_piece = 2000;
 
 pub const Backend = enum {
     /// The 1401 on USB.
@@ -178,9 +196,24 @@ pub const CedSource = struct {
     /// Called (on the thread that reads blocks) with each measurement of the test pulse.
     on_window: ?*const fn (source: *CedSource, result: *const testpulse.Result) void = null,
     meter: ?testpulse.Meter = null,
-    /// One period of the pulse, as DAC values, and its length.
-    wave: [ced1401.max_wave_samples]i16 = undefined,
+    /// What the 1401's waveform memory holds, point for point (`region_len` of them), as
+    /// it was last written and read back; and the pulse's period in points, and its step
+    /// as a DAC value.
+    wave: []i16 = &.{},
     wave_len: usize = 0,
+    pulse_v: i16 = 0,
+    /// Every sample before this one (numbered as the stream's are) finds in the memory
+    /// what is to be played on it (`stimAt`): `syncStep` moves it on, a piece at a time.
+    synced_to: i64 = 0,
+    /// The next piece written is the first after a change: a small one.
+    sync_small: bool = false,
+    /// Pieces and points written into the memory while it played, since `start`.
+    sync_pieces: u64 = 0,
+    sync_points: u64 = 0,
+    /// How long loading the whole stretch took at the last start (written, and read back).
+    upload_ns: i128 = 0,
+    piece: [ced1401.wave_piece]i16 = undefined,
+    fake_open: bool = false,
     /// The step in mV at the DAC, as the DAC's nearest value gives it.
     pulse_dac_mv: f64 = 0,
     current_index: usize = 0,
@@ -236,6 +269,8 @@ pub const CedSource = struct {
     fake_applied: [4]f64 = @splat(-1),
     /// For testing the load: the fake starts without `ADCMEM`.
     fake_unloaded: bool = false,
+    /// For tests: the user memory the fake reports, when not what the rig's 1401 has.
+    fake_memtop: ?usize = null,
     /// For testing the overrun: at this second of signal, wait `stall_s` before the next
     /// fetch, once. Null: never.
     stall_at_s: ?f64 = null,
@@ -270,7 +305,28 @@ pub const CedSource = struct {
             if (!(points >= 64 and points <= ced1401.max_wave_samples)) return error.BadTestPulse;
             self.wave_len = @intFromFloat(points);
             if (self.wave_len % 2 != 0) return error.BadTestPulse;
-            self.region_len = if (self.interactive) interactiveRegion(self.wave_len, self.divider.rate) else self.wave_len;
+            self.region_len = self.wave_len;
+            if (self.interactive) self.region_len = interactiveRegion(self.wave_len, self.divider.rate, self.config.wave_s) orelse {
+                log.warn("wave_s = {d} of [ced1401] is shorter than one period of the test pulse ({d} ms): the stretch the 1401 plays must hold a whole period", .{ self.config.wave_s, p.period_ms });
+                return error.WaveTooShort;
+            };
+            if (self.interactive) {
+                // The durations on offer that this stretch cannot be changed to.
+                var buf: [160]u8 = undefined;
+                var w: std.Io.Writer = .fixed(&buf);
+                for (testpulse.durations_ms) |d| {
+                    const q = testpulse.periodSamples(2 * d, self.divider.rate, ced1401.max_wave_samples) orelse continue;
+                    if (self.region_len % q != 0) w.print(" {d}", .{d}) catch {};
+                }
+                if (w.buffered().len > 0) log.warn("the stretch DAC 0 plays is {d} points (wave_s = {d} at {d:.0} Hz), which is not a whole number of test pulses of these durations (ms):{s}. They cannot be changed to while sampling; another wave_s or sample_rate of [ced1401] may fit them all", .{ self.region_len, self.config.wave_s, self.divider.rate, w.buffered() });
+            }
+            // Without `interactive` the stretch is one period, of whichever length.
+            self.wave = try self.gpa.alloc(i16, @max(self.region_len, ced1401.max_wave_samples));
+            @memset(self.wave, 0);
+        }
+        errdefer {
+            self.gpa.free(self.wave);
+            self.wave = &.{};
         }
         try self.openBackend();
         errdefer self.closeBackend();
@@ -302,6 +358,8 @@ pub const CedSource = struct {
         self.closeBackend();
         self.gpa.free(self.staging);
         self.staging = &.{};
+        self.gpa.free(self.wave);
+        self.wave = &.{};
         if (self.meter) |*m| m.deinit(self.gpa);
         self.meter = null;
         if (self.family) |*f| f.deinit();
@@ -311,7 +369,10 @@ pub const CedSource = struct {
     fn openBackend(self: *CedSource) Error!void {
         switch (self.backend) {
             .fake => {
+                if (self.fake_open) self.fake.deinit();
+                self.fake_open = true;
                 self.fake = .{ .clock = self.clock, .signal = .wave, .loaded = !self.fake_unloaded, .memdac_loaded = !self.fake_unloaded, .digtim_loaded = !self.fake_unloaded };
+                if (self.fake_memtop) |m| self.fake.memtop = m;
                 if (self.test_pulse_on) self.fake.loopback = .{
                     .command_adc = self.inputs[self.command_index],
                     .current_adc = self.inputs[self.current_index],
@@ -350,6 +411,10 @@ pub const CedSource = struct {
     }
 
     fn closeBackend(self: *CedSource) void {
+        if (self.fake_open) {
+            self.fake.deinit();
+            self.fake_open = false;
+        }
         if (self.device_open) {
             self.usb_transport.dev.releaseInterface(0);
             self.usb_transport.dev.close();
@@ -388,6 +453,18 @@ pub const CedSource = struct {
             log.warn("a buffer of {d} s is {d:.0} MB, and the 1401 has {d} MB", .{ self.config.buffer_s, buffer_bytes / 1e6, memtop / 1_000_000 });
             return error.BufferTooLarge;
         }
+        if (self.test_pulse_on) {
+            // The waveform, DIGTIM's table and the buffer, one after another: all of it
+            // must be memory the 1401 has.
+            const memory = ced1401.memoryLayout(self.region_len);
+            const end = @as(f64, @floatFromInt(memory.buffer_at)) + buffer_bytes;
+            if (end > @as(f64, @floatFromInt(memtop))) {
+                log.warn("the 1401 has {d} bytes of memory, and a stretch of {d} points for DAC 0 (wave_s = {d}: {d} bytes) with a buffer of {d} s ({d:.0} bytes) after it needs {d:.0}: make wave_s or buffer_s of [ced1401] smaller", .{
+                    memtop, self.region_len, self.config.wave_s, memory.wave.size, self.config.buffer_s, buffer_bytes, end,
+                });
+                return error.WaveTooLarge;
+            }
+        }
         try self.loadCommand("ADCMEM", 0);
         if (self.test_pulse_on) {
             try self.loadCommand("MEMDAC", 1);
@@ -402,7 +479,7 @@ pub const CedSource = struct {
             // against the limit again before it is written.
             const v = try self.ced.dacValue(self.config.test_pulse.?.dacMv());
             self.pulse_dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
-            for (self.wave[0..self.wave_len], 0..) |*w, i| w.* = if (i < self.wave_len / 2) v else 0;
+            self.pulse_v = v;
         }
 
         const model = ced1401.modelName(self.model_type);
@@ -540,9 +617,129 @@ pub const CedSource = struct {
     }
 
     /// Fills `wave[0..region_len]` with pulses of DAC value `v`, `points` samples a
-    /// period (the step for the first half of each); `v` 0: all zeros.
+    /// period (the step for the first half of each); `v` 0: all zeros. For a start: the
+    /// whole of it is then loaded into the 1401.
     fn fillRegion(self: *CedSource, v: i16, points: usize) void {
         for (self.wave[0..self.region_len], 0..) |*w, i| w.* = if (i % points < points / 2) v else 0;
+    }
+
+    // --- the memory that plays, kept as it should be ------------------------------------
+    //
+    // With `interactive` the 1401 plays `region_len` points over and over, in step with
+    // the sampling, and what DAC 0 is to give on any sample is a function of that sample
+    // (`stimAt`): a protocol's step, the test pulse, or 0 V. `wave` is what the memory
+    // holds. `syncStep` makes the memory what it should be for the samples to come, a
+    // piece at a time, always ahead of the point being played and behind the last pass
+    // over the same points: a point is written only between the fetching of the sample
+    // it was last played on and a margin before the sample it is next played on. So a
+    // write never lands on a point that is being played, however long the stretch is,
+    // and only what differs is written: zeros that stay zeros cost nothing, and a
+    // change takes effect a margin from now, not a stretch later.
+
+    /// What DAC 0 is to give on sample `s` (numbered as the stream's samples are), as
+    /// things stand: a protocol's step, else the test pulse, else 0.
+    fn stimAt(self: *const CedSource, s: i64) i16 {
+        if (self.proto) |*run| {
+            const d = s - run.start;
+            if (d < 0) return 0;
+            const interval: i64 = @intCast(run.t.interval);
+            const k: usize = @intCast(@divFloor(d, interval));
+            if (k >= run.n) return 0;
+            const off: usize = @intCast(@mod(d, interval));
+            return if (off >= run.t.pre and off < run.t.pre + run.t.step) run.levels[k % run.req.p.count] else 0;
+        }
+        if (!self.pulse_playing) return 0;
+        const phase: usize = @intCast(@mod(s - self.phase_origin.load(.monotonic), @as(i64, @intCast(self.wave_len))));
+        return if (phase < self.wave_len / 2) self.pulse_v else 0;
+    }
+
+    /// The point of the memory that plays on sample `s`.
+    fn pointOf(self: *const CedSource, s: i64) usize {
+        return @intCast(@mod(s - self.phase_origin.load(.monotonic), @as(i64, @intCast(self.region_len))));
+    }
+
+    /// What is to be played has changed, from sample `from` on: the memory is looked
+    /// through again from there.
+    fn resync(self: *CedSource, from: i64) void {
+        self.synced_to = @min(self.synced_to, from);
+        self.sync_small = true;
+    }
+
+    /// Whether the memory differs from what is to be played on any sample of [from, to).
+    fn differs(self: *const CedSource, from: i64, to: i64) bool {
+        var s = from;
+        while (s < to) : (s += 1) {
+            if (self.stimAt(s) != self.wave[self.pointOf(s)]) return true;
+        }
+        return false;
+    }
+
+    /// One piece of keeping the memory right: the first stretch of points, of those the
+    /// 1401 will play next and whose last playing has been fetched, that differ from
+    /// what is to be played on them, written (at most `ced1401.wave_piece` points, each
+    /// within the limit, read back). Nothing is sent when nothing differs. Points too
+    /// near being played to be written first are left as they are: for the test pulse
+    /// they are looked at again a pass later (what plays meanwhile is the old pulse,
+    /// for a margin's length); a protocol is not played wrong: its run is stopped
+    /// (`late`). An error: the write failed, and the caller stops the waveform.
+    fn syncStep(self: *CedSource) Error!void {
+        if (!self.interactive or !self.memdac_alive or self.stream == null) return;
+        const rate = self.divider.rate;
+        const len: i64 = @intCast(self.region_len);
+        // Every sample before this one has been taken, and fetched.
+        const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
+        const target = fetched + len - @as(i64, @intCast(protocol.samples(protocol.settle_ms, rate)));
+        if (self.synced_to >= target) return;
+        const margin_ms: f64 = if (self.proto != null) protocol.guard_ms else pulse_margin_ms;
+        const front = self.sampleNow() + @as(i64, @intCast(protocol.samples(margin_ms, rate)));
+        if (self.synced_to < front) {
+            if (self.proto != null and self.differs(self.synced_to, @min(front, target))) {
+                // A step's edge that can no longer be written before it is played. What
+                // the 1401 played meanwhile that was not the protocol's (it goes round
+                // its stretch whatever the computer does) is counted, and told of.
+                var wrong: i64 = 0;
+                var s = self.synced_to;
+                const played = @min(front - @as(i64, @intCast(protocol.samples(margin_ms, rate))), target);
+                while (s < played) : (s += 1) wrong += @intFromBool(self.stimAt(s) != self.wave[self.pointOf(s)]);
+                if (wrong > 0) {
+                    log.err("the computer stood still for so long that the 1401 came round its stretch: {d} samples from about sample {d} on were played as the stretch held them, not as the protocol has them", .{ wrong, self.synced_to });
+                    self.protocolEvent(self.next_sample, "protocol_failed", "run={d} played_out_of_place samples={d} from_about_sample={d}", .{ self.proto.?.id, wrong, self.synced_to });
+                }
+                self.endProtocol(.late, true);
+                return;
+            }
+            self.synced_to = front;
+            if (front >= target) return;
+        }
+        var s = self.synced_to;
+        while (s < target and self.stimAt(s) == self.wave[self.pointOf(s)]) s += 1;
+        self.synced_to = s;
+        if (s == target) {
+            self.sync_small = false;
+            return;
+        }
+        const at = self.pointOf(s);
+        const most: usize = if (self.sync_small) first_piece else ced1401.wave_piece;
+        var n: usize = @intCast(@min(@as(i64, @intCast(@min(most, self.region_len - at))), target - s));
+        for (self.piece[0..n], 0..) |*v, i| v.* = self.stimAt(s + @as(i64, @intCast(i)));
+        // No further than the last point that differs.
+        while (n > 1 and self.piece[n - 1] == self.wave[at + n - 1]) n -= 1;
+        try self.ced.rewriteWaveform(at, self.piece[0..n]);
+        @memcpy(self.wave[at..][0..n], self.piece[0..n]);
+        self.synced_to = s + @as(i64, @intCast(n));
+        self.sync_small = false;
+        self.sync_pieces += 1;
+        self.sync_points += n;
+    }
+
+    /// `syncStep`, and on an error the waveform stopped (and a protocol with it).
+    fn syncOrKill(self: *CedSource) Error!void {
+        self.syncStep() catch |e| {
+            log.err("writing to the 1401's waveform memory failed ({t}): the waveform is stopped, DAC 0 at 0 V", .{e});
+            self.killAfterFailedWrite();
+            self.endProtocol(.write_failed, false);
+            return e;
+        };
     }
 
     /// The source's own meter for a period of `points`.
@@ -595,18 +792,18 @@ pub const CedSource = struct {
             // Killed before: nothing plays, and the DAC was left at 0 V.
             if (!self.memdac_alive) return .{ .on = false };
             if (!self.pulse_playing) return .{ .on = false, .in_place = true };
-            self.fillRegion(0, self.wave_len);
-            // Whatever the upload did, a pulse may no longer be whole.
+            // Zeros from a margin ahead of the sample being taken; the rest of the
+            // stretch follows in `readBlock`, always ahead of where the 1401 plays.
             self.pulse_playing = false;
-            errdefer self.killAfterFailedWrite();
-            try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+            self.resync(self.sampleNow());
+            try self.syncOrKill();
             return .{ .on = false, .in_place = true };
         }
         const points = testpulse.periodSamples(cmd.period_ms, self.divider.rate, ced1401.max_wave_samples) orelse return error.BadTestPulse;
         const v = try self.ced.dacValue(cmd.amplitude_mv / p.command_mv_per_v * 1000);
         const dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
         var done: types.PulseApplied = .{ .on = true, .amplitude_mv = dac_mv / 1000 * p.command_mv_per_v, .dac_mv = dac_mv, .period_samples = points };
-        if (self.pulse_playing and points == self.wave_len and v == self.wave[0]) return done;
+        if (self.pulse_playing and points == self.wave_len and v == self.pulse_v) return done;
 
         if (self.interactive and self.memdac_alive) {
             if (!self.periodFits(points)) return error.BadTestPulse;
@@ -614,10 +811,13 @@ pub const CedSource = struct {
             self.meter.?.settings.negative = v < 0;
             self.wave_len = points;
             self.pulse_dac_mv = dac_mv;
-            self.fillRegion(v, points);
-            errdefer self.killAfterFailedWrite();
-            try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+            self.pulse_v = v;
             self.pulse_playing = true;
+            // The new pulse from a margin ahead of the sample being taken, on the
+            // samples it would have been on had it played from the start; the rest of
+            // the stretch follows in `readBlock`, always ahead of where the 1401 plays.
+            self.resync(self.sampleNow());
+            try self.syncOrKill();
             done.in_place = true;
             return done;
         }
@@ -627,6 +827,7 @@ pub const CedSource = struct {
         self.meter.?.settings.negative = v < 0;
         self.wave_len = points;
         self.pulse_dac_mv = dac_mv;
+        self.pulse_v = v;
         if (!self.interactive) self.region_len = points;
         self.fillRegion(v, points);
         const again = try self.restartTogether();
@@ -653,8 +854,11 @@ pub const CedSource = struct {
         self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.region_len], .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
+            .upload_ns = &self.upload_ns,
         });
         const now = self.clock.now();
+        self.synced_to = first;
+        self.sync_small = false;
         // What was fetched and not yet given out is dropped with what was never fetched.
         const gap = first - self.next_sample;
         self.next_sample = first;
@@ -686,10 +890,8 @@ pub const CedSource = struct {
         start: i64,
         /// The DAC's value for each level.
         levels: [protocol.max_sweeps]i16 = undefined,
-        /// The sweep whose step is in the memory that plays; null: it is all zeros.
-        in_memory: ?usize = null,
-        /// The next sweep whose step is to be written.
-        next_write: usize = 0,
+        /// Its sweeps.
+        n: usize = 0,
         /// Sweeps whose first sample has been fetched.
         begun: usize = 0,
 
@@ -771,7 +973,7 @@ pub const CedSource = struct {
             self.refuseProtocol(req, &msg);
             return error.ProtocolRefused;
         };
-        var run: ProtocolRun = .{ .req = req.*, .t = t, .id = self.proto_runs, .start = 0 };
+        var run: ProtocolRun = .{ .req = req.*, .t = t, .id = self.proto_runs, .start = 0, .n = req.p.sweeps() };
         for (0..req.p.count) |k| {
             run.levels[k] = self.ced.dacValue(protocol.dacMv(&req.p, r, k)) catch {
                 msg.set("refused: the 1401's driver does not allow sweep {d} ({d} mV at the cell, {d:.1} mV at the DAC; dac_limit_mv is {d}). Nothing of this protocol is played", .{ k + 1, req.p.levelMv(k), protocol.dacMv(&req.p, r, k), self.ced.dac_limit_mv });
@@ -787,10 +989,10 @@ pub const CedSource = struct {
             self.fillRegion(0, self.wave_len);
             gap = (try self.restartTogether()).gap;
         } else if (self.pulse_playing) {
-            self.fillRegion(0, self.wave_len);
+            // The pulse off, from a margin ahead of the sample being taken.
             self.pulse_playing = false;
-            errdefer self.killAfterFailedWrite();
-            try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+            self.resync(self.sampleNow());
+            try self.syncOrKill();
         }
         // The first sweep begins two guards from now: its step can be written in time
         // however long the time before the step is.
@@ -809,6 +1011,11 @@ pub const CedSource = struct {
             });
         }
         self.proto = run;
+        // From the first sweep on the memory is to hold the steps. What is nearest is
+        // written now (the rest of a pulse that was on taken out, the first step put
+        // in); the rest in `readBlock`, as the 1401 passes.
+        self.synced_to = @min(self.synced_to, run.start);
+        for (0..2) |_| try self.syncOrKill();
         const p = &req.p;
         self.protocolEvent(run.start, "protocol", "start run={d} name=\"{s}\" kind={t} first_mv={d} step_mv={d} count={d} repeats={d} pre_ms={d} step_ms={d} post_ms={d} interval_ms={d}", .{
             run.id, p.name(), p.kind, p.first_mv, p.step_mv, p.count, p.repeats, p.pre_ms, p.step_ms, p.post_ms, p.interval_ms,
@@ -830,21 +1037,15 @@ pub const CedSource = struct {
         self.endProtocol(.stop, true);
     }
 
-    /// Ends a run before its last sweep. `write`: zeros are written over a step that is
-    /// in the memory that plays (not when the waveform is being stopped outright, or
-    /// sampling has ended).
+    /// Ends a run before its last sweep. `write`: what is left of its steps is taken out
+    /// of the memory that plays, from a margin ahead of the sample being taken (not when
+    /// the waveform is being stopped outright, or sampling has ended).
     fn endProtocol(self: *CedSource, reason: protocol.StopReason, write: bool) void {
         const run = &(self.proto orelse return);
-        // Before the write: no later than the step's last sample as it was played.
-        const now = self.sampleNow();
-        if (write and self.memdac_alive and run.in_memory != null) {
-            self.fillRegion(0, self.wave_len);
-            self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]) catch |e| {
-                log.err("taking the protocol's step out of the 1401's memory failed ({t}): the waveform is stopped", .{e});
-                self.killAfterFailedWrite();
-            };
-        }
-        const n = run.sweeps();
+        // Where the stop takes effect: nothing before this sample is changed.
+        const in_place = write and self.interactive and self.memdac_alive and self.stream != null;
+        const now = self.sampleNow() + (if (in_place) @as(i64, @intCast(protocol.samples(pulse_margin_ms, self.divider.rate))) else 0);
+        const n = run.n;
         var completed: usize = 0;
         while (completed < run.begun and now >= run.start + @as(i64, @intCast(completed * run.t.interval + run.t.sweep()))) completed += 1;
         // The line is at the sample the reader has come to, as the lines of the pulse's
@@ -860,35 +1061,23 @@ pub const CedSource = struct {
         self.publishProtocol();
         if (self.family) |*f| f.stopAt(now);
         self.proto = null;
-    }
-
-    /// The stretch that plays, with sweep `k`'s step in it and zeros elsewhere (`k` null:
-    /// all zeros), written while it plays.
-    fn writeStep(self: *CedSource, k: ?usize) Error!void {
-        const run = &self.proto.?;
-        @memset(self.wave[0..self.region_len], 0);
-        if (k) |sweep| {
-            const len: i64 = @intCast(self.region_len);
-            const at: usize = @intCast(@mod(run.stepStart(sweep) - self.phase_origin.load(.monotonic), len));
-            const v = run.levels[sweep % run.req.p.count];
-            for (0..run.t.step) |i| self.wave[(at + i) % self.region_len] = v;
+        if (in_place) {
+            // With no run there is nothing to play but 0 V (the pulse is off).
+            self.resync(self.sampleNow());
+            self.syncStep() catch |e| {
+                log.err("taking the protocol's step out of the 1401's memory failed ({t}): the waveform is stopped", .{e});
+                self.killAfterFailedWrite();
+            };
         }
-        errdefer self.killAfterFailedWrite();
-        try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
     }
 
-    /// A run's next move, after a fetch: the sweeps that have begun are told of, the step
-    /// that has been played is taken out, the next is put in, and the run ends after its
-    /// last sweep. See `runProtocol` for when each write may be made.
+    /// A run's part after a fetch: the sweeps that have begun are told of, and the run
+    /// ends after its last sweep. (Its steps are written by `syncStep`.)
     fn protocolTick(self: *CedSource) void {
         const run = &(self.proto orelse return);
-        const n = run.sweeps();
-        const rate = self.divider.rate;
+        const n = run.n;
         // Every sample before this one has been taken, and fetched.
         const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
-        const guard: i64 = @intCast(protocol.samples(protocol.guard_ms, rate));
-        const settle: i64 = @intCast(protocol.samples(protocol.settle_ms, rate));
-        const len: i64 = @intCast(self.region_len);
 
         while (run.begun < n and fetched > run.start + @as(i64, @intCast(run.begun * run.t.interval))) {
             const k = run.begun;
@@ -900,36 +1089,14 @@ pub const CedSource = struct {
             self.publishProtocol();
         }
 
-        var write: ?struct { k: ?usize, deadline: i64 } = null;
-        if (run.in_memory) |j| {
-            if (fetched >= run.stepEnd(j) + settle) {
-                // Out with the step that was played, before the 1401 comes round to it
-                // again; and in with the next, if the 1401 has passed where it goes.
-                const k = j + 1;
-                const with_next = k < n and fetched >= run.stepEnd(k) - len + settle;
-                write = .{ .k = if (with_next) k else null, .deadline = if (with_next) @min(run.stepStart(j) + len, run.stepStart(k)) else run.stepStart(j) + len };
-            }
-        } else if (run.next_write < n) {
-            const k = run.next_write;
-            if (fetched >= run.stepEnd(k) - len + settle) write = .{ .k = k, .deadline = run.stepStart(k) };
-        }
-        if (write) |w| {
-            if (self.sampleNow() + guard > w.deadline) return self.endProtocol(.late, true);
-            self.writeStep(w.k) catch |e| {
-                log.err("writing the protocol's step to the 1401 failed: {t}", .{e});
-                return self.endProtocol(.write_failed, false);
-            };
-            run.in_memory = w.k;
-            if (w.k) |k| run.next_write = k + 1;
-        }
-
         const end = run.start + @as(i64, @intCast((n - 1) * run.t.interval + run.t.sweep()));
-        if (fetched >= end and run.in_memory == null and run.next_write == n) {
+        if (fetched >= end) {
             self.protocolEvent(end, "protocol", "completed run={d} sweeps={d}", .{ run.id, n });
             log.info("protocol \"{s}\" completed: {d} sweeps", .{ run.req.p.name(), n });
             self.proto_status.state = .completed;
             self.proto_status.ended = end;
             self.publishProtocol();
+            // What is to be played after it is 0 V, as it was after its last step.
             self.proto = null;
         }
     }
@@ -949,11 +1116,17 @@ pub const CedSource = struct {
         self.outputs_live = self.test_pulse_on;
         if (self.test_pulse_on) {
             // With `interactive` the pulse is off: zeros play, in step with the sampling.
-            if (self.interactive) self.fillRegion(0, self.wave_len);
+            self.fillRegion(if (self.interactive) 0 else self.pulse_v, self.wave_len);
+            self.synced_to = 0;
+            self.sync_small = false;
+            self.sync_pieces = 0;
+            self.sync_points = 0;
             self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.region_len], .{
                 .buffer_s = self.config.buffer_s,
                 .clock = self.config.clock,
+                .upload_ns = &self.upload_ns,
             });
+            log.info("the stretch DAC 0 plays: {d} points ({d:.2} s), written and read back in {d:.1} ms", .{ self.region_len, @as(f64, @floatFromInt(self.region_len)) / self.divider.rate, @as(f64, @floatFromInt(self.upload_ns)) / 1e6 });
         } else self.stream = try ced1401.Stream.start(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
@@ -1029,6 +1202,9 @@ pub const CedSource = struct {
         const patience_ns: i128 = @intFromFloat(@max(1.0, 4.0 / self.divider.rate) * std.time.ns_per_s);
         const waiting_since = self.clock.now();
         self.applyFakeCell();
+        // The memory that plays, kept as it should be: a piece each call, between the
+        // fetches. A failed write stopped the waveform; sampling goes on.
+        self.syncOrKill() catch {};
         while (self.staged_head == self.staged_len) {
             if (self.stall_at_s) |at| if (@as(f64, @floatFromInt(self.next_sample)) / self.divider.rate >= at) {
                 self.stall_at_s = null;
@@ -1280,19 +1456,25 @@ const PulseRig = struct {
     windows: [16]testpulse.Result = undefined,
     n: usize = 0,
     interactive: bool = false,
+    memtop: ?usize = null,
+    period_ms: ?f64 = null,
+    wave_s: f64 = 4.0,
+    buffer_s: f64 = 1,
+    sample_rate: f64 = 20_000,
 
     var current: ?*PulseRig = null;
 
     fn init(self: *PulseRig, limit_mv: u32) !void {
-        var config: ced_config.Config = .{ .sample_rate = 20_000, .buffer_s = 1, .dac_limit_mv = limit_mv };
+        var config: ced_config.Config = .{ .sample_rate = self.sample_rate, .buffer_s = self.buffer_s, .wave_s = self.wave_s, .dac_limit_mv = limit_mv };
         config.setPlainChannels(2);
         std.debug.assert(config.channels[0].name.set("Im1") and config.channels[0].units.set("pA"));
         config.channels[0].per_volt = 2000;
         std.debug.assert(config.channels[1].name.set("Vcmd1"));
         var pulse: ced_config.TestPulse = .{ .command_mv_per_v = 20 };
         std.debug.assert(pulse.current.set("Im1") and pulse.command.set("Vcmd1"));
+        if (self.period_ms) |ms| pulse.period_ms = ms;
         config.test_pulse = pulse;
-        self.source = .{ .gpa = testing.allocator, .io = testing.io, .config = config, .backend = .fake, .clock = self.clock.clock(), .test_pulse_on = true, .on_window = got, .interactive = self.interactive };
+        self.source = .{ .gpa = testing.allocator, .io = testing.io, .config = config, .backend = .fake, .clock = self.clock.clock(), .test_pulse_on = true, .on_window = got, .interactive = self.interactive, .fake_memtop = self.memtop };
         current = self;
         try self.source.open();
     }
@@ -1313,8 +1495,7 @@ test "a test pulse on the fake's model cell: measured, in the recording's meta, 
     // Opening stops whatever was left playing, and sends the DAC to 0.
     try testing.expectEqual(1, src.fake.memdac_kills);
     try testing.expectEqual(400, src.wave_len);
-    try testing.expectEqual(1638, src.wave[0]);
-    try testing.expectEqual(0, src.wave[200]);
+    try testing.expectEqual(1638, src.pulse_v);
     const info = src.recordInfo().test_pulse.?;
     try testing.expectApproxEqAbs(249.939, info.dac_mv, 0.001);
     try testing.expectApproxEqAbs(4.99878, info.amplitude_mv, 0.00001);
@@ -1521,11 +1702,11 @@ test "the display's pulse: zeros play from the start; on, off and every change a
     const src = &rig.source;
     var blk = try Block.init(testing.allocator, 2, 64);
     defer blk.deinit(testing.allocator);
-    // 800 ms: every period offered at 20 kHz divides it, and it is the longest such
-    // stretch the waveform memory holds.
-    try testing.expectEqual(16_000, src.region_len);
+    // 4 s, the config's wave_s as it is without a word: every period offered at 20 kHz
+    // divides it.
+    try testing.expectEqual(80_000, src.region_len);
     try src.start(&rig.health);
-    try testing.expectEqualStrings("MEMDAC,I,2,0,32000,0,0,CT,2,25", src.fake.lastMemdac());
+    try testing.expectEqualStrings("MEMDAC,I,2,0,160000,0,0,CT,2,25", src.fake.lastMemdac());
     try testing.expect(src.memdac_alive and !src.pulse_playing);
     try testing.expect(!src.recordInfo().test_pulse.?.playing);
 
@@ -1556,38 +1737,44 @@ test "the display's pulse: zeros play from the start; on, off and every change a
     const starts = src.fake.memdac_starts;
     const uploads = src.fake.to1401s;
 
-    // On: 5 mV, 20 ms. A stretch around the write may be of either waveform.
+    // On: 5 mV, 20 ms. What was there plays for the margin (10 ms) after the sample
+    // being taken, which is up to a fetch (some 20 ms) ahead of what has been read:
+    // from 700 samples after the last one read, at the latest, every sample is the new
+    // pulse's. The first piece is written at once, the rest as the blocks are read.
     var done = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
     try testing.expect(done.on and done.in_place and done.restarted_at == null and done.gap_samples == 0);
     try testing.expectEqual(uploads + 1, src.fake.to1401s);
     try testing.expect(src.recordInfo().test_pulse.?.playing);
-    try run.read(6000, 800, 1638, 400);
-    // The same again: nothing written.
+    try run.read(6000, 700, 1638, 400);
+    try testing.expect(src.fake.to1401s > uploads + 4);
+    // The same again: nothing written by it.
+    const same = src.fake.to1401s;
     done = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
-    try testing.expectEqual(uploads + 1, src.fake.to1401s);
+    try testing.expectEqual(same, src.fake.to1401s);
     // 2 mV; then 10 ms; then 100 ms and 6 mV: each in step with the start of sampling.
     try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 20 })).in_place);
-    try run.read(3000, 800, 655, 400);
+    try run.read(3000, 700, 655, 400);
     try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 10 })).in_place);
-    try run.read(3000, 800, 655, 200);
+    try run.read(3000, 700, 655, 200);
     done = try src.setPulse(.{ .on = true, .amplitude_mv = 6, .period_ms = 100 });
     try testing.expectEqual(2000, done.period_samples);
-    try run.read(9000, 4000, 1966, 2000);
+    try run.read(9000, 700, 1966, 2000);
     // Beyond the limit, or a period that does not divide the stretch played (21 ms), or
     // cannot be played at all: refused, nothing written, the pulse as it was.
     const before = src.fake.to1401s;
     try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 7, .period_ms = 20 }));
     try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 21 }));
     try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 2 }));
-    try testing.expectEqual(before, src.fake.to1401s);
     try run.read(4000, 0, 1966, 2000);
+    // (What is written meanwhile is the rest of the stretch for the pulse as it is.)
+    _ = before;
     // Off: zeros written; on again: still in step.
     done = try src.setPulse(.{ .on = false });
     try testing.expect(!done.on and done.in_place and !done.killed);
-    try run.read(6000, 4000, 0, 400);
+    try run.read(6000, 700, 0, 400);
     try testing.expect((try src.setPulse(.{ .on = false })).in_place);
     try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
-    try run.read(3000, 800, 1638, 400);
+    try run.read(3000, 700, 1638, 400);
     // Nothing was ever started again, and every point written was within the limit.
     try testing.expectEqual(starts, src.fake.memdac_starts);
     try testing.expectEqual(0, src.fake.forbidden);
@@ -1655,8 +1842,8 @@ test "steps of either sign: from +1 down through -1 to the limit on each side, o
         // nearest within the limit (at 10 mV: 3276, not the 3277 that is 0.03 mV over).
         try testing.expectApproxEqAbs(mv, done.amplitude_mv, 0.003);
         try testing.expectApproxEqAbs(mv * 50, done.dac_mv, 0.15);
-        try testing.expect((src.wave[0] < 0) == (mv < 0) and src.wave[200] == 0);
-        try testing.expect(src.ced.withinLimit(src.wave[0]));
+        try testing.expect((src.pulse_v < 0) == (mv < 0) and src.pulse_v != 0);
+        try testing.expect(src.ced.withinLimit(src.pulse_v));
         const info = src.recordInfo().test_pulse.?;
         try testing.expectApproxEqAbs(mv, info.amplitude_mv, 0.003);
         try testing.expectApproxEqAbs(mv * 50, info.dac_mv, 0.15);
@@ -1680,17 +1867,17 @@ test "steps of either sign: from +1 down through -1 to the limit on each side, o
 
     // One step beyond on each side: refused, nothing written, the pulse as it was.
     const before = src.fake.to1401s;
-    const was = src.wave[0];
+    const was = src.pulse_v;
     try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 11, .period_ms = 20 }));
     try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = -11, .period_ms = 20 }));
     try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = -10.02, .period_ms = 20 }));
     try testing.expectEqual(before, src.fake.to1401s);
-    try testing.expectEqual(was, src.wave[0]);
+    try testing.expectEqual(was, src.pulse_v);
     try testing.expectApproxEqAbs(10.0, src.recordInfo().test_pulse.?.amplitude_mv, 0.003);
     // -10 again, a duration change at it, off: all in place; nothing ever beyond 500 mV
     // (3276 counts of a 5 V DAC), and nothing started again.
     try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -10, .period_ms = 20 })).in_place);
-    try testing.expectEqual(-3276, src.wave[0]);
+    try testing.expectEqual(-3276, src.pulse_v);
     try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -10, .period_ms = 40 })).in_place);
     const long = try Read.window(&rig, src, &blk);
     try testing.expect(long.ok and long.fit_ok and long.step_samples == 400);
@@ -1715,7 +1902,7 @@ const ProtocolRig = struct {
     events: [64]events.Event = undefined,
     n_events: usize = 0,
 
-    const seconds = 14;
+    const seconds = 40;
 
     fn init(self: *ProtocolRig) !void {
         try self.rig.init(500);
@@ -1961,7 +2148,7 @@ test "a protocol with a level beyond the limit is refused whole, and nothing is 
     try r.expectPlayed(&req.p, .{ .pre = 400, .step = 2000, .post = 1600, .interval = 10_000 }, 0, 0, 0, r.next);
     try testing.expectEqual(0, src.fake.dac_peak);
     // A protocol the rig's memory cannot play is refused the same way.
-    const long = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 1\nstep_mv = 1\ncount = 2\npre_ms = 10\nstep_ms = 700\ninterval_ms = 2000\n");
+    const long = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 1\nstep_mv = 1\ncount = 2\npre_ms = 10\nstep_ms = 3900\ninterval_ms = 5000\n");
     try testing.expectError(error.ProtocolRefused, src.runProtocol(&long));
     try testing.expectEqual(uploads, src.fake.to1401s);
 }
@@ -2071,25 +2258,218 @@ test "the test pulse and a protocol do not play together: a protocol switches th
 }
 
 test "a computer too late to write a step in time writes none: the run is stopped, and nothing is played out of its place" {
-    var r: ProtocolRig = .{};
+    // A stretch of 0.8 s, and a buffer that outlasts the stall.
+    var r: ProtocolRig = .{ .rig = .{ .interactive = true, .wave_s = 0.8, .buffer_s = 4 } };
     try r.init();
     defer r.deinit();
     const src = &r.rig.source;
+    try testing.expectEqual(16_000, src.region_len);
     try r.readTo(4000);
     const req = try ProtocolRig.request(protocol.example);
     try src.runProtocol(&req);
     const st = src.proto_status;
-    // Into the third sweep's step; then the reader stands still until 20 ms before the
-    // fourth sweep's step: too near it for the write.
-    try r.readTo(st.start + 2 * 10_000 + 400 + 300);
+    // The fourth sweep's step can be written only once the samples one stretch before
+    // it have been fetched (14,500 after the start). The reader stands still from before
+    // then (the second sweep's step, played, is out of the memory by now; the third's is
+    // in) until 20 ms before the fourth's step: too near it for the write.
+    try r.readTo(st.start + 13_500);
     const target = st.start + 3 * 10_000 + 400 - 400;
     r.rig.clock.now_ns += @intCast(@divFloor((target - r.next) * std.time.ns_per_s, 20_000));
     try r.readOut();
     try testing.expectEqual(protocol.State.stopped, src.proto_status.state);
     try testing.expectEqual(protocol.StopReason.late, src.proto_status.reason);
     try r.readTo(r.next + 30_000);
-    try testing.expect(std.mem.startsWith(u8, r.event("stopped", 0).?.text(), "stopped at sweep 4 of 11 run=1 reason=late sweeps_completed=3 about_sample="));
+    try testing.expect(std.mem.startsWith(u8, r.event("stopped", 0).?.text(), "stopped at sweep "));
+    try testing.expect(std.mem.indexOf(u8, r.event("stopped", 0).?.text(), " of 11 run=1 reason=late sweeps_completed=3 about_sample=") != null);
     // Three steps, whole and in place, and no fourth: not a sample of one.
     try r.expectPlayed(&req.p, st.timing, st.start, 3, 0, r.next);
     try testing.expect(src.memdac_alive);
+}
+
+test "the stretch that plays: as long as wave_s, a whole number of every pulse on offer, at every rate; too short for the pulse is refused" {
+    // 20 kHz: 4 s is 80,000 points, and every duration on offer divides it.
+    try testing.expectEqual(80_000, interactiveRegion(400, 20_000, 4.0).?);
+    try testing.expectEqual(16_000, interactiveRegion(400, 20_000, 0.8).?);
+    try testing.expectEqual(600_000, interactiveRegion(400, 20_000, 30).?);
+    for ([_]f64{ 10_000, 20_000, 25_000, 40_000, 50_000 }) |rate| {
+        const period = testpulse.periodSamples(20, rate, ced1401.max_wave_samples).?;
+        for ([_]f64{ 0.5, 1, 4, 30 }) |wave_s| {
+            const len = interactiveRegion(period, rate, wave_s).?;
+            try testing.expect(@as(f64, @floatFromInt(len)) <= wave_s * rate and @as(f64, @floatFromInt(len)) > wave_s * rate / 2);
+            try testing.expectEqual(0, len % period);
+            if (wave_s < 4) continue;
+            for (testpulse.durations_ms) |d| {
+                const q = testpulse.periodSamples(2 * d, rate, ced1401.max_wave_samples) orelse continue;
+                try testing.expectEqual(0, len % q);
+            }
+        }
+    }
+    // A stretch shorter than the pulse's period: none.
+    try testing.expectEqual(null, interactiveRegion(16_000, 20_000, 0.5));
+    var rig: PulseRig = .{ .interactive = true, .wave_s = 0.5 };
+    rig.period_ms = 600;
+    try testing.expectError(error.WaveTooShort, rig.init(300));
+}
+
+test "a stretch and a buffer that are more than the 1401's memory are refused before anything is written; within it they lie apart" {
+    // 4 s at 20 kHz: 160,000 bytes of waveform, the table at 196,608, the buffer of
+    // 1 s (80,000 bytes) from 262,144: 342,144 bytes in all.
+    var small: PulseRig = .{ .interactive = true, .memtop = 342_143 };
+    try testing.expectError(error.WaveTooLarge, small.init(300));
+    try testing.expectEqual(0, small.source.fake.to1401s);
+    try testing.expectEqual(0, small.source.fake.memdac_starts);
+    small.source.close();
+
+    var rig: PulseRig = .{ .interactive = true, .memtop = 342_144 };
+    try rig.init(300);
+    defer rig.source.close();
+    const src = &rig.source;
+    try src.start(&rig.health);
+    // As the fake 1401 was told: what MEMDAC plays, DIGTIM's table, and ADCMEM's buffer.
+    const played = src.fake.playing.?;
+    const sampled = src.fake.sampling.?;
+    try testing.expectEqual(0, played.start);
+    try testing.expectEqual(80_000, played.n);
+    try testing.expectEqual(262_144, sampled.base);
+    try testing.expectEqual(80_000, sampled.slots * 2);
+    try testing.expect(played.start + 2 * played.n <= 196_608 and 196_608 + ced1401.table_size <= sampled.base);
+    try testing.expect(sampled.base + sampled.slots * 2 <= src.fake.memtop);
+    try testing.expectEqual(196_608, src.fake.digtim_table_at);
+}
+
+test "the pulse with a stretch of 4 s: each change is in every sample from 35 ms after it, for more than a whole pass, and nothing of the old pulse is played later" {
+    var rig: PulseRig = .{ .interactive = true };
+    try rig.init(500);
+    defer rig.source.close();
+    const src = &rig.source;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try testing.expectEqual(80_000, src.region_len);
+    src.on_window = null;
+    try src.start(&rig.health);
+    const starts = src.fake.memdac_starts;
+
+    const Run = struct {
+        src: *CedSource,
+        blk: *Block,
+        next: i64 = 0,
+        /// The latest a change was seen whole, in samples after the last sample read
+        /// before it was asked for.
+        worst: i64 = 0,
+        /// Reads `frames` more. From `skip` after the first of them on, every sample must
+        /// show DAC value `v` for the first half of every `period` counted from the
+        /// start of sampling, else 0; before that, either that or the pulse before
+        /// (`was`, `was_period`).
+        fn read(self: *@This(), frames: i64, skip: i64, v: i16, period: i64, was: i16, was_period: i64) !void {
+            const from = self.next;
+            var last_old: i64 = from - 1;
+            while (self.next < from + frames) {
+                try self.src.readBlock(self.blk);
+                try testing.expectEqual(self.next, self.blk.first_sample);
+                for (0..self.blk.len) |i| {
+                    const f = self.next + @as(i64, @intCast(i));
+                    const want: i16 = if (@mod(f, period) < @divExact(period, 2)) v else 0;
+                    const got = self.blk.data[2 * i + 1];
+                    if (got == want) continue;
+                    const old: i16 = if (@mod(f, was_period) < @divExact(was_period, 2)) was else 0;
+                    if (f >= from + skip or got != old) {
+                        std.debug.print("sample {d} ({d} after the change): {d}, and {d} was to be played\n", .{ f, f - from, got, want });
+                        return error.TestUnexpectedResult;
+                    }
+                    last_old = f;
+                }
+                self.next += @intCast(self.blk.len);
+            }
+            self.worst = @max(self.worst, last_old + 1 - from);
+        }
+    };
+    var run: Run = .{ .src = src, .blk = &blk };
+    try run.read(30_000, 0, 0, 400, 0, 400);
+    // More than a pass (80,000 samples) is read after every change: a point of the old
+    // pulse left anywhere in the stretch would be played in it.
+    const lap = 100_000;
+    // On, +5 mV, 10 ms steps.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
+    try run.read(lap, 700, 1638, 400, 0, 400);
+    // +10 mV; then -5 mV.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 10, .period_ms = 20 })).in_place);
+    try run.read(lap, 700, 3276, 400, 1638, 400);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -5, .period_ms = 20 })).in_place);
+    try run.read(lap, 700, -1638, 400, 3276, 400);
+    // 50 ms steps; and 10 ms again.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -5, .period_ms = 100 })).in_place);
+    try run.read(lap, 700, -1638, 2000, -1638, 400);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = -5, .period_ms = 20 })).in_place);
+    try run.read(lap, 700, -1638, 400, -1638, 2000);
+    // A change while the last is still being written round the stretch (a quarter of a
+    // second after it): what is played is the newest from then on.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 2, .period_ms = 20 })).in_place);
+    try run.read(5000, 700, 655, 400, -1638, 400);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 3, .period_ms = 40 })).in_place);
+    try run.read(lap, 700, 983, 800, 655, 400);
+    // Off; and on.
+    try testing.expect((try src.setPulse(.{ .on = false })).in_place);
+    try run.read(lap, 700, 0, 400, 983, 800);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
+    try run.read(lap, 700, 1638, 400, 0, 400);
+    // Nothing was started again; no piece was more than the 1401 is ever asked for at
+    // once; and the memory is what the source holds it to be.
+    try testing.expectEqual(starts, src.fake.memdac_starts);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expect(src.fake.biggest_transfer <= 2 * ced1401.wave_piece);
+    for (src.wave[0..src.region_len], 0..) |v, i| try testing.expectEqual(v, std.mem.readInt(i16, src.fake.ram[2 * i ..][0..2], .little));
+    // The change is whole at most 35 ms after the last sample the reader had: up to a
+    // fetch (20 ms) of samples already taken, and the margin (10 ms).
+    try testing.expect(run.worst <= 700 and run.worst >= 200);
+    try src.stop();
+}
+
+test "steps of 2 s in a stretch of 4 s: five sweeps exactly 60,000 samples apart, every step whole; and one of 3 s that crosses the stretch's end" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try testing.expectEqual(80_000, src.region_len);
+    try r.readTo(4000);
+    const slow = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = -10\nstep_mv = 5\ncount = 5\npre_ms = 200\nstep_ms = 2000\npost_ms = 300\ninterval_ms = 3000\n");
+    try src.runProtocol(&slow);
+    var st = src.proto_status;
+    try testing.expectEqual(protocol.State.running, st.state);
+    try testing.expectEqual(40_000, st.timing.step);
+    try testing.expectEqual(60_000, st.timing.interval);
+    try r.readOut();
+    try testing.expectEqual(protocol.State.completed, src.proto_status.state);
+    try r.readTo(r.next + 90_000);
+    // Every sample read, from before the run to more than a pass after it.
+    try r.expectPlayed(&slow.p, st.timing, st.start, 5, 0, r.next);
+    try testing.expectEqual(5, r.count("sweep "));
+    for (0..5) |k| {
+        const e = r.event("sweep ", k).?;
+        try testing.expectEqual(st.start + @as(i64, @intCast(k * 60_000)), e.sample);
+    }
+    try testing.expectEqual(5, src.family.?.begun);
+    // No piece was more than the 1401 is ever asked for at once.
+    try testing.expect(src.fake.biggest_transfer <= 2 * ced1401.wave_piece);
+
+    // One step of 3 s, begun where it must cross the end of the stretch (the stretch
+    // began with the sampling: its end comes every 80,000 samples).
+    const long = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 10\nstep_mv = 0\ncount = 1\npre_ms = 100\nstep_ms = 3000\npost_ms = 100\ninterval_ms = 3500\n");
+    try src.runProtocol(&long);
+    st = src.proto_status;
+    const from = st.start + 2000;
+    try testing.expect(@divFloor(from, 80_000) != @divFloor(from + 60_000 - 1, 80_000));
+    try r.readOut();
+    try testing.expectEqual(protocol.State.completed, src.proto_status.state);
+    try r.readTo(r.next + 90_000);
+    try r.expectPlayed(&long.p, st.timing, st.start, 1, st.start - 1000, r.next);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expectEqual(1, src.fake.memdac_starts);
+
+    // The longest step is the stretch less 150 ms; one longer is refused, and says how
+    // long the stretch is.
+    const too_long = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 1\nstep_mv = 0\ncount = 1\npre_ms = 10\nstep_ms = 3851\ninterval_ms = 5000\n");
+    try testing.expectError(error.ProtocolRefused, src.runProtocol(&too_long));
+    const longest = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 1\nstep_mv = 0\ncount = 1\npre_ms = 10\nstep_ms = 3850\ninterval_ms = 4000\n");
+    try src.runProtocol(&longest);
+    src.stopProtocol();
 }

@@ -920,24 +920,53 @@ pub const Ced1401 = struct {
     }
 
     /// Writes a waveform for DAC 0 into 1401 memory at `start`: `samples` are DAC values,
-    /// one per point. Every one is checked against `dac_limit_mv` first; one beyond it is
-    /// `error.DacLimit` and nothing is written. The memory is remembered as the waveform
-    /// (`wave`), and read back and compared: `error.DeviceError` if it differs.
+    /// one per point, as many as the caller has seen the 1401's memory to hold. Every one
+    /// is checked against `dac_limit_mv` first; one beyond it is `error.DacLimit` and
+    /// nothing is written. It goes in pieces of `wave_piece` points, each read back and
+    /// compared (`error.DeviceError` if it differs), and the memory is then remembered as
+    /// the waveform (`wave`).
     pub fn uploadWaveform(self: *Ced1401, start: usize, samples: []const i16) Error!void {
-        if (samples.len == 0 or samples.len > max_wave_samples) return error.BadArgument;
+        if (samples.len == 0) return error.BadArgument;
         for (samples) |v| {
             if (!self.withinLimit(v)) return error.DacLimit;
         }
         self.wave = null;
-        var le: [max_wave_samples]i16 = undefined;
+        var done: usize = 0;
+        while (done < samples.len) {
+            const n = @min(samples.len - done, wave_piece);
+            try self.writePiece(start + 2 * done, samples[done..][0..n]);
+            done += n;
+        }
+        self.wave = .{ .start = start, .size = 2 * samples.len };
+    }
+
+    /// Writes `samples` over the points of the waveform (`uploadWaveform`'s) from point
+    /// `first`, while `MEMDAC` may be playing it: at most `wave_piece` points, wholly
+    /// inside the waveform, every one checked against `dac_limit_mv` first (one beyond
+    /// it: `error.DacLimit`, nothing written), then read back and compared
+    /// (`error.DeviceError`). Which points may be written while they are not being
+    /// played is the caller's to know.
+    pub fn rewriteWaveform(self: *Ced1401, first: usize, samples: []const i16) Error!void {
+        const w = self.wave orelse return error.NoWaveform;
+        if (samples.len == 0 or samples.len > wave_piece or 2 * (first + samples.len) > w.size) return error.BadArgument;
+        for (samples) |v| {
+            if (!self.withinLimit(v)) return error.DacLimit;
+        }
+        try self.writePiece(w.start + 2 * first, samples);
+    }
+
+    /// One `TO1401` of at most `wave_piece` points (checked by the callers) at byte
+    /// `at`, and one `TOHOST` that reads them back.
+    fn writePiece(self: *Ced1401, at: usize, samples: []const i16) Error!void {
+        std.debug.assert(samples.len <= wave_piece);
+        var le: [wave_piece]i16 = undefined;
         @memcpy(le[0..samples.len], samples);
         toNative(le[0..samples.len]); // its own inverse: to the 1401's byte order
         const bytes = std.mem.sliceAsBytes(le[0..samples.len]);
-        try self.to1401(start, bytes);
-        var back: [max_wave_samples]i16 = undefined;
-        try self.tohost(start, std.mem.sliceAsBytes(back[0..samples.len]));
+        try self.to1401(at, bytes);
+        var back: [wave_piece]i16 = undefined;
+        try self.tohost(at, std.mem.sliceAsBytes(back[0..samples.len]));
         if (!std.mem.eql(u8, bytes, std.mem.sliceAsBytes(back[0..samples.len]))) return error.DeviceError;
-        self.wave = .{ .start = start, .size = bytes.len };
     }
 
     /// `MEMDAC,I,2,st,sz,0,repeats,clock,pre,cnt;` (manual p.43): plays the waveform last
@@ -1022,8 +1051,17 @@ pub const Region = struct {
     }
 };
 
-/// The most points in a waveform for `MEMDAC` (`Ced1401.uploadWaveform`).
+/// The most points in one period of a test pulse.
 pub const max_wave_samples = 16_384;
+
+/// The most points written to a waveform's memory in one transfer, and read back in one:
+/// 20 000 bytes each way, half of what a `TOHOST` has been seen to carry whole
+/// (`Ced1401.tohost_max`). A longer waveform goes in as many pieces as it needs.
+pub const wave_piece = 10_000;
+
+comptime {
+    std.debug.assert(2 * wave_piece <= Ced1401.tohost_max);
+}
 
 /// The 1401's samples are little-endian.
 fn toNative(samples: []i16) void {
@@ -1164,12 +1202,34 @@ pub const Stream = struct {
 // --- an output waveform and sampling, started together ---------------------------------
 
 /// Where things live in the 1401's memory when a waveform plays while sampling runs: the
-/// waveform (at most `max_wave_samples` points), `DIGTIM`'s table of slices (16 bytes
-/// each), and `ADCMEM`'s circular buffer, apart from one another.
+/// waveform from the start, `DIGTIM`'s table of slices (16 bytes each) after it, and
+/// `ADCMEM`'s circular buffer after that, apart from one another (`memoryLayout`).
 pub const wave_at = 0;
-pub const table_at = 65_536;
 pub const table_size = 64;
-pub const buffer_at = 131_072;
+
+pub const Layout = struct {
+    wave: Region,
+    table: Region,
+    /// `ADCMEM`'s buffer begins here.
+    buffer_at: usize,
+
+    /// The last byte used, and one more, with a buffer of `buffer_bytes`.
+    pub fn end(self: Layout, buffer_bytes: usize) usize {
+        return self.buffer_at + buffer_bytes;
+    }
+};
+
+/// The layout for a waveform of `wave_points`: the table at the next multiple of 65 536
+/// bytes after the waveform, and the buffer 65 536 after the table. (A waveform of up to
+/// 32 768 points has the table at 65 536 and the buffer at 131 072, as the rig first ran.)
+pub fn memoryLayout(wave_points: usize) Layout {
+    const unit = 65_536;
+    const wave: Region = .{ .start = wave_at, .size = 2 * wave_points };
+    const table_at = @max(unit, (wave.start + wave.size + unit - 1) / unit * unit);
+    const layout: Layout = .{ .wave = wave, .table = .{ .start = table_at, .size = table_size }, .buffer_at = table_at + unit };
+    std.debug.assert(!layout.wave.overlaps(layout.table) and layout.table.start + layout.table.size <= layout.buffer_at and layout.wave.start + layout.wave.size <= layout.table.start);
+    return layout;
+}
 
 pub const CommandFiles = struct {
     adcmem: ?[]const u8 = null,
@@ -1184,6 +1244,8 @@ pub const TogetherOptions = struct {
     /// Which of the three commands were loaded now (they were not in the 1401), for the
     /// caller to report: ADCMEM, MEMDAC, DIGTIM.
     loaded_now: ?*[3]bool = null,
+    /// How long writing the waveform into the 1401 and reading it back took, in ns.
+    upload_ns: ?*i128 = null,
 };
 
 /// Plays `wave` (DAC values, one per frame of the sampling) on DAC 0, over and over for
@@ -1203,10 +1265,11 @@ pub const TogetherOptions = struct {
 /// sent. On any error everything is stopped and DAC 0 returned to 0 V (`stopOutputs`).
 pub fn startTogether(ced: *Ced1401, channels: []const u8, rate_hz: f64, wave: []const i16, options: TogetherOptions) Error!Stream {
     if (channels.len == 0 or channels.len > max_channels) return error.BadArgument;
-    if (wave.len == 0 or wave.len > max_wave_samples) return error.BadArgument;
+    if (wave.len == 0) return error.BadArgument;
     for (wave) |v| {
         if (!ced.withinLimit(v)) return error.DacLimit;
     }
+    const layout = memoryLayout(wave.len);
     const div = try clockDivider(rate_hz, channels.len, options.clock);
     // The DAC moves once a frame: the ADC's divider times the channels.
     const dac = dividerPair(@as(u64, div.pre) * div.cnt * channels.len) orelse return error.NoClockDivider;
@@ -1220,18 +1283,20 @@ pub fn startTogether(ced: *Ced1401, channels: []const u8, rate_hz: f64, wave: []
     errdefer ced.stopOutputs() catch {};
     _ = try ced.readDacRange();
     _ = try ced.dac0(0);
-    try ced.uploadWaveform(wave_at, wave);
+    const upload_from = ced.clock.now();
+    try ced.uploadWaveform(layout.wave.start, wave);
+    if (options.upload_ns) |ns| ns.* = ced.clock.now() - upload_from;
     try ced.send("EVENT,D,24;EVENT,M,0;");
     try ced.startMemdac(0, options.clock, true, dac[0], dac[1]);
     var stream = try Stream.start(ced, channels, rate_hz, .{
         .buffer_s = options.buffer_s,
         .clock = options.clock,
-        .base = buffer_at,
+        .base = layout.buffer_at,
         .armed = true,
     });
     errdefer stream.running = false;
     var text: [48]u8 = undefined;
-    try ced.send(std.fmt.bufPrint(&text, "DIGTIM,SI,{d},{d};", .{ table_at, table_size }) catch unreachable);
+    try ced.send(std.fmt.bufPrint(&text, "DIGTIM,SI,{d},{d};", .{ layout.table.start, layout.table.size }) catch unreachable);
     // E3 and E4 low, then high (both commands start), then low again.
     try ced.send("DIGTIM,A,24,0,2;DIGTIM,A,24,24,2;DIGTIM,A,24,0,2;DIGTIM,OB;");
     const e = try ced.err();

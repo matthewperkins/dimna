@@ -637,7 +637,10 @@ const ProtocolRun = struct {
         const period: usize = @intFromFloat(@round(pulse.period_ms / 1000 * div.rate));
         const rig: dimna.protocol.Rig = .{
             .sample_rate = div.rate,
-            .region_samples = dimna.ced_source.interactiveRegion(period, div.rate),
+            .region_samples = dimna.ced_source.interactiveRegion(period, div.rate, config.wave_s) orelse {
+                log.err("wave_s = {d} of [ced1401] is shorter than one period of the test pulse ({d} ms)", .{ config.wave_s, pulse.period_ms });
+                return false;
+            },
             .dac_limit_mv = config.dac_limit_mv,
             .command_mv_per_v = pulse.command_mv_per_v,
         };
