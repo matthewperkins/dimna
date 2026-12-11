@@ -14,7 +14,7 @@
 //! the numbers of that stage, and the test pulse's controls; under them the notes, when
 //! Notes is open. Along the top two rows across the whole display:
 //!   - "dimna", the instruments this run acquires from or drives (`Options.title`, and
-//!     what `addInstrument` appended), and at the right "Stop test pulse" (F12);
+//!     what `addInstrument` appended), and at the right "Stop output" (F12);
 //!   - Record or Stop recording with the recording's state beside it, and at the right
 //!     Notes, which opens and closes the notes in the column.
 //! Neither row is a second way of recording or of writing notes. The recording's state
@@ -139,7 +139,7 @@ pub const dim_sweeps_shown = 32;
 pub const max_instruments = 4;
 /// Between two instruments in the top row.
 const instrument_separator = " \u{B7} ";
-const stop_label = "Stop test pulse   F12";
+const stop_label = "Stop output   F12";
 
 /// A sampling rate as the top row writes it: "20 kHz", "12.5 kHz", "500 Hz"; a rate that
 /// is not a round number of Hz to two decimals at most ("19.23 kHz").
@@ -2245,7 +2245,7 @@ test "bath: the pipette's resistance large, the levels marked, a point on the st
     // The top bar, the three panels' titles and the column.
     try TestRig.expectHas(text, "dimna");
     try TestRig.expectHas(text, "simulated CED Power1401 20 kHz");
-    try TestRig.expectHas(text, "Stop test pulse   F12");
+    try TestRig.expectHas(text, "Stop output   F12");
     try TestRig.expectHas(text, "Im1");
     try TestRig.expectHas(text, "test pulse +5 mV, 10 ms, 50 Hz");
     try TestRig.expectHas(text, "16 pulses and their mean");
@@ -2905,7 +2905,7 @@ test "a long pulse on a wide scale: the traces never take the room the text need
         const text = try rig.drawAt(size[0], size[1]);
         defer testing.allocator.free(text);
         // Everything of the Cell column, which is drawn after the traces.
-        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "+5 mV", "50 ms", "overlay", "8 pulses", "by the step's duration", "Stop test pulse   F12" }) |string| try TestRig.expectHas(text, string);
+        for ([_][]const u8{ "Ra  access", "Rm  membrane", "Cm  capacitance", "holding current", "noise, rms", "total resistance", "test pulse", "off", "on", "+5 mV", "50 ms", "overlay", "8 pulses", "by the step's duration", "Stop output   F12" }) |string| try TestRig.expectHas(text, string);
         try TestRig.expectHas(text, "+250 mV on DAC 0; limit \u{B1}300 mV (\u{B1}6 mV at the cell)");
         // And room to spare.
         try testing.expect(rig.quads + 500 <= rig.vertices.len / 6);
@@ -2973,7 +2973,7 @@ test "the first row names what is acquired from and nothing else; more instrumen
     // not talk to, no time base, no frame rate, no choice of mode.
     try TestRig.expectHas(text, "dimna");
     try TestRig.expectHas(text, "simulated CED Power1401 20 kHz");
-    try TestRig.expectHas(text, "Stop test pulse   F12");
+    try TestRig.expectHas(text, "Stop output   F12");
     for ([_][]const u8{ "700B", "Master-8", "fps", "extracellular", "patch", "ms/div" }) |absent| {
         try testing.expect(std.mem.indexOf(u8, text, absent) == null);
     }

@@ -4488,7 +4488,7 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     text = try frameText(gpa, st);
     try testing.expect(std.mem.startsWith(u8, text, "== t: 0 draws, 0 fills"));
     try testing.expect(lineWith(text, "text", "\u{25BE} Cell") != null);
-    try testing.expect(lineWith(text, "text", "Stop test pulse   F12") != null);
+    try testing.expect(lineWith(text, "text", "Stop output   F12") != null);
     gpa.free(text);
 
     // The pointer over the Cell column, where p switches the pulse.
@@ -4543,7 +4543,7 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     try testing.expectEqual(46, patch.notes_box[1]);
     try testing.expect(patch.stop_box[1] + patch.stop_box[3] <= 46);
     // The stop button is drawn after the bar.
-    try testing.expect(std.mem.indexOf(u8, text, "rect 0 0 1000 46 ").? < std.mem.indexOf(u8, text, "\"Stop test pulse   F12\"").?);
+    try testing.expect(std.mem.indexOf(u8, text, "rect 0 0 1000 46 ").? < std.mem.indexOf(u8, text, "\"Stop output   F12\"").?);
     try testing.expect(lineWith(text, "text", "Stop recording") != null);
     try testing.expect(lineWith(text, "text", "REC 1:23") != null);
     try testing.expect(lineWith(text, "text", "2 gaps in the recording") != null);
