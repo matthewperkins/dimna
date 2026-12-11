@@ -376,6 +376,9 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
             a.scheme_image = e.value.string;
         } else if (std.mem.eql(u8, e.key, "scheme_invent") and e.value == .boolean) {
             a.scheme_invent = e.value.boolean;
+        } else if (std.mem.eql(u8, e.key, "protocol_dir")) {
+            // Read with the 1401's part of the config, which says what is wrong with it
+            // (ced_config.zig).
         } else if (std.mem.eql(u8, e.key, "tearing") and e.value == .boolean) {
             a.tearing = e.value.boolean;
             // Windows has one present mode for each (`windowsModes`).
@@ -927,6 +930,39 @@ test "what is wrong in the config is said with its line, key and value, and what
         \\sample_rate = 20000
     , null));
     try std.testing.expectEqual(0, report_mod.report.count);
+}
+
+test "protocols are files of a folder, not part of the config: protocol_dir names the folder; a protocol table in the config is said to be in the wrong place, and enables nothing" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    report_mod.report = .{};
+    var a = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena, "protocol_dir = \"/data/protocols\"\n", null));
+    try std.testing.expectEqual(0, report_mod.report.count);
+    try std.testing.expectEqualStrings("/data/protocols", a.ced.protocol_dir.get());
+    // Without the key: the folder in the home folder.
+    a = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena, "source = \"ced1401\"\n", null));
+    try std.testing.expectEqualStrings("~/dimna-protocols", a.ced.protocol_dir.get());
+    // Not a path: said once, and the default kept.
+    report_mod.report = .{};
+    a = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena, "protocol_dir = 7\n", null));
+    try std.testing.expectEqual(1, report_mod.report.count);
+    try std.testing.expect(std.mem.indexOf(u8, report_mod.report.first(), "line 1: protocol_dir = 7 is not a folder's path in quotes") != null);
+    try std.testing.expectEqualStrings("~/dimna-protocols", a.ced.protocol_dir.get());
+    // A protocol written as a table of the config: there is no such table, the warning
+    // says where protocols go, and no output is enabled by it.
+    report_mod.report = .{};
+    a = try parseArgs(&.{"dimna"}, try dimna.toml.parse(arena,
+        \\source = "ced1401"
+        \\[[ced1401.protocol]]
+        \\name = "IV"
+        \\kind = "steps"
+        \\first_mv = -10
+        \\
+    , null));
+    try std.testing.expectEqual(1, report_mod.report.count);
+    try std.testing.expect(std.mem.indexOf(u8, report_mod.report.first(), "line 3: there is no table 'ced1401.protocol' (the table above this line): protocols are files in the protocols folder (~/dimna-protocols, or protocol_dir), one protocol a file, not tables of the config") != null);
+    try std.testing.expect(a.ced.dac_limit_mv == 0 and a.ced.test_pulse == null);
 }
 
 test "a mistake in the 1401's part of the config: no output is enabled, the hardware is not guessed, and dimna starts" {

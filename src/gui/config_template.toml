@@ -16,6 +16,11 @@
 # Where recordings go: one folder per session beneath it. "~/" is your own folder.
 #record_dir = "~/dimna-recordings"
 
+# Where the protocol files are looked for (with a CED 1401 and its patch display: a
+# protocol is a small file of its own there, see docs/ced1401.md). dimna only reads this
+# folder: it never makes it or writes in it.
+#protocol_dir = "~/dimna-protocols"
+
 # ---- The display ----
 
 # Fullscreen on this monitor. Names are the system's: DP-2 on Linux, DISPLAY1 on Windows;

@@ -385,6 +385,8 @@ pub const Acquisition = struct {
             },
         };
         _ = self.max_apply_us.fetchMax(@intCast(t0.untilNow(self.io, .awake).toMicroseconds()), .monotonic);
+        // What the source itself says of the change (a protocol ended by it) comes first.
+        while (self.source.takeEvent()) |e| _ = self.events.push(e);
         if (has_event) _ = self.events.push(ev);
         // What the source holds now, before the count that lets `takeFailure` read it.
         const now = self.source.settings();
