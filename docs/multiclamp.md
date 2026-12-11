@@ -221,6 +221,19 @@ A scripted run of the window (`DIMNA_SCRIPT`, `amp=holding:-10`, `amp=gain:5`,
 imitated amplifier. `DIMNA_RIG_CHECK_MULTICLAMP_SET=1` lets a script press them with a
 real amplifier: it is for checking dimna at the rig, not for experiments.
 
+### Checked at the rig
+
+On 2026-12-11, on a model cell (about 513 MΩ, 10 MΩ access, 33 pF) on channel 1 in
+voltage clamp, Rf 500 MΩ, a scripted run of the window with
+`DIMNA_RIG_CHECK_MULTICLAMP_SET=1` and the test pulse at 5 mV sent, in order:
+`<I1A-286>`, `<I1A316>`, `<I1A15>` (holding -10, +10, 0 mV), `<O1G2>`, `<O1G0>`
+(gain 5, 1), `<O1F38>`, `<O1F47>` (2 kHz, 10 kHz), `<I1G2>`, `<I1G1>` (100, 20 mV/V).
+Every read-back matched. From the recording: the holding current moved by -19.2 and
++19.2 pA for -10 and +10 mV; the resistance read 513 to 516 MΩ throughout; at gain 5
+the volts at the 1401 were 5.02 times those at gain 1; the noise fell from 4.6 to 2.6 pA
+at 2 kHz and came back; at 100 mV/V the pulse of 5 mV was 50 mV at the DAC instead of
+250. The amplifier's settings afterwards were as before the run.
+
 ## Scales that follow the amplifier
 
 With a `[multiclamp]` table and the amplifier answering, dimna takes two scales from
@@ -251,6 +264,17 @@ a scale is a `scale` line of `events.tsv` at the sample from which it holds:
 60010	scale	channel=Im1 per_volt=400 was=2000 units=pA from=amplifier
 70000	scale	command_mv_per_v=100 was=20 from=amplifier
 ```
+
+The line is written when dimna has taken the new scale, which is after the change at
+the amplifier: up to about two seconds after a change made at the amplifier's own
+software (it is read about once a second), and up to about half a second after one made
+from dimna's window (the set is asked, sent and read back before the scale is taken).
+At the rig, on a model cell, the amplifier held its primary output still for about 0.2 s
+while its gain changed, and the line came about 0.13 s after the output at the new gain
+began. Treat the half second before a current channel's `scale` line as not to be
+measured. Where the test pulse's command channel is in mV at the cell, at the config's
+`command_mv_per_v`, its scale follows the command sensitivity too, with a line of its
+own: `channel=Vcmd1 per_volt=100 was=20 units=mV from=amplifier`.
 
 `meta.toml`'s `signal_per_volt` and `command_mv_per_v` are the scales as the recording
 began, and its `[multiclamp]` table says `follows_primary = true` and `follows_command
