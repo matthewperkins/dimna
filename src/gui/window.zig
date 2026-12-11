@@ -156,6 +156,8 @@ pub const Input = struct {
     left_down: bool = false,
     /// The middle mouse button is held down (for dragging the rows of a panel).
     middle_down: bool = false,
+    /// The right mouse button is held down (for the patch display's zoom box).
+    right_down: bool = false,
     /// Presses of the left, right and middle mouse buttons.
     clicks: u32 = 0,
     right_clicks: u32 = 0,

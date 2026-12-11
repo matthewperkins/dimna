@@ -13,6 +13,7 @@
 //!   click, cclick                   a left click, a Ctrl+left click
 //!   press, release                  press the left button and hold it (from then on every
 //!                                   turn has it down, as dragging does), let it go
+//!   rpress, rrelease                the right button down and held, and let go
 //!   rclick, crclick, mclick         a right click, a Ctrl+right click, a middle click
 //!   type=TEXT                       typed text
 //!   enter, esc, tab, backspace, space, left, right, pgup, pgdn, home, end, f12,
@@ -41,6 +42,7 @@ const Display = @import("display.zig").Display;
 pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, display: *Display) void {
     // A button pressed by the script stays down until it releases it.
     if (display.scripted_left) in.left_down = true;
+    if (display.scripted_right) in.right_down = true;
     while (pos.* < script.len) {
         const rest = script[pos.*..];
         const end = std.mem.indexOfScalar(u8, rest, ';') orelse rest.len;
@@ -163,6 +165,13 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             in.clicks += 1;
             in.left_down = true;
             display.scripted_left = true;
+        } else if (std.mem.eql(u8, what, "rpress")) {
+            in.right_clicks += 1;
+            in.right_down = true;
+            display.scripted_right = true;
+        } else if (std.mem.eql(u8, what, "rrelease")) {
+            in.right_down = false;
+            display.scripted_right = false;
         } else if (std.mem.eql(u8, what, "release")) {
             in.left_down = false;
             display.scripted_left = false;
@@ -190,15 +199,16 @@ fn keySteps(what: []const u8, in: *Input) void {
     for (what) |ch| {
         if (in.num_keys == in.keys.len) break;
         // The keys that are shortcuts somewhere; anything else is not a key step.
-        if (std.mem.indexOfScalar(u8, "[]-=rmftsanlowA?/`\\123456789,.'q", ch) == null) continue;
+        if (std.mem.indexOfScalar(u8, "[]-=rmftsanlowuUA?/`\\123456789,.'q", ch) == null) continue;
         // A is Shift+a, ? Shift+/: the key's character without modifiers, with Shift
         // held (as `window.zig` reports keys), and ? typed as text (as xkbcommon does).
-        if (ch == 'A' or ch == '?') in.shift = true;
+        // (U: Shift+u.)
+        if (ch == 'A' or ch == 'U' or ch == '?') in.shift = true;
         if (ch == '?' and in.text_len < in.text.len) {
             in.text[in.text_len] = '?';
             in.text_len += 1;
         }
-        in.keys[in.num_keys] = .{ .char = if (ch == 'A') 'a' else if (ch == '?') '/' else ch };
+        in.keys[in.num_keys] = .{ .char = if (ch == 'A') 'a' else if (ch == 'U') 'u' else if (ch == '?') '/' else ch };
         in.num_keys += 1;
     }
 }

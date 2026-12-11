@@ -476,6 +476,7 @@ pub const Window = struct {
             .leave => {
                 self.input.left_down = false;
                 self.input.middle_down = false;
+                self.input.right_down = false;
                 self.input.pointer_inside = false;
             },
             .motion => |m| {
@@ -485,13 +486,17 @@ pub const Window = struct {
             // BTN_LEFT, BTN_RIGHT, BTN_MIDDLE.
             .button => |b| if (b.state == .released) {
                 if (b.button == 0x110) self.input.left_down = false;
+                if (b.button == 0x111) self.input.right_down = false;
                 if (b.button == 0x112) self.input.middle_down = false;
             } else switch (b.button) {
                 0x110 => {
                     self.input.clicks += 1;
                     self.input.left_down = true;
                 },
-                0x111 => self.input.right_clicks += 1,
+                0x111 => {
+                    self.input.right_clicks += 1;
+                    self.input.right_down = true;
+                },
                 0x112 => {
                     self.input.middle_clicks += 1;
                     self.input.middle_down = true;

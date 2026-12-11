@@ -846,6 +846,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // F12 stops all stimulation, whatever else is going on: before the notes, which
         // take every key while one is typed.
         if (display.patch) |pt| pt.takeStopKey(&input);
+        if (display.patch) |pt| pt.clock_ms = @intCast(@divTrunc(nowNs(), std.time.ns_per_ms));
         // A protocol's value being typed takes every other key, as a note does.
         if (display.patch) |pt| pt.takeEntryKeys(&input);
         // ? (the key summary) before the notes: it must not start a note as / does.

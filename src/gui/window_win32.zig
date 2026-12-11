@@ -813,11 +813,20 @@ pub const Window = struct {
             w.WM_CAPTURECHANGED => {
                 in.left_down = false;
                 in.middle_down = false;
+                in.right_down = false;
                 return 0;
             },
             w.WM_RBUTTONDOWN => {
                 in.right_clicks += 1;
+                in.right_down = true;
+                // The drag goes on when the pointer leaves the window.
+                _ = w.SetCapture(hwnd);
                 self.readModifiers();
+                return 0;
+            },
+            w.WM_RBUTTONUP => {
+                in.right_down = false;
+                _ = w.ReleaseCapture();
                 return 0;
             },
             w.WM_MBUTTONDOWN => {

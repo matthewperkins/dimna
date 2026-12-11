@@ -20,6 +20,7 @@ test {
     _ = @import("pacing.zig");
     _ = @import("patch.zig");
     _ = @import("timezoom.zig");
+    _ = @import("view_history.zig");
     _ = @import("present_log.zig");
     _ = @import("scheme.zig");
     _ = @import("shape.zig");

@@ -467,6 +467,7 @@ pub const Display = struct {
     scripted_pointer: bool = false,
     /// A test script holds the left button down (`press` until `release`).
     scripted_left: bool = false,
+    scripted_right: bool = false,
     /// The display's size in pixels when it was last drawn: where input finds the lines
     /// drawn (0 before the first frame).
     size: [2]u32 = .{ 0, 0 },

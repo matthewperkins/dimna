@@ -57,6 +57,7 @@ const control = @import("control.zig");
 const session = @import("session.zig");
 const i18n = @import("i18n.zig");
 const timezoom = @import("timezoom.zig");
+const view_history = @import("view_history.zig");
 const alarmBarHeight = @import("display.zig").alarmBarHeight;
 const Input = @import("window.zig").Input;
 const testpulse = dimna.testpulse;
@@ -165,6 +166,8 @@ pub const help_keys = [_][2][]const u8{
     .{ "[  ]", "amplitude down / up 1 mV (+ and -)   } the Cell column (the blue" },
     .{ "-  =", "the step's duration down / up        } bar along its top)" },
     .{ ",  .", "fewer / more pulses drawn under their mean (0 to 16; display only)" },
+    .{ "u  Shift+u", "with a protocol's sweeps shown: the view before / after, of the last 16 (time and pA; a run of wheel clicks or arrows is one)" },
+    .{ "right drag", "over the sweeps' current: a box, which becomes what is shown, in time and in pA (over the command: in time only)" },
     .{ "n", "Run the Protocol section's protocol with the values shown there (pointer anywhere; nothing while Run is off)" },
     .{ "m", "Stop the protocol that is playing (pointer anywhere)" },
     .{ "", "(the protocol's values: - and + or the wheel, Shift for larger steps; a press on a number types it, Enter takes it, Esc leaves it)" },
@@ -362,6 +365,17 @@ pub const Patch = struct {
     /// A grab of the sweeps (the middle button, or Shift and the left): where the
     /// pointer was last, in pixels.
     grab: ?[2]f32 = null,
+    /// The right button, and the box it draws on the sweeps: where it went down, and
+    /// whether that was over the current (else the command: time only).
+    right_down: bool = false,
+    right_click: bool = false,
+    box: ?struct { from: [2]f32, on_current: bool } = null,
+    /// The last views of the sweeps (u, Shift+u), the view the last frame saw, whether
+    /// the change since was made at once (not one of a run), and the time now.
+    views: view_history.History(SweepView) = .{},
+    view_seen: SweepView = .{},
+    view_discrete: bool = false,
+    clock_ms: i64 = 0,
     middle_down: bool = false,
     middle_click: bool = false,
     shift_click: bool = false,
@@ -823,6 +837,10 @@ pub const Patch = struct {
                     const same = if (self.family) |*f| std.meta.eql(f.t, st.timing) else false;
                     if (!same) self.time.whole();
                     if (!same) self.steps_y = null;
+                    // Other times: the views kept are of spans the new sweep may not
+                    // have. They are forgotten, and this view is the first again.
+                    if (!same) self.views.clear();
+                    self.box = null;
                     self.time.drag_from = null;
                     self.grab = null;
                     self.dropFamily();
@@ -895,8 +913,26 @@ pub const Patch = struct {
     /// Shows the whole sweep, or the step's onset or its end (the tails): the buttons of
     /// the Protocol section, and w, o, t. Of the display only.
     pub fn showTime(self: *Patch, part: TimePart) void {
-        const span = self.timePart(part) orelse return;
+        const span = self.timeTarget(part) orelse return;
+        self.viewBefore();
         if (part == .whole) self.time.whole() else self.time.set(span[0], span[1], self.family.?.t.sweep());
+        self.view_discrete = true;
+    }
+
+    /// Where o and t (and their buttons) go. With the whole sweep shown: `timePart`.
+    /// Closer than that already: as much time as is shown now, moved so that the step's
+    /// start (or its end) is as far from the left as `timePart` has it (2 of 22 ms).
+    /// The time base that was set stays.
+    pub fn timeTarget(self: *const Patch, part: TimePart) ?[2]f64 {
+        const usual = self.timePart(part) orelse return null;
+        if (part == .whole or !self.time.zoomed()) return usual;
+        const f = &self.family.?;
+        const len: f64 = @floatFromInt(f.t.sweep());
+        const now = self.time.shown(f.t.sweep());
+        const width = now[1] - now[0];
+        const edge: f64 = @floatFromInt(if (part == .onset) f.t.pre else f.t.pre + f.t.step);
+        const from = std.math.clamp(edge - width * jump_before_ms / (jump_before_ms + jump_after_ms), 0, @max(0, len - width));
+        return .{ from, from + width };
     }
 
     /// Which of the three is shown now, if any.
@@ -905,13 +941,62 @@ pub const Patch = struct {
         if (!self.time.zoomed()) return .whole;
         const now = self.time.shown(f.t.sweep());
         for ([_]TimePart{ .onset, .offset }) |part| {
-            const span = self.timePart(part).?;
+            const span = self.timeTarget(part).?;
             if (@abs(span[0] - now[0]) < 0.5 and @abs(span[1] - now[1]) < 0.5) return part;
         }
         return null;
     }
 
-    pub const StepsY = struct { centre: f64, step: i32 };
+    /// `half`: half the panel in pA when it is not a 1-2-5 value (set by a box); then
+    /// `step` is the 1-2-5 step nearest above it.
+    pub const StepsY = struct {
+        centre: f64,
+        step: i32,
+        half: ?f64 = null,
+
+        pub fn halfPa(self: StepsY) f64 {
+            return self.half orelse stepValue(self.step);
+        }
+    };
+    /// What of the sweeps is shown: the time (null: the whole sweep) and the current's
+    /// scale (null: all of every sweep fits).
+    pub const SweepView = struct { span: ?[2]f64 = null, y: ?StepsY = null };
+
+    fn sweepView(self: *const Patch) SweepView {
+        return .{ .span = self.time.span, .y = self.steps_y };
+    }
+
+    /// Before a change of the view that is made at once: a run of changes that still
+    /// waits (wheel clicks, arrows) is an entry of its own first.
+    fn viewBefore(self: *Patch) void {
+        self.views.flush(self.sweepView());
+    }
+
+    /// Kept up with the view, once a frame: a change made at once is an entry, a run of
+    /// changes one entry when it has rested (`view_history`), and a grab that is held
+    /// does not rest.
+    fn trackView(self: *Patch) void {
+        const now = self.sweepView();
+        if (self.views.len == 0 or self.view_discrete) {
+            self.views.push(now);
+        } else if (!std.meta.eql(now, self.view_seen)) {
+            self.views.moved(self.clock_ms);
+        }
+        if (self.views.pending and (self.grab != null or self.left_down or self.right_down)) self.views.moved(self.clock_ms);
+        _ = self.views.tick(now, self.clock_ms);
+        self.view_seen = now;
+        self.view_discrete = false;
+    }
+
+    /// u and Shift+u: the view before, or the one after. At either end nothing.
+    pub fn stepView(self: *Patch, back: bool) void {
+        if (self.family == null) return;
+        const now = self.sweepView();
+        const to = (if (back) self.views.undo(now) else self.views.redo(now)) orelse return;
+        self.time.span = to.span;
+        self.steps_y = to.y;
+        self.view_seen = to;
+    }
     /// The closest and the widest the sweeps' current scale goes: half the panel 1 pA
     /// (0.25 pA a division) to 1 uA.
     pub const y_step_least = 0;
@@ -934,8 +1019,14 @@ pub const Patch = struct {
     /// fraction `frac` of the plot's height (0 its top) staying where it is.
     pub fn zoomY(self: *Patch, by: i32, frac: f64) void {
         const now = self.stepsScale();
-        const step = std.math.clamp(now.step + by, y_step_least, y_step_most);
-        const at = now.centre + (1 - 2 * frac) * stepValue(now.step);
+        var step = std.math.clamp(now.step + by, y_step_least, y_step_most);
+        if (now.half) |half| {
+            // From a scale a box set: to the 1-2-5 step next below or above it.
+            step = y_step_least;
+            while (step < y_step_most and stepValue(step) < half * (1 - 1e-9)) step += 1;
+            if (by < 0) step = @max(y_step_least, step - 1) else if (stepValue(step) <= half * (1 + 1e-9)) step = @min(y_step_most, step + 1);
+        }
+        const at = now.centre + (1 - 2 * frac) * now.halfPa();
         self.steps_y = .{ .centre = at - (1 - 2 * frac) * stepValue(step), .step = step };
     }
 
@@ -943,15 +1034,24 @@ pub const Patch = struct {
     /// each; positive: what is drawn moves down, larger values come into view).
     pub fn panY(self: *Patch, divisions: f64) void {
         const now = self.stepsScale();
-        self.steps_y = .{ .centre = now.centre + divisions * stepValue(now.step) / 4, .step = now.step };
+        self.steps_y = .{ .centre = now.centre + divisions * now.halfPa() / 4, .step = now.step, .half = now.half };
     }
 
     /// The current's scale fitted, once, to what is shown of the bright sweep: the
     /// samples of it in the time shown, with a little room, on a 1-2-5 step. Nothing
     /// fits itself afterwards.
+    /// The current's scale fits all of every sweep again, by itself.
+    pub fn allY(self: *Patch) void {
+        self.viewBefore();
+        self.steps_y = null;
+        self.view_discrete = true;
+    }
+
     pub fn fitY(self: *Patch) void {
         const fam = &(self.family orelse return);
         const sw = self.shownSweep() orelse return;
+        self.viewBefore();
+        self.view_discrete = true;
         const counts = fam.current(sw);
         const span = self.time.shown(fam.t.sweep());
         const first: usize = @intFromFloat(@max(0, @floor(span[0])));
@@ -1029,13 +1129,71 @@ pub const Patch = struct {
         const len = fam.t.sweep();
         const over = inBox(cur, self.mouse) or inBox(cmd, self.mouse);
         if (self.click and self.left_down and over) self.time.press(self.mouse[0]);
-        if (!self.left_down and self.time.drag_from != null) _ = self.time.release(self.mouse[0], cur[0], cur[2], len);
+        if (!self.left_down and self.time.drag_from != null) {
+            self.viewBefore();
+            if (self.time.release(self.mouse[0], cur[0], cur[2], len)) self.view_discrete = true;
+        }
         if (!over or cur[2] <= 0) return;
         const frac: f64 = (self.mouse[0] - cur[0]) / cur[2];
         if (self.time_wheel != 0) self.time.zoomAbout(frac, @exp(@as(f64, self.time_wheel) * (@log(1.5) / 15.0)), len);
         // Fingers apart: closer.
         if (self.pinch != 1) self.time.zoomAbout(frac, 1 / @as(f64, self.pinch), len);
         if (self.pan_wheel != 0) self.time.pan(@as(f64, self.pan_wheel) / 150.0, len);
+    }
+
+    /// The right button on the sweeps: held and moved it draws a box, and let go the
+    /// box is what is shown, its time across both panels and (drawn on the current) its
+    /// pA exactly, top to bottom. Drawn on the command it sets the time only. A box
+    /// under `TimeZoom.drag_least_px` either way is not a zoom.
+    fn stepsBoxInput(self: *Patch, cur: Box, cmd: Box) void {
+        const fam = &(self.family orelse {
+            self.box = null;
+            return;
+        });
+        if (self.right_click and self.right_down and (inBox(cur, self.mouse) or inBox(cmd, self.mouse))) {
+            self.box = .{ .from = self.mouse, .on_current = inBox(cur, self.mouse) };
+            return;
+        }
+        const b = self.box orelse return;
+        if (self.right_down) return;
+        self.box = null;
+        const m = self.boxMarked(b.from, b.on_current, cur) orelse return;
+        const len = fam.t.sweep();
+        self.viewBefore();
+        const t0 = self.time.sampleAt((m[0] - cur[0]) / cur[2], len);
+        const t1 = self.time.sampleAt((m[2] - cur[0]) / cur[2], len);
+        if (b.on_current) {
+            const plot = self.steps_plot;
+            const now = self.stepsScale();
+            const height = plot.bottom - plot.top;
+            const hi = now.centre + (1 - 2 * @as(f64, (m[1] - plot.top) / height)) * now.halfPa();
+            const lo = now.centre + (1 - 2 * @as(f64, (m[3] - plot.top) / height)) * now.halfPa();
+            const half = std.math.clamp((hi - lo) / 2, y_half_least, stepValue(y_step_most));
+            var step: i32 = y_step_least;
+            while (step < y_step_most and stepValue(step) < half) step += 1;
+            self.steps_y = .{ .centre = (hi + lo) / 2, .step = step, .half = if (stepValue(step) == half) null else half };
+        }
+        self.time.set(t0, t1, len);
+        self.view_discrete = true;
+    }
+
+    /// The closest a box sets the current's scale: half the panel 0.25 pA.
+    pub const y_half_least = 0.25;
+
+    /// The box as it is marked now: left, top, right, bottom in pixels, within the
+    /// panel's width and (on the current) the plot's height; null: too small to be one.
+    fn boxMarked(self: *const Patch, from: [2]f32, on_current: bool, cur: Box) ?[4]f32 {
+        const least = timezoom.TimeZoom.drag_least_px;
+        const x0 = std.math.clamp(@min(from[0], self.mouse[0]), cur[0], cur[0] + cur[2]);
+        const x1 = std.math.clamp(@max(from[0], self.mouse[0]), cur[0], cur[0] + cur[2]);
+        if (x1 - x0 < least or cur[2] <= 0) return null;
+        if (!on_current) return .{ x0, 0, x1, 0 };
+        const plot = self.steps_plot;
+        if (plot.bottom <= plot.top) return null;
+        const y0 = std.math.clamp(@min(from[1], self.mouse[1]), plot.top, plot.bottom);
+        const y1 = std.math.clamp(@max(from[1], self.mouse[1]), plot.top, plot.bottom);
+        if (y1 - y0 < least) return null;
+        return .{ x0, y0, x1, y1 };
     }
 
     /// The sealing screen, or the sweeps of the last protocol.
@@ -1289,6 +1447,8 @@ pub const Patch = struct {
             self.shift_click = in.shift and !in.ctrl and !in.alt;
         }
         if (in.middle_clicks > 0) self.middle_click = true;
+        self.right_down = in.right_down;
+        if (in.right_clicks > 0) self.right_click = true;
         self.shift_held = in.shift;
         self.middle_down = in.middle_down;
         self.left_down = in.left_down;
@@ -1324,8 +1484,9 @@ pub const Patch = struct {
                 if (k.is('w') or k.isNamed(.backspace)) self.showTime(.whole);
                 if (k.is('o')) self.showTime(.onset);
                 if (k.is('t')) self.showTime(.offset);
-                if (k.is('a')) self.steps_y = null;
+                if (k.is('a')) self.allY();
                 if (k.is('f')) self.fitY();
+                if (k.is('u')) self.stepView(!in.shift);
                 // A division up or down; a tenth of the time shown earlier or later.
                 if (k.isNamed(.up)) self.panY(1);
                 if (k.isNamed(.down)) self.panY(-1);
@@ -1567,8 +1728,10 @@ pub const Patch = struct {
             const cmd: Box = .{ 0, bar_h + cur[3], col_x, steps_cmd_h };
             self.current_box = cur;
             self.steps_boxes = .{ cur, cmd };
+            self.stepsBoxInput(cur, cmd);
             self.stepsYInput(cur, cmd);
             self.stepsTimeInput(cur, cmd);
+            if (self.family != null) self.trackView();
             self.drawSteps(batch, cur, cmd, line_h);
             batch.rect(0, cmd[1], col_x, 1, divider);
             batch.rect(col_x, bar_h, 1, h - bar_h, divider);
@@ -1581,6 +1744,7 @@ pub const Patch = struct {
             self.pan_wheel = 0;
             self.pinch = 1;
             self.middle_click = false;
+            self.right_click = false;
             return;
         }
         // The wheel over the current: its scale, a 1-2-5 step a click.
@@ -1613,6 +1777,7 @@ pub const Patch = struct {
         self.time.drag_from = null;
         self.grab = null;
         self.middle_click = false;
+        self.right_click = false;
     }
 
     /// The two rows along the top, but for the stop button (`drawStop`).
@@ -1890,14 +2055,25 @@ pub const Patch = struct {
         // The current's scale: all that has come of every sweep fits, on a 1-2-5 step,
         // until the owner sets it (`stepsScale`); then it is the owner's.
         const y_scale = self.stepsScale();
-        const half = stepValue(y_scale.step);
+        const half = y_scale.halfPa();
         const top = r[1] + 2 * line_h + 14;
         const bottom = r[1] + r[3] - line_h - 6;
         self.steps_plot = .{ .top = top, .bottom = bottom, .centre = y_scale.centre, .step = y_scale.step };
         const view: View = .{ .x = r[0], .w = r[2], .top = top, .bottom = bottom, .centre = y_scale.centre, .half = half };
-        // A tick a division, and the pA at every other one.
+        // A tick a division, and the pA at every other one. A scale a box set is not
+        // 1-2-5 of the panel: its ticks are at round values, wherever those fall.
         const div = half / 4;
-        for (0..9) |k| {
+        if (y_scale.half != null) {
+            const tick = timezoom.tickStep(2 * half, 8);
+            const places = timezoom.tickDecimals(tick);
+            var n = @ceil((y_scale.centre - half) / tick - 1e-9);
+            while (n * tick <= y_scale.centre + half + tick * 1e-9) : (n += 1) {
+                const y = @round(view.y(n * tick));
+                batch.rect(r[0], y, 5, 1, theme.text_dim);
+                if (@mod(n, 2) != 0 or y - line_h - 1 < top - line_h) continue;
+                _ = batch.label(r[0] + 8, y - line_h - 1, std.fmt.bufPrint(&buf, "{d:.[1]} pA", .{ if (n == 0) 0 else n * tick, places }) catch "", theme.text_dim);
+            }
+        } else for (0..9) |k| {
             const y = @round(top + (bottom - top) * @as(f32, @floatFromInt(k)) / 8);
             batch.rect(r[0], y, 5, 1, theme.text_dim);
             if (k % 2 == 0) continue;
@@ -1948,7 +2124,12 @@ pub const Patch = struct {
         // The titles; the bright sweep's label; the time axis, from the step's start.
         var x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(0), theme.text_bright) + 8;
         x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "protocol \"{s}\"", .{self.family_p.name()}) catch "", theme.text_dim) + 8;
-        x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "", theme.text_dim) + 8;
+        // A scale a box set has no round division: what the panel spans is said.
+        const scale_text = if (y_scale.half != null)
+            std.fmt.bufPrint(&buf, "{d:.[1]} pA shown", .{ 2 * half, @as(usize, if (2 * half >= 100) 0 else if (2 * half >= 10) 1 else 2) }) catch ""
+        else
+            std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "";
+        x = batch.label(x, r[1] + 5, scale_text, theme.text_dim) + 8;
         if (begun > 0) _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} of {d} sweeps", .{ begun, fam.sweeps.len }) catch "", theme.text_dim);
         if (shown) |sw| {
             const sweep = &fam.sweeps[sw];
@@ -1989,6 +2170,27 @@ pub const Patch = struct {
             const says = std.fmt.bufPrint(&buf, "{d:.[2]} ms shown, from {d:.[2]}   (w: the whole sweep)", .{ width_ms, if (@abs(from_ms) < 5e-7) 0 else from_ms, places }) catch "";
             _ = batch.label(r[0] + r[2] - batch.font.width(says) - 10, r[1] + line_h + 9, says, theme.text_dim);
         }
+        // A box in progress: its outline, and its time and its pA.
+        if (self.box) |b| if (self.boxMarked(b.from, b.on_current, r)) |m| {
+            const panel = if (b.on_current) r else c;
+            const y0 = if (b.on_current) m[1] else panel[1];
+            const y1 = if (b.on_current) m[3] else panel[1] + panel[3];
+            batch.rect(m[0], y0, m[2] - m[0], y1 - y0, theme.zoom_wash);
+            for ([_]f32{ m[0], m[2] }) |edge| batch.rect(edge, y0, 1, y1 - y0, theme.text_bright);
+            for ([_]f32{ y0, y1 }) |edge| batch.rect(m[0], edge, m[2] - m[0] + 1, 1, theme.text_bright);
+            const span_ms = (self.time.sampleAt((m[2] - r[0]) / r[2], len) - self.time.sampleAt((m[0] - r[0]) / r[2], len)) * ms_per_sample;
+            const t_places: usize = if (span_ms < 2) 3 else if (span_ms < 20) 2 else 1;
+            var says: []const u8 = "";
+            if (b.on_current) {
+                const span_pa = @as(f64, (m[3] - m[1]) / (bottom - top)) * 2 * half;
+                const p_places: usize = if (span_pa < 2) 2 else if (span_pa < 20) 1 else 0;
+                says = std.fmt.bufPrint(&buf, "{d:.[2]} ms, {d:.[3]} pA", .{ span_ms, span_pa, t_places, p_places }) catch "";
+            } else says = std.fmt.bufPrint(&buf, "{d:.[1]} ms", .{ span_ms, t_places }) catch "";
+            // Above the box, or inside its top where there is no room above.
+            const text_y = if (y0 - line_h - 3 >= panel[1] + line_h + 4) y0 - line_h - 3 else y0 + 3;
+            const text_x = std.math.clamp(m[0] + 4, r[0] + 4, @max(r[0] + 4, r[0] + r[2] - batch.font.width(says) - 6));
+            _ = batch.label(text_x, text_y, says, theme.text_bright);
+        };
         // A drag in progress: what is marked, and its start, end and width.
         if (self.time.marked(self.mouse[0], r[0], r[2])) |px| {
             for ([_]Box{ r, c }) |b| {
@@ -2177,7 +2379,7 @@ pub const Patch = struct {
             for ([_][]const u8{ "all", "fit" }, &self.y_boxes, 0..) |label, *box, which| {
                 box.* = .{ ui.x, ui.y, @round(batch.font.width(label)) + 18, line_h + 8 };
                 if (ui.button(label, which == 0 and self.steps_y == null)) {
-                    if (which == 0) self.steps_y = null else self.fitY();
+                    if (which == 0) self.allY() else self.fitY();
                 }
             }
             if (hints) ui.text("a  f   wheel, and the middle button to move", theme.text_dim);
@@ -5606,4 +5808,272 @@ test "the column gives way where the window is low: at 1400 x 870 and at 1000 x 
     try z.rig.press(&p.cell_heading_box);
     try z.frame();
     try testing.expect(p.cell_shown and p.on_box[2] > 0);
+}
+
+/// The right button there (`pressed`: it went down now), held or not, and a frame.
+fn rightAt(z: *ZoomRig, x: f32, y: f32, down: bool, pressed: bool) ![]u8 {
+    var in: Input = .{ .right_down = down };
+    if (pressed) in.right_clicks = 1;
+    z.rig.patch.input(&in, x, y);
+    return z.rig.draw();
+}
+
+fn keyFrame(z: *ZoomRig, key: @import("window.zig").Key, shift: bool) !void {
+    var in: Input = .{ .shift = shift };
+    in.keys[0] = key;
+    in.num_keys = 1;
+    z.rig.patch.input(&in, 100, 300);
+    try z.frame();
+}
+
+test "the right button draws a box on the sweeps' current: its time and pA are what is shown when it is let go, exactly; on the command only its time; a small one is nothing" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .rm = 500 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    const cur = p.steps_boxes[0];
+    const cmd = p.steps_boxes[1];
+    p.steps_y = .{ .centre = 0, .step = 10 };
+    try z.frame();
+    const top = p.steps_plot.top;
+    const height = p.steps_plot.bottom - top;
+    // From pixel 231 (sample 1000) a quarter down the plot (+1000 pA of 2000) to pixel
+    // 462 (sample 2000) five eighths down (-500 pA): held, the box says its spans.
+    testing.allocator.free(try rightAt(&z, 231, top + height / 4, true, true));
+    var text = try rightAt(&z, 462, top + height * 5 / 8, true, false);
+    try TestRig.expectHas(text, "50.0 ms, 1500 pA");
+    try testing.expect(p.box != null and !p.time.zoomed());
+    try testing.expectEqual(Patch.StepsY{ .centre = 0, .step = 10 }, p.steps_y.?);
+    testing.allocator.free(text);
+    text = try rightAt(&z, 462, top + height * 5 / 8, false, false);
+    try testing.expect(p.box == null);
+    try testing.expectEqual([2]f64{ 1000, 2000 }, z.shown());
+    // Top to bottom of the box, not a 1-2-5 value: 750 pA either side of +250.
+    try testing.expectApproxEqAbs(250, p.steps_y.?.centre, 1e-6);
+    try testing.expectApproxEqAbs(750, p.steps_y.?.half.?, 1e-6);
+    // The labels are at round values all the same.
+    try TestRig.expectHas(text, "1500 pA shown");
+    try TestRig.expectHas(text, "0 pA");
+    try TestRig.expectHas(text, "400 pA");
+    try TestRig.expectHas(text, "-400 pA");
+    try TestRig.expectHas(text, "800 pA");
+    testing.allocator.free(text);
+    // The wheel from there: the next 1-2-5 step closer, about the pointer.
+    p.zoomY(-1, 0.5);
+    try testing.expectEqual(Patch.StepsY{ .centre = 250, .step = 8 }, p.steps_y.?);
+    try testing.expectEqual(500, p.steps_y.?.halfPa());
+    // A grab keeps a box's scale as it is.
+    p.steps_y = .{ .centre = 250, .step = 9, .half = 750 };
+    p.panY(1);
+    try testing.expectEqual(750, p.steps_y.?.half.?);
+    try testing.expectApproxEqAbs(250 + 750.0 / 4.0, p.steps_y.?.centre, 1e-9);
+
+    // Under 5 pixels either way: not a zoom.
+    const before = p.sweepView();
+    testing.allocator.free(try rightAt(&z, 300, top + 100, true, true));
+    testing.allocator.free(try rightAt(&z, 500, top + 103, true, false));
+    testing.allocator.free(try rightAt(&z, 500, top + 103, false, false));
+    try testing.expectEqual(before, p.sweepView());
+    testing.allocator.free(try rightAt(&z, 300, top + 100, true, true));
+    testing.allocator.free(try rightAt(&z, 303, top + 200, true, false));
+    testing.allocator.free(try rightAt(&z, 303, top + 200, false, false));
+    try testing.expectEqual(before, p.sweepView());
+    // A right click by itself: nothing, here or anywhere of the display.
+    testing.allocator.free(try rightAt(&z, 300, top + 100, true, true));
+    testing.allocator.free(try rightAt(&z, 300, top + 100, false, false));
+    try testing.expectEqual(before, p.sweepView());
+    try testing.expect(p.takeRequest() == null and p.takeProtocol() == null and p.takeEdit() == null);
+
+    // On the command: the time only (of what is shown now: 1000 to 2000 over 924 px).
+    testing.allocator.free(try rightAt(&z, 231, cmd[1] + 30, true, true));
+    text = try rightAt(&z, 693, cmd[1] + 60, true, false);
+    try TestRig.expectHas(text, "25.0 ms");
+    testing.allocator.free(text);
+    testing.allocator.free(try rightAt(&z, 693, cmd[1] + 60, false, false));
+    try testing.expectEqual([2]f64{ 1250, 1750 }, z.shown());
+    try testing.expectEqual(before.y, p.steps_y);
+    _ = cur;
+}
+
+test "o and t keep the time base: closer than the whole sweep they move what is shown to the step's start or its end, at the place the usual onset view has it, and leave the pA alone" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .rm = 500 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    // The whole sweep shown: the usual 22 ms about the step's start (sample 400).
+    p.showTime(.onset);
+    try testing.expectEqual([2]f64{ 360, 800 }, z.shown());
+    try testing.expectEqual(Patch.TimePart.onset, p.timeShown().?);
+    p.showTime(.whole);
+    // A time base of 10 ms (200 samples) set somewhere, and a scale.
+    p.time.set(1500, 1700, 4000);
+    p.steps_y = .{ .centre = 40, .step = 6 };
+    try z.frame();
+    try testing.expectEqual(null, p.timeShown());
+    try keyFrame(&z, .{ .char = 'o' }, false);
+    const lead = 200.0 * 2.0 / 22.0;
+    try testing.expectApproxEqAbs(400 - lead, z.shown()[0], 1e-9);
+    try testing.expectApproxEqAbs(600 - lead, z.shown()[1], 1e-9);
+    try testing.expectEqual(Patch.TimePart.onset, p.timeShown().?);
+    try keyFrame(&z, .{ .char = 't' }, false);
+    try testing.expectApproxEqAbs(2400 - lead, z.shown()[0], 1e-9);
+    try testing.expectApproxEqAbs(2600 - lead, z.shown()[1], 1e-9);
+    try testing.expectEqual(Patch.TimePart.offset, p.timeShown().?);
+    try testing.expectEqual(Patch.StepsY{ .centre = 40, .step = 6 }, p.steps_y.?);
+    // The buttons do as the keys.
+    try z.rig.press(&p.time_boxes[1]);
+    try testing.expectApproxEqAbs(400 - lead, z.shown()[0], 1e-9);
+    // A time base wider than the sweep has room for after the step's end: as far as it goes.
+    p.time.set(0, 3000, 4000);
+    p.showTime(.offset);
+    try testing.expectEqual([2]f64{ 1000, 4000 }, z.shown());
+    // The whole again, and from it the usual window again.
+    try keyFrame(&z, .{ .char = 'w' }, false);
+    try testing.expect(!p.time.zoomed());
+    try keyFrame(&z, .{ .char = 't' }, false);
+    try testing.expectEqual([2]f64{ 2360, 2800 }, z.shown());
+}
+
+test "u and Shift+u step back and forward through the sweeps' views: each change made at once is one, a run of wheel clicks or arrows is one once it rests, and other times forget them" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .rm = 500 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    const cur = p.steps_boxes[0];
+    p.clock_ms = 10_000;
+    try z.frame();
+    const v0 = p.sweepView();
+    try testing.expectEqual(Patch.SweepView{}, v0);
+    try testing.expectEqual(1, p.views.len);
+    // At the oldest and the newest: nothing.
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try keyFrame(&z, .{ .char = 'u' }, true);
+    try testing.expectEqual(v0, p.sweepView());
+
+    // A drag: one.
+    try z.drag(231, 462, cur[1] + 200);
+    const v1 = p.sweepView();
+    try testing.expectEqual([2]f64{ 1000, 2000 }, v1.span.?);
+    try testing.expectEqual(2, p.views.len);
+    // o: one.
+    try keyFrame(&z, .{ .char = 'o' }, false);
+    const v2 = p.sweepView();
+    try testing.expectEqual(3, p.views.len);
+    // Three clicks of the wheel on the current, a tenth of a second apart: one, once
+    // they have rested three quarters of a second.
+    for (0..3) |_| {
+        p.clock_ms += 100;
+        try z.wheel(.{ .scroll_y = -15 }, 300, cur[1] + 200);
+    }
+    const v3 = p.sweepView();
+    try testing.expect(v3.y != null and !std.meta.eql(v3, v2));
+    p.clock_ms += 700;
+    try z.frame();
+    try testing.expectEqual(3, p.views.len);
+    p.clock_ms += 100;
+    try z.frame();
+    try testing.expectEqual(4, p.views.len);
+    // A run of arrows, and u before it has rested: the run is one all the same.
+    for (0..4) |_| {
+        p.clock_ms += 50;
+        try keyFrame(&z, .{ .named = .right }, false);
+    }
+    try keyFrame(&z, .{ .named = .up }, false);
+    const v4 = p.sweepView();
+    try testing.expect(!std.meta.eql(v4, v3));
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v3, p.sweepView());
+    try testing.expectEqual(5, p.views.len);
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v2, p.sweepView());
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v1, p.sweepView());
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v0, p.sweepView());
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v0, p.sweepView());
+    // Forward again, to the newest and no further. Stepping is not a change itself.
+    for ([_]Patch.SweepView{ v1, v2, v3, v4, v4 }) |want| {
+        p.clock_ms += 2000;
+        try keyFrame(&z, .{ .char = 'u' }, true);
+        try testing.expectEqual(want, p.sweepView());
+    }
+    try testing.expectEqual(5, p.views.len);
+
+    // Back twice, then a new change: what was ahead is dropped.
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v2, p.sweepView());
+    try keyFrame(&z, .{ .char = 'f' }, false);
+    const v5 = p.sweepView();
+    try testing.expect(!std.meta.eql(v5, v2));
+    try testing.expectEqual(4, p.views.len);
+    try keyFrame(&z, .{ .char = 'u' }, true);
+    try testing.expectEqual(v5, p.sweepView());
+    // A box, a grab, a and w are views too.
+    const top = p.steps_plot.top;
+    testing.allocator.free(try rightAt(&z, 200, top + 50, true, true));
+    testing.allocator.free(try rightAt(&z, 500, top + 250, true, false));
+    testing.allocator.free(try rightAt(&z, 500, top + 250, false, false));
+    const v6 = p.sweepView();
+    try testing.expectEqual(5, p.views.len);
+    try keyFrame(&z, .{ .char = 'a' }, false);
+    try keyFrame(&z, .{ .char = 'w' }, false);
+    try testing.expectEqual(v0, p.sweepView());
+    try testing.expectEqual(7, p.views.len);
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v6, p.sweepView());
+    // Ctrl+Z is not bound.
+    var in: Input = .{ .ctrl = true };
+    in.keys[0] = .{ .char = 'z' };
+    in.num_keys = 1;
+    p.input(&in, 100, 300);
+    try z.frame();
+    try testing.expectEqual(v6, p.sweepView());
+
+    // The same protocol run again: the view and its history stay.
+    p.runProtocol();
+    z.rig.takeProtocol();
+    z.rig.feed(6.0);
+    try z.frame();
+    try testing.expectEqual(v6, p.sweepView());
+    try testing.expectEqual(7, p.views.len);
+    // Another, of other times: the whole sweep, and nothing to go back to.
+    p.chooseProtocol(1);
+    p.runProtocol();
+    z.rig.takeProtocol();
+    z.rig.feed(1.0);
+    try z.frame();
+    try testing.expectEqual(v0, p.sweepView());
+    try testing.expectEqual(1, p.views.len);
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try testing.expectEqual(v0, p.sweepView());
+}
+
+test "frames of the zoom box, written out when DIMNA_PATCH_BOX_OUT names a file: a box held on the current, and what it shows when let go" {
+    const path = std.c.getenv("DIMNA_PATCH_BOX_OUT") orelse return;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.rec.state = .recording;
+    const top = p.steps_plot.top;
+    const height = p.steps_plot.bottom - top;
+    // About the transient at the step's end.
+    testing.allocator.free(try rightAt(&z, 540, top + height * 0.47, true, true));
+    testing.allocator.free(try rightAt(&z, 640, top + height * 0.72, true, false));
+    try stepsFrameAt(&out.writer, &z.rig, "1-box-held", .{ 640, top + height * 0.72 });
+    testing.allocator.free(try rightAt(&z, 640, top + height * 0.72, false, false));
+    try stepsFrameAt(&out.writer, &z.rig, "2-box-shown", .{ 640, top + height * 0.72 });
+    try keyFrame(&z, .{ .char = 'o' }, false);
+    try stepsFrameAt(&out.writer, &z.rig, "3-onset-same-time-base", .{ 400, 400 });
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try keyFrame(&z, .{ .char = 'u' }, false);
+    try stepsFrameAt(&out.writer, &z.rig, "4-back-twice", .{ 400, 400 });
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
 }
