@@ -732,7 +732,7 @@ pub const CedSource = struct {
     fn refuseProtocol(self: *CedSource, req: *const protocol.Request, msg: *const protocol.Message) void {
         self.proto_status = .{ .run = self.proto_runs, .state = .refused, .message = msg.* };
         self.publishProtocol();
-        self.protocolEvent(self.sampleNow(), "protocol_failed", "name=\"{s}\" {s}", .{ req.p.name(), msg.get() });
+        self.protocolEvent(self.next_sample, "protocol_failed", "name=\"{s}\" {s}", .{ req.p.name(), msg.get() });
         log.warn("protocol \"{s}\": {s}", .{ req.p.name(), msg.get() });
     }
 
@@ -847,9 +847,11 @@ pub const CedSource = struct {
         const n = run.sweeps();
         var completed: usize = 0;
         while (completed < run.begun and now >= run.start + @as(i64, @intCast(completed * run.t.interval + run.t.sweep()))) completed += 1;
+        // The line is at the sample the reader has come to, as the lines of the pulse's
+        // changes are; where the stop took effect, by the host's clock, is in its text.
         if (run.begun == 0) {
-            self.protocolEvent(now, "protocol", "stopped before sweep 1 of {d} run={d} reason={t} sweeps_completed=0", .{ n, run.id, reason });
-        } else self.protocolEvent(now, "protocol", "stopped at sweep {d} of {d} run={d} reason={t} sweeps_completed={d}", .{ run.begun, n, run.id, reason, completed });
+            self.protocolEvent(self.next_sample, "protocol", "stopped before sweep 1 of {d} run={d} reason={t} sweeps_completed=0 about_sample={d}", .{ n, run.id, reason, now });
+        } else self.protocolEvent(self.next_sample, "protocol", "stopped at sweep {d} of {d} run={d} reason={t} sweeps_completed={d} about_sample={d}", .{ run.begun, n, run.id, reason, completed, now });
         log.info("protocol \"{s}\" stopped at sweep {d} of {d}: {s}", .{ run.req.p.name(), run.begun, n, reason.words() });
         self.proto_status.state = .stopped;
         self.proto_status.reason = reason;
@@ -1987,8 +1989,10 @@ test "a protocol stopped in mid-family: Stop takes the step out and the 1401 pla
     const stopped_at = src.proto_status.ended;
     try r.readTo(r.next + 20_000);
     const stop = r.event("stopped", 0).?;
-    try testing.expectEqualStrings("stopped at sweep 4 of 11 run=1 reason=stop sweeps_completed=3", stop.text());
-    try testing.expectEqual(stopped_at, stop.sample);
+    try testing.expect(std.mem.startsWith(u8, stop.text(), "stopped at sweep 4 of 11 run=1 reason=stop sweeps_completed=3 about_sample="));
+    var at_buf: [24]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&at_buf, "{d}", .{stopped_at}), protocol.value(stop.text(), "about_sample").?);
+    try testing.expect(stop.sample <= stopped_at and stop.sample > stopped_at - 1000);
     try testing.expectEqual(4, r.count("sweep "));
     try testing.expectEqual(0, r.count("completed"));
     // Three sweeps whole; of the fourth what was played before the stop; then 0 V.
@@ -2012,7 +2016,7 @@ test "a protocol stopped in mid-family: Stop takes the step out and the 1401 pla
     try testing.expectEqual(protocol.StopReason.kill, src.proto_status.reason);
     const before = r.next;
     try r.readTo(r.next + 20_000);
-    try testing.expectEqualStrings("stopped at sweep 2 of 11 run=2 reason=kill sweeps_completed=1", r.event("stopped", 1).?.text());
+    try testing.expect(std.mem.startsWith(u8, r.event("stopped", 1).?.text(), "stopped at sweep 2 of 11 run=2 reason=kill sweeps_completed=1 about_sample="));
     // Whatever was sampled before the kill was fetched within 800 frames; then 0 V.
     for (@intCast(before + 800)..@intCast(r.next)) |i| try testing.expectEqual(0, r.cmd[i]);
 
@@ -2056,7 +2060,7 @@ test "the test pulse and a protocol do not play together: a protocol switches th
     try testing.expectEqual(protocol.StopReason.test_pulse, src.proto_status.reason);
     const from = r.next + 1000;
     try r.readTo(from + 20_000);
-    try testing.expectEqualStrings("stopped at sweep 3 of 11 run=1 reason=test_pulse sweeps_completed=2", r.event("stopped", 0).?.text());
+    try testing.expect(std.mem.startsWith(u8, r.event("stopped", 0).?.text(), "stopped at sweep 3 of 11 run=1 reason=test_pulse sweeps_completed=2 about_sample="));
     for (@intCast(from)..@intCast(r.next)) |i| try testing.expectEqual(@as(i16, if (i % 400 < 200) 1638 else 0), r.cmd[i]);
     try testing.expectEqual(3, r.count("sweep "));
     // Off: no protocol comes back with it.
@@ -2084,7 +2088,7 @@ test "a computer too late to write a step in time writes none: the run is stoppe
     try testing.expectEqual(protocol.State.stopped, src.proto_status.state);
     try testing.expectEqual(protocol.StopReason.late, src.proto_status.reason);
     try r.readTo(r.next + 30_000);
-    try testing.expectEqualStrings("stopped at sweep 4 of 11 run=1 reason=late sweeps_completed=3", r.event("stopped", 0).?.text());
+    try testing.expect(std.mem.startsWith(u8, r.event("stopped", 0).?.text(), "stopped at sweep 4 of 11 run=1 reason=late sweeps_completed=3 about_sample="));
     // Three steps, whole and in place, and no fourth: not a sample of one.
     try r.expectPlayed(&req.p, st.timing, st.start, 3, 0, r.next);
     try testing.expect(src.memdac_alive);

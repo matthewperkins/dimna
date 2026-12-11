@@ -1012,8 +1012,12 @@ pub const ProtocolRuns = struct {
             }
             try w.print("sweeps_begun = {d}\nended = ", .{run.sweeps_begun});
             if (run.end.len > 0) {
-                try tomlStr(w, run.end.get());
-                try w.print("\nend_sample = {d}\n", .{run.end_sample});
+                // A stop's sample is the host clock's estimate of where it took effect.
+                const end = run.end.get();
+                const cut = std.mem.indexOf(u8, end, " about_sample=") orelse end.len;
+                const about = if (protocol.value(end, "about_sample")) |v| std.fmt.parseInt(i64, v, 10) catch run.end_sample else run.end_sample;
+                try tomlStr(w, end[0..cut]);
+                try w.print("\nend_sample = {d}\n", .{about});
             } else try w.writeAll("\"not in this recording\"\n");
         }
     }
@@ -1181,7 +1185,7 @@ test "the protocols run in a recording, from their events.tsv lines, as tables o
     runs.note(2433, "protocol", "as_played run=2 sweeps=11 pre_samples=400 step_samples=2000 post_samples=1600 interval_samples=10000 command_mv_per_v=20 dac_limit_mv=500 test_pulse_was=on");
     runs.note(2433, "protocol", "file run=2 sha256=43b4 path=/home/some one/dimna-protocols/iv steps.toml");
     for (0..4) |k| runs.note(@intCast(2433 + k * 10_000), "protocol", "sweep run=2 sweep=1 of=11 level_mv=-10 dac_mv=-499.878 step_sample=2833");
-    runs.note(34_271, "protocol", "stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3");
+    runs.note(34_000, "protocol", "stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3 about_sample=34271");
     runs.note(50_000, "protocol", "start run=3 name=\"1\" kind=steps first_mv=1");
     try runs.write(&w);
     const text = w.buffered();
