@@ -282,6 +282,13 @@ fn logIsFile() bool {
 
 extern "c" fn system(command: [*:0]const u8) c_int;
 
+/// The next thing asked for by a press: in the patch display's second row or notes, if
+/// there is one, else in the control window.
+fn nextEdit(patch: ?*patch_mod.Patch, shared: *control.Shared) ?control.Edit {
+    if (patch) |pt| if (pt.takeEdit()) |e| return e;
+    return shared.pop();
+}
+
 /// Opens the log file in the system's viewer for it (the control window's button).
 fn openLog() void {
     switch (builtin.os.tag) {
@@ -596,6 +603,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     if (ced) |*c| if (c.test_pulse_on) {
         const tp = &args.ced.test_pulse.?;
         var title_buf: [96]u8 = undefined;
+        var rate_buf: [24]u8 = undefined;
         patch = try patch_mod.Patch.init(gpa, .{
             .sample_rate = pl.fs,
             .channels = pl.nch,
@@ -612,7 +620,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             .region_samples = c.region_len,
             .current_name = tp.current.get(),
             .command_name = tp.command.get(),
-            .title = format.fmt(&title_buf, "{s}CED {s}   {d} channels at {d} Hz", .{ if (c.backend == .fake) "simulated " else "", c.modelName(), pl.nch, pl.fs }),
+            // The first row names what this run really acquires from: the 1401 as it
+            // was identified, and its rate. Instruments dimna comes to talk to are
+            // appended with `addInstrument`; today there is none.
+            .title = format.fmt(&title_buf, "{s}{s} {s}", .{ if (c.backend == .fake) "simulated CED " else "", c.modelName(), patch_mod.fmtRate(&rate_buf, pl.fs) }),
         });
         patch.?.log_windows = init.environ_map.get("DIMNA_PATCH_LOG") != null;
         pl.patch = &patch.?;
@@ -847,6 +858,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             if (ced) |*c| pt.applied(c.pulse_changes.load(.acquire), c.pulse_changed_sample.load(.acquire), c.phase_origin.load(.acquire));
             if (pt.takeRequest()) |cmd| pl.acq.submit(.{ .pulse = cmd }) catch |e| log.err("the test pulse could not be changed: {t}", .{e});
             if (pt.takeNote()) |note_text| notes.stamp(note_stamp, note_text, recording.sessionPath());
+            // Its second row: the recording as the control window is told of it, and the
+            // button that opens a note as / does.
+            pt.rec = recording.statusNow(nowNs(), pl.bs, pl.fs);
+            if (pt.takeNoteOpen()) notes.open(note_stamp);
         }
         // Closing the display window (its close button, the compositor's close key, Cmd-Q
         // on macOS) asks to quit like Ctrl+Q: the window stays until the answer is to quit.
@@ -865,8 +880,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 shared.push(.{ .record = true });
             }
         }
-        // What was clicked in the control window.
-        while (shared.pop()) |e| {
+        // What was clicked in the control window, and in the patch display's second row
+        // and notes (Record, a preset): the same edits, handled the same.
+        while (nextEdit(display.patch, &shared)) |e| {
             snap_dirty = true;
             switch (e) {
                 .panel => |p| display.applyPanelEdit(p.index, p.action),

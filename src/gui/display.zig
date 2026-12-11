@@ -1292,7 +1292,7 @@ pub const Display = struct {
         if (o.band_tip) |p| bandTip(&o, p, self.pointer_fx * @as(f64, @floatFromInt(width)), self.pointer_fy * @as(f64, @floatFromInt(height)), width);
         if (self.help and o.line_h > 0) {
             // The keys of what is showing: the patch display has its own.
-            if (self.patch) |pt| pt.drawHelp(batch, width, height) else helpPanel(&o, width, height);
+            if (self.patch) |pt| pt.drawHelp(batch, width, height, if (status.valid) status.fps else null, status.latency_ms) else helpPanel(&o, width, height);
         }
         // Over everything but the splash: an alarm's bar does not hide it.
         if (self.patch) |pt| pt.drawStop(batch, width);
@@ -1932,12 +1932,16 @@ fn timeAxis(o: *Output, p: *const Panel, r: panels_mod.Rect) void {
 /// Samples are being lost, or the recording has failed: a bar across the whole display
 /// that stays until it is acknowledged. A warning (the disk falling behind) is amber and
 /// goes when its cause does. Below the review badge when there is one.
+pub fn alarmBarHeight(line_h: f32) f32 {
+    return 2 * line_h + 14;
+}
+
 fn alarmBar(o: *Output, status: Status, below_badge: bool, width: u32) void {
     const batch = o.batch;
     const line_h = o.line_h;
     const is_alarm = status.alarm_len > 0;
     const text = if (is_alarm) status.alarm() else status.warning();
-    const bar_h = 2 * line_h + 14;
+    const bar_h = alarmBarHeight(line_h);
     const bar_y = if (below_badge) line_h + 18 else 0;
     batch.rect(0, bar_y, @floatFromInt(width), bar_h, if (is_alarm) theme.alarm_bar else theme.warning_bar);
     const tw = batch.font.width(text);
@@ -4528,10 +4532,107 @@ test "the patch display takes the panels' place; a note being typed keeps every 
     gpa.free(text);
     st.display.patch = &patch;
     st.display.help = false;
+    // An alarm's bar lies over the patch display's first row and ends where the second
+    // begins: Stop recording stays in sight under it, and the stop button over it.
+    st.notes.editing = false;
+    patch.rec = .{ .state = .recording, .seconds = 83 };
+    setText(&st.status.alarm_buf, &st.status.alarm_len, "2 gaps in the recording");
+    text = try frameText(gpa, st);
+    try testing.expect(lineWith(text, "rect", "rect 0 0 1000 46 ") != null);
+    try testing.expectEqual(46, patch.record_box[1]);
+    try testing.expectEqual(46, patch.notes_box[1]);
+    try testing.expect(patch.stop_box[1] + patch.stop_box[3] <= 46);
+    // The stop button is drawn after the bar.
+    try testing.expect(std.mem.indexOf(u8, text, "rect 0 0 1000 46 ").? < std.mem.indexOf(u8, text, "\"Stop test pulse   F12\"").?);
+    try testing.expect(lineWith(text, "text", "Stop recording") != null);
+    try testing.expect(lineWith(text, "text", "REC 1:23") != null);
+    try testing.expect(lineWith(text, "text", "2 gaps in the recording") != null);
+    gpa.free(text);
+    st.status.alarm_len = 0;
     // A panel's keys do nothing to the panels behind the patch display.
     const scale = st.display.set.items[0].scale;
     _ = st.display.applyInput(keyInput(']'));
     try testing.expectEqual(scale, st.display.set.items[0].scale);
+}
+
+test "frames of the patch display whole, with what the display draws over it, written out when DIMNA_PATCH_WINDOW_OUT names a file" {
+    // For looking at the two rows along the top: not recording, recording, a note being
+    // typed with the notes open, an alarm, the key summary; at 1400 by 870 and at 1000
+    // by 700. A line "frame <name> <width> <height>", then `patch.writeQuadLines`.
+    const path = std.c.getenv("DIMNA_PATCH_WINDOW_OUT") orelse return;
+    const gpa = testing.allocator;
+    var rig: patch_mod.TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 2000, .noise = 0.6 };
+    rig.patch.stage = .seal;
+    // Twenty seconds that end at the frame's newest sample.
+    rig.n = frame_newest - 20 * 20_000;
+    rig.origin = rig.n;
+    rig.patch.applied(rig.patch.seen, rig.n, rig.origin);
+    rig.feed(20);
+    const st = try gpa.create(FrameState);
+    defer gpa.destroy(st);
+    st.* = .{};
+    st.display.patch = &rig.patch;
+    st.status = .{ .valid = true, .latency_ms = 12.5, .fps = 60 };
+    st.notes.stamp(frame_newest - 70 * 20_000, "in bath 5.00 MOhm", "");
+    st.notes.stamp(frame_newest - 40 * 20_000, "on the cell", "");
+    st.notes.presets[0].len = 7;
+    @memcpy(st.notes.presets[0].buf[0..7], "suction");
+    const vertices = try gpa.alloc(font.Vertex, patch_text_vertices);
+    defer gpa.free(vertices);
+    const gains = try gpa.alloc(f32, gpu_mod.max_rows * gpu_mod.max_gain_panels);
+    defer gpa.free(gains);
+    @memset(gains, 1);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const disk: dimna.disk.Left = .{ .seconds = 267 * 3600, .free_bytes = 87_000_000_000 };
+    const Shot = enum { idle, recording, typing, alarm, help };
+    for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+        for (std.enums.values(Shot)) |shot| {
+            const p = &rig.patch;
+            p.rec = .{ .disk = disk };
+            p.notes_open = false;
+            st.notes.editing = false;
+            st.display.help = false;
+            st.status.alarm_len = 0;
+            st.status.recording = false;
+            if (shot != .idle) {
+                p.rec.state = .recording;
+                p.rec.seconds = 83;
+                st.status.recording = true;
+                st.status.rec_seconds = 83;
+            }
+            switch (shot) {
+                .idle, .recording => {},
+                .typing => {
+                    p.notes_open = true;
+                    st.typeNote(frame_newest, "gave suction, seal forming");
+                },
+                .alarm => {
+                    p.rec.gaps = 2;
+                    setText(&st.status.alarm_buf, &st.status.alarm_len, "2 gaps in the recording: samples were lost");
+                },
+                .help => st.display.help = true,
+            }
+            // The pointer over the Cell column.
+            p.mouse = .{ @as(f32, @floatFromInt(size[0])) * 0.8, @as(f32, @floatFromInt(size[1])) * 0.6 };
+            const layout = frameLayout();
+            const face = frameFont(16, false);
+            var batch: font.Batch = .{ .font = &face, .vertices = vertices };
+            var draws: [max_draws]gpu_mod.PanelDraw = undefined;
+            var fills: [max_fills]gpu_mod.Fill = undefined;
+            const surface: Surface = .{ .width = size[0], .height = size[1], .nch = frame_nch, .hist_cap = st.hist_cap, .dec_cap = 1 << 17, .row_gains = gains };
+            const fr = st.display.frame(surface, &layout, frame_newest, null, st.status, &st.notes, &batch, &draws, &fills);
+            try testing.expect(batch.len + 6 <= vertices.len);
+            try out.writer.print("frame {t} {d} {d}\n", .{ shot, size[0], size[1] });
+            try patch_mod.writeQuadLines(&out.writer, fr.text);
+        }
+    }
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
 }
 
 test "panels of the config that do not fit what is connected do not stop dimna: the default layout, and the table named" {

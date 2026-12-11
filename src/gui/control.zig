@@ -741,13 +741,23 @@ fn recordSection(ui: *ui_mod.Ui, rec: *const RecStatus, shared: *Shared) void {
 fn notesSection(ui: *ui_mod.Ui, nt: *const NotesStatus, shared: *Shared, open: *bool) void {
     var buf: [160]u8 = undefined;
     if (!sectionHeading(ui, i18n.text(.section_notes), open, notesSummary(&buf, nt))) return ui.separator();
+    if (notesBody(ui, nt)) |preset| shared.push(.{ .note_preset = preset });
+    ui.separator();
+}
+
+/// What the Notes section holds when open: the presets as buttons (or how a note is
+/// typed), whether one is being typed, the drafts, and the newest notes with their
+/// times. Returns the preset (1 to 9) whose button was pressed. Also what the patch
+/// display's Notes holds (patch.zig).
+pub fn notesBody(ui: *ui_mod.Ui, nt: *const NotesStatus) ?u8 {
+    var buf: [160]u8 = undefined;
+    var pressed: ?u8 = null;
     ui.column(64);
     var any_preset = false;
     for (&nt.presets, 1..) |*pr, n| {
         if (pr.len == 0) continue;
         any_preset = true;
-        if (ui.button(format.fmt(&buf, "{d} {s}", .{ n, pr.buf[0..pr.len] }), false))
-            shared.push(.{ .note_preset = @intCast(n) });
+        if (ui.button(format.fmt(&buf, "{d} {s}", .{ n, pr.buf[0..pr.len] }), false)) pressed = @intCast(n);
     }
     if (!any_preset) ui.text(i18n.text(.notes_hint), theme.text_dim);
     if (nt.editing) ui.text(i18n.text(.notes_typing), theme.text_warn);
@@ -759,7 +769,7 @@ fn notesSection(ui: *ui_mod.Ui, nt: *const NotesStatus, shared: *Shared, open: *
         ui.text(format.fmt(&buf, "{s}  {s}", .{ fmtClock(&clock_buf, line.seconds), line.buf[0..line.len] }), theme.text_dim);
         ui.newline();
     }
-    ui.separator();
+    return pressed;
 }
 
 /// "2 presets   last note 1:02:05  cell 3".

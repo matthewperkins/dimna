@@ -19,6 +19,8 @@
 //!   kp7, kp8, kp9 (the keypad's)
 //!   stage=bath, stage=seal, stage=whole_cell   the patch display's stage buttons
 //!   pulse=on, pulse=off             its test pulse buttons
+//!   record=on, record=off           its Record and Stop recording buttons
+//!   note=open                       its button that opens a note to be typed
 //!   or keys such as "]]==" (any of [ ] - = r m f t s a n l / ` 1-9 , . ' q, A for
 //!   Shift+a, and ? for Shift+/ typing "?"). ';' separates steps, so the ';' key itself
 //!   cannot be scripted.
@@ -94,6 +96,10 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             }
         } else if (std.mem.eql(u8, what, "pulse=on") or std.mem.eql(u8, what, "pulse=off")) {
             if (display.patch) |pt| pt.setOn(what[7] == 'n');
+        } else if (std.mem.eql(u8, what, "record=on") or std.mem.eql(u8, what, "record=off")) {
+            if (display.patch) |pt| pt.record_ask = what[8] == 'n';
+        } else if (std.mem.eql(u8, what, "note=open")) {
+            if (display.patch) |pt| pt.note_open_ask = true;
         } else if (std.mem.eql(u8, what, "f12") or std.mem.eql(u8, what, "kp7") or std.mem.eql(u8, what, "kp8") or std.mem.eql(u8, what, "kp9")) {
             if (in.num_keys < in.keys.len) {
                 in.keys[in.num_keys] = .{ .named = std.meta.stringToEnum(@import("window.zig").Key.Named, what).? };

@@ -166,9 +166,7 @@ pub const Notes = struct {
             // A digit whose preset has a text.
             const preset: ?usize = if (k.digit()) |d| (if (self.presets[d - 1].len > 0) d - 1 else null) else null;
             if (k.is('/')) {
-                self.editing = true;
-                self.draft = .{ .sample = now_sample };
-                self.dirty = true;
+                self.open(now_sample);
             } else if (k.is('`')) {
                 if (self.num_drafts > 0) {
                     self.save(now_sample, self.drafts[0].text(), session);
@@ -185,6 +183,15 @@ pub const Notes = struct {
         in.num_keys = kept;
         // Whatever opened the note is not its first character.
         if (self.editing) in.text_len = 0;
+    }
+
+    /// Opens a note to be typed, stamped `now_sample`, as / does (for a button). One that
+    /// is open already stays as it is.
+    pub fn open(self: *Notes, now_sample: i64) void {
+        if (self.editing) return;
+        self.editing = true;
+        self.draft = .{ .sample = now_sample };
+        self.dirty = true;
     }
 
     /// Stamps preset `n` (1 to 9), as its key does (for the control window's buttons).
@@ -309,6 +316,20 @@ test "slash opens a note; the keys that follow are its text, not shortcuts" {
     try testing.expectEqualStrings("qm3`/ ", notes.draft.text());
     try testing.expectEqual(0, notes.total);
     try testing.expect(notes.editing);
+}
+
+test "open opens a note as / does; one that is open is not begun again" {
+    var notes: Notes = .{};
+    notes.open(300);
+    try testing.expect(notes.editing and notes.dirty);
+    try testing.expectEqual(300, notes.draft.sample);
+    _ = feed(&notes, &.{ chr('a'), chr('b') }, "ab", 400);
+    notes.open(500);
+    try testing.expectEqual(300, notes.draft.sample);
+    try testing.expectEqualStrings("ab", notes.draft.text());
+    _ = feed(&notes, &.{nm(.enter)}, "", 600);
+    try testing.expectEqual(300, notes.recentNote(0).?.sample);
+    try testing.expectEqualStrings("ab", notes.recentNote(0).?.text());
 }
 
 test "Enter or backslash saves the note with the stamp it was opened at" {

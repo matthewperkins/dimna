@@ -11,8 +11,16 @@
 //!   - the resistance of the last 90 s on a logarithmic scale, one point for every
 //!     measurement (every `average` pulses), with the notes as the panels draw notes.
 //! Right, a column that is always there, with the Cell section: bath | seal | whole cell,
-//! the numbers of that stage, and the test pulse's controls. Along the top a bar with
-//! "stop all stimulation" (F12).
+//! the numbers of that stage, and the test pulse's controls; under them the notes, when
+//! Notes is open. Along the top two rows across the whole display:
+//!   - "dimna", the instruments this run acquires from or drives (`Options.title`, and
+//!     what `addInstrument` appended), and at the right "Stop test pulse" (F12);
+//!   - Record or Stop recording with the recording's state beside it, and at the right
+//!     Notes, which opens and closes the notes in the column.
+//! Neither row is a second way of recording or of writing notes. The recording's state
+//! is the control window's (`control.RecStatus`, given each turn in `rec`); a press of
+//! Record is the control window's edit, taken by main.zig with its own (`takeEdit`); the
+//! notes are `notes.zig`'s, drawn by the control window's `notesBody`.
 //!
 //! The numbers are `testpulse.zig`'s, of the mean of `average` pulses; see there for what
 //! they are and where they fail. A number that could not be measured is a dash, never the
@@ -36,7 +44,8 @@
 //!
 //! This file draws and keeps state; it sends nothing. What it wants done is taken from it
 //! each turn by main.zig: `takeRequest` (to the acquisition thread, which alone talks to
-//! the 1401) and `takeNote` (to the notes).
+//! the 1401), `takeNote` and `takeNoteOpen` (to the notes), and `takeEdit` (Record and
+//! the presets: handled as the control window's edits are).
 
 const std = @import("std");
 const dimna = @import("dimna");
@@ -44,6 +53,10 @@ const font = @import("font.zig");
 const theme = @import("theme.zig");
 const ui_mod = @import("ui.zig");
 const notes_mod = @import("notes.zig");
+const control = @import("control.zig");
+const session = @import("session.zig");
+const i18n = @import("i18n.zig");
+const alarmBarHeight = @import("display.zig").alarmBarHeight;
 const Input = @import("window.zig").Input;
 const testpulse = dimna.testpulse;
 const Colour = font.Colour;
@@ -106,9 +119,24 @@ pub const Options = struct {
     region_samples: usize = 0,
     current_name: []const u8 = "Im",
     command_name: []const u8 = "Command",
-    /// For the top bar: what is acquired from.
+    /// For the top row: the instrument that is acquired from, as it was identified, and
+    /// its rate ("Power1401 20 kHz"; `fmtRate`). Others are appended by `addInstrument`.
     title: []const u8 = "",
 };
+
+/// The instruments the top row can name after the first.
+pub const max_instruments = 4;
+/// Between two instruments in the top row.
+const instrument_separator = " \u{B7} ";
+const stop_label = "Stop test pulse   F12";
+
+/// A sampling rate as the top row writes it: "20 kHz", "12.5 kHz", "500 Hz"; a rate that
+/// is not a round number of Hz to two decimals at most ("19.23 kHz").
+pub fn fmtRate(buf: []u8, hz: f64) []const u8 {
+    const khz = hz >= 1000;
+    const v = @round((if (khz) hz / 1000 else hz) * 100) / 100;
+    return std.fmt.bufPrint(buf, "{d} {s}", .{ v, if (khz) "kHz" else "Hz" }) catch "";
+}
 
 pub const help_title = "Keys of the patch display";
 /// Each key and what it does, as `?` shows them.
@@ -123,9 +151,10 @@ pub const help_keys = [_][2][]const u8{
     .{ "-  =", "the step's duration down / up        } bar along its top)" },
     .{ ",  .", "fewer / more pulses drawn under their mean (0 to 16; display only)" },
     .{ "wheel", "over the current: its scale" },
-    .{ "/", "type a note (Enter saves)" },
+    .{ "/", "type a note (Enter or \\ saves, Esc drops it, Tab keeps it as a draft)" },
     .{ "`", "stamp the first draft note" },
     .{ "1 - 9", "stamp a preset note (the digits above the letters)" },
+    .{ "", "(Record has no key: the button in the second row, or the control window's)" },
     .{ "?", "these keys" },
     .{ "Ctrl+Q or Esc", "quit (while recording: asks first)" },
 };
@@ -142,6 +171,20 @@ pub const Patch = struct {
     o: Options,
     name_buf: [3][96]u8 = undefined,
     name_len: [3]usize = @splat(0),
+    /// The instruments named in the top row after the first (`addInstrument`).
+    instrument_buf: [max_instruments][48]u8 = undefined,
+    instrument_len: [max_instruments]usize = @splat(0),
+    num_instruments: usize = 0,
+
+    /// The recording as the control window shows it: given by main.zig every turn
+    /// (`Recording.statusNow`). The second row says this and nothing of its own.
+    rec: control.RecStatus = .{},
+    /// What was pressed in the second row and in the notes, until main.zig takes it.
+    record_ask: ?bool = null,
+    preset_ask: ?u8 = null,
+    note_open_ask: bool = false,
+    /// The notes are shown in the column (the second row's Notes).
+    notes_open: bool = false,
 
     stage: Stage = .bath,
     /// The pulse as wanted: on or off, the step, and how long it lasts (half a period).
@@ -218,6 +261,13 @@ pub const Patch = struct {
     cell_box: Box = @splat(0),
     current_box: Box = @splat(0),
     stop_box: Box = @splat(0),
+    /// Record or Stop recording (nothing while a recording is being finished), Notes,
+    /// the button that opens a note (nothing while the notes are closed), and where the
+    /// second row's text ended.
+    record_box: Box = @splat(0),
+    notes_box: Box = @splat(0),
+    note_open_box: Box = @splat(0),
+    row_text_end: f32 = 0,
     stage_boxes: [3]Box = @splat(@splat(0)),
     off_box: Box = @splat(0),
     on_box: Box = @splat(0),
@@ -253,6 +303,32 @@ pub const Patch = struct {
         errdefer self.meter.deinit(gpa);
         try self.makeBuffers(period);
         return self;
+    }
+
+    /// One more instrument for the top row, after those already there: its name as this
+    /// build really talks to it. Cut to 48 bytes; dropped beyond `max_instruments`.
+    pub fn addInstrument(self: *Patch, name: []const u8) void {
+        if (self.num_instruments == max_instruments or name.len == 0) return;
+        const cut = notes_mod.prefix(name, self.instrument_buf[0].len);
+        @memcpy(self.instrument_buf[self.num_instruments][0..cut.len], cut);
+        self.instrument_len[self.num_instruments] = cut.len;
+        self.num_instruments += 1;
+    }
+
+    /// The top row's instruments, " · " between them: as many, from the first, as are
+    /// no wider than `room` in `face` (the first always).
+    fn instrumentText(self: *const Patch, buf: []u8, face: *const font.Font, room: f32) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeAll(self.nameOf(2)) catch {};
+        for (self.instrument_buf[0..self.num_instruments], self.instrument_len[0..self.num_instruments]) |*name, len| {
+            const before = w.buffered().len;
+            w.print("{s}{s}", .{ instrument_separator, name[0..len] }) catch {};
+            if (face.width(w.buffered()) > room) {
+                w.end = before;
+                break;
+            }
+        }
+        return w.buffered();
     }
 
     /// The current channel's name (0), the command's (1), the top bar's title (2).
@@ -448,6 +524,27 @@ pub const Patch = struct {
         defer self.request = null;
         if (self.request != null) self.sent +%= 1;
         return self.request;
+    }
+
+    /// What was pressed in the second row or in the notes, as the control window's edit
+    /// of the same thing (Record, Stop recording, a preset): main.zig handles it where
+    /// it handles those. One at a time, until null.
+    pub fn takeEdit(self: *Patch) ?control.Edit {
+        if (self.record_ask) |on| {
+            self.record_ask = null;
+            return .{ .record = on };
+        }
+        if (self.preset_ask) |n| {
+            self.preset_ask = null;
+            return .{ .note_preset = n };
+        }
+        return null;
+    }
+
+    /// The button that opens a note was pressed (as / is), once.
+    pub fn takeNoteOpen(self: *Patch) bool {
+        defer self.note_open_ask = false;
+        return self.note_open_ask;
     }
 
     /// The note a stage button wrote, once.
@@ -676,8 +773,16 @@ pub const Patch = struct {
 
     // ---- Drawing ----
 
-    fn barHeight(line_h: f32) f32 {
-        return line_h + 20;
+    /// Where the second of the two rows along the top has its buttons, for a text line
+    /// of `line_h`: under the first row, and no higher than where an alarm's bar ends
+    /// (the display draws it over the first row: the second stays in sight under it).
+    fn secondRowY(line_h: f32) f32 {
+        return @max(line_h + 26, alarmBarHeight(line_h));
+    }
+
+    /// The height of the two rows along the top.
+    pub fn topHeight(line_h: f32) f32 {
+        return secondRowY(line_h) + line_h + 8 + 6;
     }
 
     /// Everything but the stop button, which `drawStop` puts on top of whatever else the
@@ -688,13 +793,11 @@ pub const Patch = struct {
         if (line_h <= 0) return;
         const w: f32 = @floatFromInt(width);
         const h: f32 = @floatFromInt(height);
-        const bar_h = barHeight(line_h);
+        const bar_h = topHeight(line_h);
         const col_x = @round(w * 0.66);
         const divider = colourOf(theme.panel_divider);
 
-        // The top bar.
-        _ = batch.text(12, 10, "dimna", theme.text_bright);
-        _ = batch.text(12 + batch.font.width("dimna") + 10, 10, self.nameOf(2), theme.text_dim);
+        self.drawTop(batch, w, line_h, notes);
         batch.rect(0, bar_h - 1, w, 1, divider);
 
         // The three panels.
@@ -726,26 +829,138 @@ pub const Patch = struct {
         batch.rect(col_x, bar_h, 1, h - bar_h, divider);
         self.cell_box = .{ col_x + 1, bar_h, w - col_x - 1, h - bar_h };
         if (self.cellFocused()) batch.rect(col_x + 1, bar_h, w - col_x - 1, 3, colourOf(theme.target_bar));
-        self.drawCell(batch, col_x + 1, bar_h, w, line_h);
+        self.drawCell(batch, col_x + 1, bar_h, w, line_h, notes);
         self.click = false;
         self.wheel = 0;
     }
 
-    /// The stop button, at the right of the top bar. Returns nothing; a press on it (kept
-    /// by `input`, and looked at here before `draw` forgets it) stops the pulse.
-    /// The patch display's keys, over its middle (`?`): in English only.
-    pub fn drawHelp(self: *const Patch, batch: *font.Batch, width: u32, height: u32) void {
-        _ = self;
+    /// The two rows along the top, but for the stop button (`drawStop`).
+    fn drawTop(self: *Patch, batch: *font.Batch, w: f32, line_h: f32, notes: *const notes_mod.Notes) void {
+        var buf: [320]u8 = undefined;
+        // The first row: dimna, and what it is connected to, up to the stop button.
+        const x = batch.text(12, 10, "dimna", theme.text_bright) + 10;
+        const stop_x = w - (@round(batch.font.width(stop_label)) + 28) - 8;
+        _ = batch.text(x, 10, self.instrumentText(&buf, batch.font, stop_x - 16 - x), theme.text_dim);
+
+        // The second row: Record, the recording's state, and Notes at the right.
+        var ui: ui_mod.Ui = .{
+            .batch = batch,
+            .mouse_x = self.mouse[0],
+            .mouse_y = self.mouse[1],
+            .clicked = self.click,
+            .wheel = 0,
+            .left = 12,
+            .x = 12,
+            .y = secondRowY(line_h),
+            .width = w,
+        };
+        const rec = &self.rec;
+        self.record_box = @splat(0);
+        switch (rec.state) {
+            .idle, .failed, .recording => {
+                const on = rec.state == .recording;
+                const label = if (on) i18n.text(.btn_stop_recording) else i18n.text(.btn_record);
+                self.record_box = .{ ui.x, ui.y, @round(batch.font.width(label)) + 18, line_h + 8 };
+                if (ui.button(label, on)) self.record_ask = !on;
+            },
+            // Being finished: nothing to press until it is.
+            .stopping => {},
+        }
+        const text_x = ui.x + 6;
+        // Notes, at the right; beside it, that one is being typed.
+        var label_buf: [64]u8 = undefined;
+        const notes_label = std.fmt.bufPrint(&label_buf, "{s} {s}", .{ if (self.notes_open) "\u{25BE}" else "\u{25B8}", i18n.text(.section_notes) }) catch "";
+        const notes_w = @round(batch.font.width(notes_label)) + 18;
+        self.notes_box = .{ w - notes_w - 8, ui.y, notes_w, line_h + 8 };
+        ui.x = self.notes_box[0];
+        if (ui.heading(i18n.text(.section_notes), self.notes_open)) self.notes_open = !self.notes_open;
+        var limit = self.notes_box[0] - 16;
+        if (notes.editing) {
+            const typing = i18n.text(.notes_typing);
+            const tw = batch.font.width(typing);
+            if (limit - tw > text_x) {
+                limit -= tw;
+                _ = batch.text(limit, ui.y + 4, typing, theme.note_draft_text);
+                limit -= 16;
+            }
+        }
+
+        // The recording's state, as the control window words it, in one line: what does
+        // not fit before Notes is left out, from the end.
+        const Part = struct { text: []const u8, colour: Colour };
+        var parts: [5]Part = undefined;
+        var n: usize = 0;
+        var clock_buf: [16]u8 = undefined;
+        var bufs: [3][200]u8 = undefined;
+        switch (rec.state) {
+            .recording, .stopping => {
+                if (rec.state == .stopping) {
+                    parts[n] = .{ .text = i18n.text(.rec_finishing), .colour = theme.text_dim };
+                    n += 1;
+                }
+                parts[n] = .{ .text = i18n.fmt(&bufs[0], .readout_rec, .{ .clock = control.fmtClock(&clock_buf, rec.seconds) }), .colour = theme.text_rec };
+                parts[n + 1] = .{ .text = i18n.fmt(&bufs[1], .rec_disk_behind, .{ .behind = rec.behind_s }), .colour = if (rec.behind_s > 1.0) theme.text_warn else theme.text_dim };
+                parts[n + 2] = if (rec.gaps > 0)
+                    .{ .text = i18n.count(&bufs[2], "rec_gaps", rec.gaps, .{ .gaps = rec.gaps }), .colour = theme.text_warn }
+                else
+                    .{ .text = "no gaps", .colour = theme.text_dim };
+                n += 3;
+            },
+            .failed => {
+                parts[0] = .{ .text = i18n.text(.rec_failed), .colour = theme.text_warn };
+                n = 1;
+                if (rec.note_len > 0) {
+                    parts[1] = .{ .text = rec.note(), .colour = theme.text_warn };
+                    n = 2;
+                }
+            },
+            .idle => {
+                parts[0] = .{ .text = i18n.text(.rec_idle), .colour = theme.text_dim };
+                n = 1;
+            },
+        }
+        if (control.diskLine(&buf, rec)) |line| {
+            parts[n] = .{ .text = line.text, .colour = switch (line.level) {
+                .dim => theme.text_dim,
+                .warn => theme.text_warn,
+                .alarm => theme.text_rec,
+            } };
+            n += 1;
+        }
+        // How the last recording ended (where it was saved), while there is no other.
+        if (rec.state == .idle and rec.note_len > 0) {
+            parts[n] = .{ .text = rec.note(), .colour = theme.text_dim };
+            n += 1;
+        }
+        var at = text_x;
+        for (parts[0..n], 0..) |part, k| {
+            const sep_w = if (k == 0) 0 else batch.font.width(instrument_separator);
+            if (at + sep_w + batch.font.width(part.text) > limit) break;
+            if (k > 0) at = batch.text(at, ui.y + 4, instrument_separator, theme.text_dim);
+            at = batch.text(at, ui.y + 4, part.text, part.colour);
+        }
+        self.row_text_end = at;
+    }
+
+    /// The patch display's keys, over its middle (`?`): in English only. Under them what
+    /// the rows along the top leave out: the time across the two upper panels, and with
+    /// `fps` the frames drawn a second and how far behind acquisition they are.
+    pub fn drawHelp(self: *const Patch, batch: *font.Batch, width: u32, height: u32, fps: ?u64, latency_ms: f64) void {
         const line_h = @round(batch.font.line_height);
         const pad: f32 = 12;
+        var facts_buf: [2][96]u8 = undefined;
+        const facts = [2][2][]const u8{
+            .{ "time base", std.fmt.bufPrint(&facts_buf[0], "{d} ms across the current and the command ({d} ms before the step to {d} after)", .{ 2 * self.duration_ms, self.duration_ms / 2, self.duration_ms * 1.5 }) catch "" },
+            .{ "frame rate", if (fps) |f| std.fmt.bufPrint(&facts_buf[1], "{d} frames a second, {d:.1} ms behind acquisition", .{ f, latency_ms }) catch "" else "not measured yet" },
+        };
         var key_w: f32 = 0;
         var what_w: f32 = batch.font.width(help_title);
-        for (help_keys) |k| {
+        for (help_keys ++ facts) |k| {
             key_w = @max(key_w, batch.font.width(k[0]));
             what_w = @max(what_w, batch.font.width(k[1]));
         }
         const w = key_w + 24 + what_w + 2 * pad;
-        const h = @as(f32, @floatFromInt(help_keys.len + 2)) * line_h + 2 * pad;
+        const h = @as(f32, @floatFromInt(help_keys.len + facts.len + 3)) * line_h + 2 * pad;
         const x0 = @round(@max(0, (@as(f32, @floatFromInt(width)) - w) / 2));
         const y0 = @round(@max(0, (@as(f32, @floatFromInt(height)) - h) / 2));
         batch.rect(x0, y0, w, h, theme.help_backing);
@@ -755,12 +970,19 @@ pub const Patch = struct {
             _ = batch.text(x0 + pad, y, k[0], theme.help_key);
             _ = batch.text(x0 + pad + key_w + 24, y, k[1], theme.help_text);
         }
+        for (facts, 0..) |k, i| {
+            const y = y0 + pad + @as(f32, @floatFromInt(help_keys.len + 3 + i)) * line_h;
+            _ = batch.text(x0 + pad, y, k[0], theme.help_key);
+            _ = batch.text(x0 + pad + key_w + 24, y, k[1], theme.help_text);
+        }
     }
 
+    /// The stop button, at the right of the first row. A press on it (kept by `input`,
+    /// and looked at in `draw` before it forgets the press) stops the pulse.
     pub fn drawStop(self: *Patch, batch: *font.Batch, width: u32) void {
         const line_h = @round(batch.font.line_height);
         if (line_h <= 0) return;
-        const label = "Stop test pulse   F12";
+        const label = stop_label;
         const bw = @round(batch.font.width(label)) + 28;
         const box: Box = .{ @as(f32, @floatFromInt(width)) - bw - 8, 5, bw, line_h + 10 };
         self.stop_box = box;
@@ -906,7 +1128,7 @@ pub const Patch = struct {
     }
 
     /// The Cell section, from (x0, y0) to the display's right edge `right`.
-    fn drawCell(self: *Patch, batch: *font.Batch, x0: f32, y0: f32, right: f32, line_h: f32) void {
+    fn drawCell(self: *Patch, batch: *font.Batch, x0: f32, y0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
         var ui: ui_mod.Ui = .{
             .batch = batch,
             .mouse_x = self.mouse[0],
@@ -1000,6 +1222,21 @@ pub const Patch = struct {
         } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
         ui.newline();
         if (self.killed) ui.text("Stopped (F12). On starts sampling again: a short gap.", theme.text_warn);
+
+        // The notes, while the second row's Notes is open: a button that opens one to be
+        // typed, and what the control window's Notes section holds.
+        self.note_open_box = @splat(0);
+        if (!self.notes_open) return;
+        ui.newline();
+        batch.rect(x0 + 12, ui.y, right - x0 - 24, 1, theme.rule);
+        ui.y += 10;
+        ui.text(i18n.text(.section_notes), theme.text_dim);
+        const open_label = "type a note   /";
+        self.note_open_box = .{ ui.x, ui.y, @round(batch.font.width(open_label)) + 18, line_h + 8 };
+        if (ui.button(open_label, notes.editing)) self.note_open_ask = true;
+        ui.newline();
+        const status = session.notesStatus(notes, self.o.sample_rate);
+        if (control.notesBody(&ui, &status)) |preset| self.preset_ask = preset;
     }
 };
 
@@ -1201,9 +1438,11 @@ const gaussian = dimna.ced1401_fake.gaussian;
 
 /// What is on the headstage of the rig these tests imitate: a resistor of `rm` megohms, or
 /// with `cm` a cell behind `ra`.
-const Cell = struct { ra: f64 = 0, rm: f64, cm: f64 = 0, noise: f64 = 0 };
+pub const Cell = struct { ra: f64 = 0, rm: f64, cm: f64 = 0, noise: f64 = 0 };
 
-const TestRig = struct {
+/// A patch display with an imitated 1401 feeding it, for the tests here and for the
+/// display's (which draw it whole, with what the display puts over it).
+pub const TestRig = struct {
     patch: Patch,
     face: font.Font,
     vertices: []font.Vertex,
@@ -1220,7 +1459,7 @@ const TestRig = struct {
 
     const v_per_count = 5.0 / 32768.0;
 
-    fn init(self: *TestRig) !void {
+    pub fn init(self: *TestRig) !void {
         self.* = .{
             .patch = try Patch.init(testing.allocator, .{
                 .sample_rate = 20_000,
@@ -1235,7 +1474,7 @@ const TestRig = struct {
                 .period_ms = 20,
                 .current_name = "Im1",
                 .command_name = "Vcmd1",
-                .title = "simulated CED Power1401",
+                .title = "simulated CED Power1401 20 kHz",
             }),
             .face = display_mod.frameFont(16, false),
             .vertices = try testing.allocator.alloc(font.Vertex, display_mod.max_text_vertices),
@@ -1255,7 +1494,7 @@ const TestRig = struct {
         return cmd;
     }
 
-    fn deinit(self: *TestRig) void {
+    pub fn deinit(self: *TestRig) void {
         self.patch.deinit();
         testing.allocator.free(self.vertices);
     }
@@ -1281,7 +1520,7 @@ const TestRig = struct {
         return .{ @intFromFloat(std.math.clamp(@round(pa / 2000 / v_per_count), -32768, 32767)), if (up) self.step else 0 };
     }
 
-    fn feed(self: *TestRig, seconds: f64) void {
+    pub fn feed(self: *TestRig, seconds: f64) void {
         var block: [2 * 64]i16 = undefined;
         const end = self.n + @as(i64, @intFromFloat(seconds * 20_000));
         while (self.n < end) {
@@ -1359,6 +1598,19 @@ const TestRig = struct {
         return std.mem.indexOf(u8, text, needle) != null;
     }
 
+    /// Whether some text run of the frame holds `part` (parts of one colour that follow
+    /// one another are one run).
+    fn says(text: []const u8, part: []const u8) bool {
+        return std.mem.indexOf(u8, text, part) != null;
+    }
+
+    fn expectSays(text: []const u8, part: []const u8) !void {
+        if (!says(text, part)) {
+            std.debug.print("\"{s}\" is in no text of:\n{s}\n", .{ part, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+
     fn expectHas(text: []const u8, string: []const u8) !void {
         if (!has(text, string)) {
             std.debug.print("no text \"{s}\" in:\n{s}\n", .{ string, text });
@@ -1386,7 +1638,7 @@ test "bath: the pipette's resistance large, the levels marked, a point on the st
     try testing.expectApproxEqRel(5.0, r.resistance_mohm, 0.01);
     // The top bar, the three panels' titles and the column.
     try TestRig.expectHas(text, "dimna");
-    try TestRig.expectHas(text, "simulated CED Power1401");
+    try TestRig.expectHas(text, "simulated CED Power1401 20 kHz");
     try TestRig.expectHas(text, "Stop test pulse   F12");
     try TestRig.expectHas(text, "Im1");
     try TestRig.expectHas(text, "test pulse +5 mV, 10 ms, 50 Hz");
@@ -1686,17 +1938,22 @@ test "the wheel over the current's panel changes its scale by 1-2-5 steps" {
     try testing.expectEqual(2000.0, stepValue(10));
 }
 
-/// The rig's patch display drawn at 1400 by 870 and written as a frame named `name`: a
-/// line for each quad (its four corners, its colour, the glyph or -1).
+/// The rig's patch display drawn at 1400 by 870 and written as a frame named `name`.
 fn writeFrameQuads(w: *std.Io.Writer, rig: *TestRig, name: []const u8) !void {
     var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
     rig.patch.mouse = .{ 1000, 400 };
     rig.patch.draw(&batch, 1400, 870, &rig.notes, rig.n);
     rig.patch.drawStop(&batch, 1400);
     try w.print("frame {s}\n", .{name});
+    try writeQuadLines(w, rig.vertices[0..batch.len]);
+}
+
+/// A line for each quad of `vertices`, for a picture to be made of them outside the
+/// tests: its four corners, its colour, and the glyph (-1: a plain rectangle).
+pub fn writeQuadLines(w: *std.Io.Writer, vertices: []const font.Vertex) !void {
     var q: usize = 0;
-    while (q < batch.len / 6) : (q += 1) {
-        const v = rig.vertices[q * 6 ..][0..6];
+    while (q < vertices.len / 6) : (q += 1) {
+        const v = vertices[q * 6 ..][0..6];
         const glyph: i64 = if (v[0].uv[0] * font.atlas_size < 8) -1 else @intFromFloat(v[0].uv[0] * font.atlas_size - 8);
         try w.print("{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
             v[0].pos[0],    v[0].pos[1],    v[1].pos[0],    v[1].pos[1],    v[2].pos[0], v[2].pos[1], v[5].pos[0], v[5].pos[1],
@@ -2084,13 +2341,258 @@ test "the keypad's 7, 8 and 9 are the stage buttons, wherever the pointer is; th
     try testing.expect(p.stage == .bath and p.takeNote() == null);
 
     var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
-    p.drawHelp(&batch, 1400, 870);
+    p.drawHelp(&batch, 1400, 870, 60, 12.5);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     _ = try display_mod.writeQuads(&out.writer, rig.vertices[0..batch.len]);
     const text = out.written();
     for ([_][]const u8{ help_title, "F12", "keypad 7", "keypad 8", "keypad 9", "p", "[  ]", "-  =", ",  .", "?" }) |string| try TestRig.expectHas(text, string);
     for (help_keys) |k| try TestRig.expectHas(text, k[1]);
+}
+
+test "the first row names what is acquired from and nothing else; more instruments follow after a dot, while they fit" {
+    var buf: [24]u8 = undefined;
+    try testing.expectEqualStrings("20 kHz", fmtRate(&buf, 20_000));
+    try testing.expectEqualStrings("12.5 kHz", fmtRate(&buf, 12_500));
+    try testing.expectEqualStrings("19.23 kHz", fmtRate(&buf, 19230.769));
+    try testing.expectEqualStrings("1 kHz", fmtRate(&buf, 1000));
+    try testing.expectEqualStrings("500 Hz", fmtRate(&buf, 500));
+
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.0);
+    var text = try rig.draw();
+    // As main.zig makes the title of the imitated 1401. No instrument that dimna does
+    // not talk to, no time base, no frame rate, no choice of mode.
+    try TestRig.expectHas(text, "dimna");
+    try TestRig.expectHas(text, "simulated CED Power1401 20 kHz");
+    try TestRig.expectHas(text, "Stop test pulse   F12");
+    for ([_][]const u8{ "700B", "Master-8", "fps", "extracellular", "patch", "ms/div" }) |absent| {
+        try testing.expect(std.mem.indexOf(u8, text, absent) == null);
+    }
+    testing.allocator.free(text);
+
+    // Appended, they are one run of text with the first, a dot between.
+    const p = &rig.patch;
+    p.addInstrument("an amplifier ch 1");
+    p.addInstrument("a stimulator");
+    text = try rig.draw();
+    try TestRig.expectHas(text, "simulated CED Power1401 20 kHz \u{B7} an amplifier ch 1 \u{B7} a stimulator");
+    testing.allocator.free(text);
+    // Too narrow for them all: whole instruments are left out from the end, and the row
+    // stops short of the stop button.
+    text = try rig.drawAt(700, 700);
+    try TestRig.expectHas(text, "simulated CED Power1401 20 kHz \u{B7} an amplifier ch 1");
+    try testing.expect(std.mem.indexOf(u8, text, "a stimulator") == null);
+    // (dimna, a gap, and 50 characters of 8 pixels.)
+    try testing.expect(62 + 8 * @as(f32, 50) < p.stop_box[0]);
+    testing.allocator.free(text);
+    // No more than there is room to keep.
+    for (0..8) |_| p.addInstrument("x");
+    try testing.expectEqual(max_instruments, p.num_instruments);
+}
+
+test "the second row: Record and Stop recording ask as the control window's buttons do, and the row says the recording's state" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.0);
+    const p = &rig.patch;
+    // Not recording, the disk not yet looked at.
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "Record");
+    try TestRig.expectSays(text, "not recording");
+    try testing.expect(!TestRig.has(text, "Stop recording") and std.mem.indexOf(u8, text, "GB free") == null);
+    testing.allocator.free(text);
+    // The disk, as the control window's line has it.
+    p.rec.disk = .{ .seconds = 267 * 3600, .free_bytes = 87_000_000_000 };
+    text = try rig.draw();
+    try TestRig.expectSays(text, "not recording");
+    try TestRig.expectSays(text, "disk: 87.0 GB free, about 267 h 0 min at this layout");
+    testing.allocator.free(text);
+
+    // A press on Record: the control window's edit, once. Nothing is asked of the 1401.
+    try testing.expect(p.takeEdit() == null);
+    try rig.press(&p.record_box);
+    try testing.expectEqual(control.Edit{ .record = true }, p.takeEdit().?);
+    try testing.expect(p.takeEdit() == null and p.takeRequest() == null and p.takeNote() == null);
+    // The row does not change until the recording does: it says what it is told.
+    text = try rig.draw();
+    try TestRig.expectSays(text, "not recording");
+    testing.allocator.free(text);
+
+    // Recording: the clock, how far the disk is behind, the gaps, and the disk.
+    p.rec.state = .recording;
+    p.rec.seconds = 83;
+    text = try rig.draw();
+    try TestRig.expectHas(text, "Stop recording");
+    try TestRig.expectSays(text, "REC 1:23");
+    try TestRig.expectSays(text, "disk is 0.0 s behind");
+    try TestRig.expectSays(text, "no gaps");
+    try TestRig.expectSays(text, "disk: 87.0 GB free, about 267 h 0 min at this layout");
+    try testing.expect(!TestRig.has(text, "Record") and !TestRig.says(text, "not recording"));
+    testing.allocator.free(text);
+    try rig.press(&p.record_box);
+    try testing.expectEqual(control.Edit{ .record = false }, p.takeEdit().?);
+    // Behind, and gaps: said in the warning colour.
+    p.rec.behind_s = 2.5;
+    p.rec.gaps = 2;
+    text = try rig.draw();
+    try TestRig.expectSays(text, "disk is 2.5 s behind");
+    try TestRig.expectSays(text, "2 gaps");
+    try testing.expect(!TestRig.says(text, "no gaps"));
+    var warn_buf: [64]u8 = undefined;
+    try TestRig.expectSays(text, try std.fmt.bufPrint(&warn_buf, "{any} \"disk is 2.5 s behind\"", .{theme.text_warn}));
+    try TestRig.expectSays(text, try std.fmt.bufPrint(&warn_buf, "{any} \"2 gaps\"", .{theme.text_warn}));
+    testing.allocator.free(text);
+
+    // Being finished: nothing to press.
+    p.rec.state = .stopping;
+    text = try rig.draw();
+    try TestRig.expectSays(text, "finishing the recording");
+    try TestRig.expectSays(text, "REC 1:23");
+    try testing.expect(!TestRig.has(text, "Record") and !TestRig.has(text, "Stop recording"));
+    try testing.expectEqual(Box{ 0, 0, 0, 0 }, p.record_box);
+    testing.allocator.free(text);
+    // Ended: where it was saved, after the disk.
+    p.rec = .{ .state = .idle, .disk = p.rec.disk };
+    p.rec.setNote("saved 1:23 in /data/2026-12-11_10-00-00", .{});
+    text = try rig.draw();
+    try TestRig.expectHas(text, "Record");
+    try TestRig.expectSays(text, "not recording");
+    try TestRig.expectSays(text, "saved 1:23 in /data/2026-12-11_10-00-00");
+    testing.allocator.free(text);
+    // Failed: said, with why, and Record is there to try again.
+    p.rec.state = .failed;
+    p.rec.setNote("could not create the folder", .{});
+    text = try rig.draw();
+    try TestRig.expectHas(text, "Record");
+    try TestRig.expectSays(text, "RECORDING FAILED");
+    try TestRig.expectSays(text, "could not create the folder");
+    testing.allocator.free(text);
+
+    // A narrow display: the row's text ends before Notes, whole parts left out from the
+    // end, and the button and the clock are always there.
+    p.rec = .{ .state = .recording, .seconds = 83, .disk = p.rec.disk };
+    for ([_]u32{ 1400, 1000, 760, 560 }) |width| {
+        text = try rig.drawAt(width, 700);
+        defer testing.allocator.free(text);
+        try TestRig.expectHas(text, "Stop recording");
+        try TestRig.expectSays(text, "REC 1:23");
+        try testing.expect(p.row_text_end <= p.notes_box[0] - 16);
+        try testing.expect(p.notes_box[0] + p.notes_box[2] <= @as(f32, @floatFromInt(width)));
+        // (At 1000 the line about the disk is what no longer fits; not recording, it does.)
+        try testing.expectEqual(width >= 1400, TestRig.says(text, "disk: 87.0 GB free, about 267 h 0 min at this layout"));
+        try testing.expectEqual(width >= 760, TestRig.says(text, "no gaps"));
+    }
+}
+
+test "the second row's Notes opens the notes in the column: the stage notes and typed ones alike, the presets, and a button that opens one" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.feed(1.0);
+    const p = &rig.patch;
+    var text = try rig.draw();
+    // Closed: the heading alone.
+    try TestRig.expectHas(text, "\u{25B8} Notes");
+    try testing.expect(!TestRig.has(text, "type a note   /"));
+    try testing.expectEqual(Box{ 0, 0, 0, 0 }, p.note_open_box);
+    testing.allocator.free(text);
+
+    // A stage button's note and a typed one, saved the same way.
+    try rig.press(&p.stage_boxes[0]);
+    rig.notes.stamp(40_000, p.takeNote().?, "");
+    rig.notes.stamp(60_000, "gave suction", "");
+    try rig.press(&p.notes_box);
+    try testing.expect(p.notes_open);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "\u{25BE} Notes");
+    try TestRig.expectHas(text, "type a note   /");
+    // With no preset: how a note is typed, as the control window says it.
+    try TestRig.expectHas(text, "on the display: / types a note, Enter saves it");
+    // The newest first, each with its time (20 kHz: 60 000 is 3 s).
+    try TestRig.expectHas(text, "0:03  gave suction");
+    try TestRig.expectHas(text, "0:02  in bath 5.00 MOhm");
+    try testing.expect(std.mem.indexOf(u8, text, "gave suction").? < std.mem.indexOf(u8, text, "0:02  in bath").?);
+    testing.allocator.free(text);
+
+    // The button: asks for a note to be opened, once; main.zig opens it as / does.
+    try rig.press(&p.note_open_box);
+    try testing.expect(p.takeNoteOpen() and !p.takeNoteOpen());
+    rig.notes.open(80_000);
+    text = try rig.draw();
+    // While it is typed the row says so, and the notes too.
+    var typing: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, text, at, " \"typing a note\"\n")) |i| : (at = i + 1) typing += 1;
+    try testing.expectEqual(2, typing);
+    testing.allocator.free(text);
+    rig.notes.editing = false;
+
+    // Presets: buttons, and a press is the control window's edit.
+    rig.notes.presets[1].len = 5;
+    @memcpy(rig.notes.presets[1].buf[0..5], "break");
+    text = try rig.draw();
+    try TestRig.expectHas(text, "2 break");
+    try testing.expect(!TestRig.has(text, "on the display: / types a note, Enter saves it"));
+    // Where the button is: its text's run begins 9 pixels inside it.
+    const line_start = std.mem.lastIndexOfScalar(u8, text[0..std.mem.indexOf(u8, text, " \"2 break\"\n").?], '\n').? + 1;
+    var fields = std.mem.tokenizeScalar(u8, text[line_start..], ' ');
+    _ = fields.next();
+    const bx = try std.fmt.parseFloat(f32, fields.next().?);
+    const by = try std.fmt.parseFloat(f32, fields.next().?);
+    testing.allocator.free(text);
+    var in: Input = .{};
+    in.clicks = 1;
+    p.input(&in, bx + 4, by + 4);
+    testing.allocator.free(try rig.draw());
+    try testing.expectEqual(control.Edit{ .note_preset = 2 }, p.takeEdit().?);
+    try testing.expect(p.takeEdit() == null and p.takeRequest() == null);
+
+    // Closed again by the same heading; nothing of the Cell column moved for it.
+    const on_box = p.on_box;
+    try rig.press(&p.notes_box);
+    try testing.expect(!p.notes_open);
+    try testing.expectEqual(on_box, p.on_box);
+    // At every size the open notes leave the Cell column's text whole.
+    p.notes_open = true;
+    for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+        text = try rig.drawAt(size[0], size[1]);
+        defer testing.allocator.free(text);
+        for ([_][]const u8{ "pipette resistance", "holding current", "test pulse", "overlay", "type a note   /", "2 break", "0:03  gave suction" }) |string| try TestRig.expectHas(text, string);
+    }
+}
+
+test "the key summary also says the time base and the frame rate, which the rows along the top leave out" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const help = struct {
+        fn text(r: *TestRig, fps: ?u64) ![]u8 {
+            var batch: font.Batch = .{ .font = &r.face, .vertices = r.vertices };
+            r.patch.drawHelp(&batch, 1400, 870, fps, 12.5);
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            errdefer out.deinit();
+            _ = try display_mod.writeQuads(&out.writer, r.vertices[0..batch.len]);
+            return out.toOwnedSlice();
+        }
+    }.text;
+    var text = try help(&rig, 60);
+    try TestRig.expectHas(text, "time base");
+    try TestRig.expectHas(text, "20 ms across the current and the command (5 ms before the step to 15 after)");
+    try TestRig.expectHas(text, "frame rate");
+    try TestRig.expectHas(text, "60 frames a second, 12.5 ms behind acquisition");
+    try TestRig.expectHas(text, "(Record has no key: the button in the second row, or the control window's)");
+    testing.allocator.free(text);
+    // A longer step, and before a frame rate is known.
+    rig.patch.stepDuration(1);
+    rig.patch.stepDuration(1);
+    text = try help(&rig, null);
+    try TestRig.expectHas(text, "100 ms across the current and the command (25 ms before the step to 75 after)");
+    try TestRig.expectHas(text, "not measured yet");
+    testing.allocator.free(text);
 }
 
 test "the amplitude steps from the limit down through +1 and -1 to minus the limit; a step downwards is measured, drawn and noted as the same cell" {
