@@ -1,0 +1,6 @@
+# MultiClamp 700B (USB HID, 09c0:0136): the logged-in user may open its hidraw node, which
+# is how dimna reads the amplifier (docs/multiclamp.md). dimna only reads it.
+#
+#   sudo install -m 0644 packaging/70-multiclamp.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --attr-match=idVendor=09c0
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="09c0", ATTRS{idProduct}=="0136", MODE="0660", TAG+="uaccess"

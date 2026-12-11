@@ -44,8 +44,9 @@
 //! With no channel table: ADC input 0, named "ADC0". A channel is always stored as volts
 //! at the 1401's input; `units` and `per_volt` say how to read it as a current or a
 //! potential, and are written to a recording's meta.toml. They come from this file, not
-//! from the amplifier: dimna does not read the amplifier, so they are right only as long
-//! as the amplifier's gain is what it was when they were written.
+//! from the amplifier, so they are right only as long as the amplifier's gain is what it
+//! was when they were written. With a `[multiclamp]` table (multiclamp_config.zig) dimna
+//! reads the amplifier and says where the two differ; it still uses these.
 
 const std = @import("std");
 const toml = @import("toml.zig");
