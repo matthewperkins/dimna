@@ -94,6 +94,9 @@ pub const Info = struct {
     /// The MultiClamp 700B as it was last read when the recording began (the config
     /// has a `[multiclamp]` table): written as `[multiclamp]`. Null: no table.
     multiclamp: ?multiclamp_poll.Snapshot = null,
+    /// With `multiclamp`: the scales in force as the recording begins, and which of them
+    /// are the amplifier's word. Null: the amplifier is read and nothing is taken from it.
+    multiclamp_scales: ?multiclamp_poll.Scales = null,
     board_kind: []const u8 = "Open Ephys acquisition board (ECP5, FT600, ONI)",
     /// build.zig.zon's version, and the commit built ("-dirty" when the tree differed from
     /// it; null, and then not in meta.toml, when the build could not know). See build.zig's
@@ -193,6 +196,11 @@ pub const Recorder = struct {
     ring: *BlockRing,
     consumer: usize,
     info: Info,
+    /// The layout's channel table as the recording began: `info.layout.adc_channels`
+    /// points here. A 1401's source changes its own table when a scale follows the
+    /// amplifier (`CedSource.setScales`); meta.toml keeps the scales the recording began
+    /// with, and the changes are `scale` lines of events.tsv.
+    adc_copy: []types.AdcChannel,
     dir: Io.Dir,
     /// Absolute path of the recording folder.
     path: []u8,
@@ -344,13 +352,18 @@ pub const Recorder = struct {
         errdefer gpa.free(edge_samples);
         const edge_words = try gpa.alloc(u16, max_pending_edges);
         errdefer gpa.free(edge_words);
+        const adc_copy = try gpa.dupe(types.AdcChannel, info.layout.adc_channels);
+        errdefer gpa.free(adc_copy);
+        var own_info = info;
+        own_info.layout.adc_channels = adc_copy;
 
         self.* = .{
             .gpa = gpa,
             .io = io,
             .ring = ring,
             .consumer = undefined,
-            .info = info,
+            .info = own_info,
+            .adc_copy = adc_copy,
             .dir = dir,
             .path = path,
             .samples_file = files[0],
@@ -467,6 +480,7 @@ pub const Recorder = struct {
         gpa.free(self.pending_index);
         gpa.free(self.edge_samples);
         gpa.free(self.edge_words);
+        gpa.free(self.adc_copy);
         gpa.free(self.path);
         return summary;
     }
@@ -709,9 +723,12 @@ pub const SettingsEvents = struct {
     /// `multiclamp`: a setting of the amplifier seen to change, or the amplifier seen
     /// to stop or start answering (multiclamp_poll.zig).
     multiclamp: u64 = 0,
+    /// `scale`: a channel's or the command's scale followed the amplifier.
+    scale: u64 = 0,
 
     fn count(self: *SettingsEvents, kind: []const u8, text: []const u8) void {
         if (std.mem.eql(u8, kind, "multiclamp")) self.multiclamp += 1;
+        if (std.mem.eql(u8, kind, "scale")) self.scale += 1;
         if (std.mem.eql(u8, kind, "amplifier")) self.amplifier += 1;
         if (std.mem.eql(u8, kind, "amplifier_failed")) self.amplifier_failed += 1;
         if (std.mem.eql(u8, kind, "leds")) self.leds += 1;
@@ -884,7 +901,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
     try w.writeAll("\n");
     if (l.source_kind == .open_ephys) try writeBoard(w, r);
     if (r.info.ced1401) |*ced| try writeCed1401(w, l, ced);
-    if (r.info.multiclamp) |*amp| try writeMulticlamp(w, amp);
+    if (r.info.multiclamp) |*amp| try writeMulticlamp(w, amp, r.info.multiclamp_scales);
 
     try w.writeAll("\n# What the TTL input lines carry, line 1 first (\"\" = not named).\n[ttl]\nline_names = [");
     for (r.info.ttl_names, 0..) |name, i| {
@@ -926,7 +943,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
             "settings_changed = {}\namplifier_events = {d}\namplifier_failed_events = {d}\nleds_events = {d}\nleds_failed_events = {d}\n# Events that were never written because their queue was full: when not 0, the counts\n# above and events.tsv may be short.\nevents_dropped = {d}\n",
             .{ se.any(), se.amplifier, se.amplifier_failed, se.leds, se.leds_failed, r.refusedNow() -| r.refused_at_start },
         );
-        if (r.info.multiclamp != null) try w.print("# Lines of events.tsv about the amplifier: a setting seen to change, or the amplifier\n# seen to stop or start answering.\nmulticlamp_events = {d}\n", .{se.multiclamp});
+        if (r.info.multiclamp != null) try w.print("# Lines of events.tsv about the amplifier: a setting seen to change, or the amplifier\n# seen to stop or start answering.\nmulticlamp_events = {d}\n# Changes of a scale taken from the amplifier ([multiclamp]): each a `scale` line.\nscale_events = {d}\n", .{ se.multiclamp, se.scale });
         if (r.stop_reason_len > 0) {
             try w.writeAll("reason = ");
             try tomlStr(w, r.stopReason());
@@ -1121,20 +1138,43 @@ fn writeAdcChannels(w: *Io.Writer, l: *const types.Layout) !void {
 pub const writeMulticlampForTest = writeMulticlamp;
 
 /// `[multiclamp]`: the amplifier as it was read when the recording began.
-fn writeMulticlamp(w: *Io.Writer, amp: *const multiclamp_poll.Snapshot) !void {
+fn writeMulticlamp(w: *Io.Writer, amp: *const multiclamp_poll.Snapshot, scales: ?multiclamp_poll.Scales) !void {
     try w.writeAll(
         \\
-        \\# The MultiClamp 700B as dimna read it when the recording began. dimna only reads the
-        \\# amplifier. Each setting is here as it is shown and as the code the amplifier gave
-        \\# (`_code`). A setting seen to change during the recording is a `multiclamp` line of
-        \\# events.tsv ("ch1 primary_gain 1 -> 5"), stamped with the sample dimna had reached
-        \\# when it noticed: the settings are read about once a second, so the change itself
-        \\# was up to two seconds earlier. What the channels' signal_per_volt say comes from
-        \\# the config, not from here: where the two differ, this table is the amplifier's word.
+        \\# The MultiClamp 700B as dimna read it when the recording began. Each setting is here
+        \\# as it is shown and as the code the amplifier gave (`_code`). A setting seen to change
+        \\# during the recording is a `multiclamp` line of events.tsv ("ch1 primary_gain 1 -> 5"),
+        \\# stamped with the sample dimna had reached when it noticed: the settings are read
+        \\# about once a second, so the change itself was up to two seconds earlier. A setting
+        \\# dimna set itself, at a press in its window, is a line that says so: "ch1 set
+        \\# primary_gain 1 -> 5 (by dimna)". Without follows_primary below, the channels'
+        \\# signal_per_volt come from the config, not from here: where the two differ, this
+        \\# table is the amplifier's word.
         \\[multiclamp]
         \\
     );
     try w.print("answering = {}\n", .{amp.answering()});
+    if (scales) |s| {
+        try w.print(
+            \\# dimna follows the amplifier for two scales: what a volt of the current channel is
+            \\# (the primary output's signal, feedback resistor and gain) and what a volt at the DAC
+            \\# is at the cell (the external command sensitivity). Where one is true here, that
+            \\# scale in this file (signal_per_volt of [channels], command_mv_per_v) is the
+            \\# amplifier's as the recording began, not the config's, and every later change of
+            \\# it is a `scale` line of events.tsv at the sample from which the new value holds:
+            \\# "channel=Im1 per_volt=400 was=2000 units=pA from=amplifier", or
+            \\# "command_mv_per_v=100 was=20 from=amplifier". The samples are volts at the 1401
+            \\# whatever the scale: a reader scales each stretch between two such lines with the
+            \\# value that held in it (tools/dimna_read.py: signal()). The amplifier is read about
+            \\# once a second, so a change made at the amplifier's own software was up to two
+            \\# seconds before its line (in dimna-headless, up to three); one made from dimna's
+            \\# window is within a frame or two of it.
+            \\follows_primary = {}
+            \\follows_command = {}
+            \\
+        , .{ s.pa_from_amp, s.command_from_amp });
+        if (s.stale) try w.writeAll("# The amplifier was not answering as the recording began: these are the scales it had last.\nscales_as_last_read = true\n");
+    }
     if (amp.link == .lost) {
         try w.writeAll("not_answering_since = ");
         try tomlStr(w, &amp.lost_at);

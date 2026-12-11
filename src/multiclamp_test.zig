@@ -254,7 +254,7 @@ test "a recording whose amplifier was not there, or not answering, says so; one 
     var buf: [4000]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     var snap: poll.Snapshot = .{ .link = .absent, .why = .not_found, .channel = 2 };
-    try record.writeMulticlampForTest(&w, &snap);
+    try record.writeMulticlampForTest(&w, &snap, null);
     try testing.expect(std.mem.endsWith(u8, w.buffered(), "[multiclamp]\nanswering = false\nchannel = 2\n"));
     // Lost: who it was, since when, and the settings as last read.
     var amp: FakeAmp = .{};
@@ -269,9 +269,181 @@ test "a recording whose amplifier was not there, or not answering, says so; one 
     var seen: u32 = 0;
     try testing.expect(poller.read(&snap, &seen));
     w = .fixed(&buf);
-    try record.writeMulticlampForTest(&w, &snap);
+    try record.writeMulticlampForTest(&w, &snap, null);
     const text = w.buffered();
     try testing.expect(std.mem.indexOf(u8, text, "[multiclamp]\nanswering = false\nnot_answering_since = \"") != null);
     try testing.expect(std.mem.indexOf(u8, text, "serial = \"00123456\"\n") != null);
     try testing.expect(std.mem.indexOf(u8, text, "# As last read, before it stopped answering:\nchannel = 1\nmode = \"VC\"\n") != null);
+}
+
+test "a gain set from dimna during a recording: its line, a scale line at its sample, meta.toml with the scale it began with and that it follows the amplifier; the reader scales piecewise" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var diag: ced_config.Diagnostics = .{};
+    const config = try ced_config.read(try toml.parse(arena_state.allocator(),
+        \\[ced1401]
+        \\sample_rate = 20000
+        \\buffer_s = 1
+        \\poll_ms = 5
+        \\dac_limit_mv = 500
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+        \\units = "mV"
+        \\per_volt = 20
+        \\[ced1401.test_pulse]
+        \\amplitude_mv = 5
+        \\period_ms = 20
+        \\command_mv_per_v = 20
+        \\current = "Im1"
+        \\command = "Vcmd1"
+    , null), &diag);
+    var src: CedSource = .{ .gpa = gpa, .io = io, .config = config, .backend = .fake, .test_pulse_on = true };
+    try src.open();
+    defer src.close();
+    const layout = src.layout();
+    const nch = layout.numChannels();
+    const bs = src.settings().block_samples;
+
+    var amp: FakeAmp = .{};
+    var poller: poll.Poller = .init(.{});
+    poller.opener = amp.opener();
+    poller.pace_ns = std.time.ns_per_ms / 2;
+    poller.round_gap_ns = 5 * std.time.ns_per_ms;
+    try poller.start();
+    defer poller.stop();
+    const at_start = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.answering();
+        }
+    }.f);
+    var amp_expect: poll.Expect = .{ .primary = .{ .units = .pA, .per_volt = 2000 }, .command_mv_per_v = 20, .channel = 0 };
+    var scales: poll.Scales = poll.Scales.fromConfig(&amp_expect).follow(&amp_expect, &at_start);
+    try testing.expect(scales.pa_from_amp and scales.command_from_amp);
+
+    var tmp_buf: [200]u8 = undefined;
+    var root_buf: [300]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "{s}/dimna-multiclamp-set-test-{d}", .{ os.tempDir(&tmp_buf), os.getpid() });
+    Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    var ring = try BlockRing.init(gpa, 1024, nch, bs);
+    defer ring.deinit(gpa);
+    var health: types.Health = .{};
+    var acq: Acquisition = .{ .io = io, .source = .{ .ced = &src }, .ring = &ring, .health = &health, .scratch = try .init(gpa, nch, bs), .keep_awake = false };
+    defer acq.scratch.deinit(gpa);
+    acq.extra_events = &poller.changes;
+    var rec = try record.Recorder.create(gpa, io, &ring, root, .{
+        .layout = layout,
+        .board_kind = src.boardKind(),
+        .ced1401 = src.recordInfo(),
+        .multiclamp = at_start,
+        .multiclamp_scales = scales,
+    });
+    rec.events_in = &acq.events;
+    try rec.start();
+    var path_buf: [400]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}", .{rec.path});
+    try acq.start();
+
+    // A second of the pulse, then the gain set to 5 from dimna and followed, as the
+    // window's loop does it (gui/main.zig), then a second more.
+    try io.sleep(.fromMilliseconds(1000), .awake);
+    const answer = poller.ask(.{ .set = .{ .primary_gain = 5 } }, 2000);
+    try testing.expect(answer.ok);
+    var snap: poll.Snapshot = .{};
+    var seen: u32 = 0;
+    _ = poller.read(&snap, &seen);
+    const followed = scales.follow(&amp_expect, &snap);
+    try testing.expectEqual(400, followed.pa_per_v);
+    try acq.submit(.{ .scales = followed.command(&amp_expect) });
+    scales = followed;
+    try io.sleep(.fromMilliseconds(1000), .awake);
+    acq.join();
+    try testing.expectEqual(@as(?anyerror, null), acq.failure);
+    const sum = rec.finish();
+    try testing.expectEqual(@as(?anyerror, null), sum.failure);
+    try testing.expectEqualStrings("<O1G2>", amp.setCommand(0));
+    try testing.expectEqual(1, amp.not_questions);
+
+    const ev = try readFile(path, "events.tsv");
+    defer gpa.free(ev);
+    var set_line: ?i64 = null;
+    var scale_line: ?i64 = null;
+    var it = std.mem.tokenizeScalar(u8, ev, '\n');
+    while (it.next()) |line| {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const sample = std.fmt.parseInt(i64, cols.first(), 10) catch continue;
+        const kind = cols.next().?;
+        const text = cols.next().?;
+        if (std.mem.eql(u8, kind, "multiclamp")) {
+            try testing.expectEqualStrings("ch1 set primary_gain 1 -> 5 (by dimna)", text);
+            set_line = sample;
+        }
+        if (std.mem.eql(u8, kind, "scale")) {
+            try testing.expectEqualStrings("channel=Im1 per_volt=400 was=2000 units=pA from=amplifier", text);
+            scale_line = sample;
+        }
+    }
+    try testing.expect(set_line != null and scale_line != null);
+    try testing.expect(scale_line.? > 15_000 and scale_line.? < @as(i64, @intCast(sum.samples)) - 15_000);
+
+    const meta_text = try readFile(path, "meta.toml");
+    defer gpa.free(meta_text);
+    for ([_][]const u8{
+        "signal_per_volt = [2000.0, 20.0]\n",
+        "follows_primary = true\nfollows_command = true\n",
+        "scale_events = 1\n",
+        "multiclamp_events = 1\n",
+        "primary_gain = \"1\"\n",
+    }) |text| {
+        if (std.mem.indexOf(u8, meta_text, text) == null) {
+            std.debug.print("meta.toml lacks:\n{s}\nit is:\n{s}\n", .{ text, meta_text });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // The reference reader, if it can be run here: the current in pA has the same spread
+    // on both sides of the change (the counts have five times).
+    Io.Dir.cwd().access(io, "tools/dimna_read.py", .{}) catch return;
+    const script =
+        \\import sys
+        \\sys.path.insert(0, "tools")
+        \\from dimna_read import Recording
+        \\r = Recording(sys.argv[1])
+        \\at = [s for s, k, t in r.events if k == "scale"][0]
+        \\n = r.sample_numbers()
+        \\pa = r.signal("Im1")
+        \\raw = r.samples[:, 0].astype(float)
+        \\b, a = (n < at - 2000) & (n > at - 12000), (n > at + 2000) & (n < at + 12000)
+        \\print(r.scale_changes("Im1"), pa[b].std() / pa[a].std(), raw[a].std() / raw[b].std(), r.verify()[0])
+    ;
+    const res = std.process.run(gpa, io, .{ .argv = &.{ "python3", "-I", "-c", script, path } }) catch return;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (std.mem.indexOf(u8, res.stderr, "No module named") != null) return;
+    if (!res.term.success()) {
+        std.debug.print("dimna_read.py:\n{s}\n{s}\n", .{ res.stdout, res.stderr });
+        return error.TestUnexpectedResult;
+    }
+    var words = std.mem.tokenizeAny(u8, res.stdout, " \n");
+    var buf: [200]u8 = undefined;
+    const want_changes = try std.fmt.bufPrint(&buf, "[(0, 2000.0), ({d}, 400.0)]", .{scale_line.?});
+    try testing.expect(std.mem.startsWith(u8, res.stdout, want_changes[0 .. want_changes.len - 1]));
+    var last3: [3][]const u8 = undefined;
+    var nw: usize = 0;
+    while (words.next()) |w| : (nw += 1) last3[nw % 3] = w;
+    // ... "<pa ratio> <raw ratio> []"
+    const pa_ratio = try std.fmt.parseFloat(f64, last3[(nw - 3) % 3]);
+    const raw_ratio = try std.fmt.parseFloat(f64, last3[(nw - 2) % 3]);
+    testing.expect(pa_ratio > 0.8 and pa_ratio < 1.25 and raw_ratio > 4 and raw_ratio < 6 and std.mem.eql(u8, last3[(nw - 1) % 3], "[]")) catch |e| {
+        std.debug.print("reader: {s}\n", .{res.stdout});
+        return e;
+    };
 }

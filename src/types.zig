@@ -263,6 +263,21 @@ pub const PulseApplied = struct {
     killed: bool = false,
 };
 
+/// The two scales that turn a 1401's volts into what happens at the cell, when they are
+/// taken from the amplifier and it says they have changed (`CedSource.setScales`,
+/// multiclamp_poll.zig's `Scales`). `dac_limit_mv` is not among them: it is a limit at the
+/// DAC, and does not move.
+pub const ScaleCommand = struct {
+    /// pA for one volt of the channel that carries the amplifier's primary output.
+    pa_per_v: f64,
+    /// mV at the cell for one volt at the DAC. 0: the amplifier's external command input
+    /// is off, and no output is accepted until it is on again.
+    command_mv_per_v: f64,
+    /// The `[[ced1401.channel]]` (from 0) that carries the primary output; null: the
+    /// test pulse's current channel.
+    channel: ?usize = null,
+};
+
 /// A 1401's protocol, started or stopped while acquiring (`CedSource.runProtocol`).
 pub const ProtocolCommand = union(enum) {
     run: @import("protocol.zig").Request,

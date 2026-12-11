@@ -72,6 +72,8 @@ pub const Snapshot = struct {
     /// How long the last read of all settings took (with the meter reads in it), and
     /// how many there have been.
     read_ms: u32 = 0,
+    /// How many sets dimna has made (each changes `state` at once).
+    sets: u32 = 0,
     reads: u32 = 0,
 
     pub fn answering(self: *const Snapshot) bool {
@@ -105,6 +107,8 @@ pub const Expect = struct {
     primary: ?mc.Scale = null,
     /// mV at the cell for one volt at the DAC (the test pulse's). Null: none.
     command_mv_per_v: ?f64 = null,
+    /// Which `[[ced1401.channel]]` (from 0) carries the primary output.
+    channel: ?usize = null,
 
     pub fn name(self: *const Expect) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -116,8 +120,9 @@ pub const Expect = struct {
         var e: Expect = .{};
         if (ced.test_pulse) |*p| e.command_mv_per_v = p.command_mv_per_v;
         const want = if (amp.primary().len > 0) amp.primary() else if (ced.test_pulse) |*p| p.current.get() else "";
-        for (ced.channelSlice()) |*ch| {
+        for (ced.channelSlice(), 0..) |*ch, index| {
             if (want.len == 0 or !std.mem.eql(u8, ch.name.get(), want)) continue;
+            e.channel = index;
             @memcpy(e.name_buf[0..want.len], want);
             e.name_len = want.len;
             const u = ch.units.get();
@@ -161,6 +166,17 @@ pub const WarnOnce = struct {
     said: [2][320]u8 = undefined,
     said_len: [2]usize = @splat(0),
 
+    /// With the scales in force (the amplifier's where dimna follows it): only what
+    /// still differs is said.
+    pub fn checkInForce(self: *WarnOnce, expect: *const Expect, scales: Scales, snap: *const Snapshot) void {
+        var e = expect.*;
+        if (e.primary) |*p| if (p.units == .pA and scales.pa_from_amp) {
+            p.per_volt = scales.pa_per_v;
+        };
+        if (e.command_mv_per_v != null and scales.command_from_amp) e.command_mv_per_v = scales.command_mv_per_v;
+        self.check(&e, snap);
+    }
+
     pub fn check(self: *WarnOnce, expect: *const Expect, snap: *const Snapshot) void {
         if (!snap.answering()) return;
         var bufs: [2][320]u8 = undefined;
@@ -194,6 +210,104 @@ fn systemWall(out: *[8]u8) void {
     var buf: [40]u8 = undefined;
     const t = @import("record.zig").localTime(&buf);
     if (t.len >= 19) @memcpy(out, t[11..19]);
+}
+
+/// What `Poller.ask` can be asked.
+pub const Ask = union(enum) {
+    /// The channel's mode, read now.
+    mode,
+    /// One of the four settings dimna may change (multiclamp.zig's `Setting`).
+    set: mc.Setting,
+};
+
+pub const Answer = struct {
+    /// The mode was read; or the set went out and reads back as asked.
+    ok: bool = false,
+    mode: ?mc.Mode = null,
+    /// A set that sent something: what, and what was read back.
+    outcome: ?mc.SetOutcome = null,
+    text_buf: [280]u8 = undefined,
+    text_len: usize = 0,
+
+    /// What happened, in a line.
+    pub fn text(self: *const Answer) []const u8 {
+        return self.text_buf[0..self.text_len];
+    }
+    fn say(self: *Answer, comptime fmt: []const u8, args: anytype) void {
+        var w: std.Io.Writer = .fixed(&self.text_buf);
+        w.print(fmt, args) catch {};
+        self.text_len = w.buffered().len;
+    }
+};
+
+/// The two scales dimna takes from the amplifier when it reads one: what a volt of the
+/// current channel is, and what a volt at the DAC is at the cell.
+pub const Scales = struct {
+    pa_per_v: f64,
+    /// 0: the amplifier's external command input is off, and no output is accepted.
+    command_mv_per_v: f64,
+    /// Which of the two is the amplifier's word (and not the config's).
+    pa_from_amp: bool = false,
+    command_from_amp: bool = false,
+    /// The amplifier's word as it was when it last answered: it does not answer now.
+    stale: bool = false,
+
+    /// The config's: where everything starts. Null: the config names no current channel
+    /// in pA or nA, and no test pulse; then nothing is followed.
+    pub fn fromConfig(expect: *const Expect) Scales {
+        return .{
+            .pa_per_v = if (expect.primary) |p| (if (p.units == .pA) p.per_volt else 0) else 0,
+            .command_mv_per_v = expect.command_mv_per_v orelse 0,
+        };
+    }
+
+    /// As the acquisition thread is told of them (`types.ScaleCommand`).
+    pub fn command(self: Scales, expect: *const Expect) @import("types.zig").ScaleCommand {
+        return .{ .pa_per_v = self.pa_per_v, .command_mv_per_v = self.command_mv_per_v, .channel = expect.channel };
+    }
+
+    pub fn eql(a: Scales, b: Scales) bool {
+        return a.pa_per_v == b.pa_per_v and a.command_mv_per_v == b.command_mv_per_v;
+    }
+
+    /// The scales in force after `snap`: the amplifier's where it answers and they can
+    /// be told (the primary output a current, the channel in voltage clamp), else as
+    /// they were (`prev`: the config's at first, then the last the amplifier said).
+    pub fn follow(prev: Scales, expect: *const Expect, snap: *const Snapshot) Scales {
+        var s = prev;
+        if (snap.link == .off) return s;
+        s.stale = !snap.answering() and (prev.pa_from_amp or prev.command_from_amp);
+        if (!snap.answering()) return s;
+        if (expect.primary) |p| if (p.units == .pA) if (snap.state.primaryScale()) |k| if (k.units == .pA and k.per_volt > 0) {
+            s.pa_per_v = k.per_volt;
+            s.pa_from_amp = true;
+        };
+        if (expect.command_mv_per_v != null and snap.state.mode == .vc) if (snap.state.commandScale()) |k| if (k.units == .mV) {
+            s.command_mv_per_v = k.per_volt;
+            s.command_from_amp = true;
+        };
+        return s;
+    }
+};
+
+/// Said when a command in mV is refused because the amplifier does not answer.
+pub const not_answering_refusal = "the amplifier is not answering, so its mode is not known: fix its connection, or take the [multiclamp] table out of the config";
+
+/// Why a command in mV (a protocol of steps, the test pulse) may not go out now: the
+/// amplifier, asked its mode this moment (`<McC?>`), does not say voltage clamp, or does
+/// not answer, or its external command input is off. Null: it may. The window's Run and
+/// pulse on, and dimna-headless's --protocol and --test-pulse, ask this when the config
+/// has a `[multiclamp]` table; nothing overrides it.
+pub fn outputRefusal(p: *Poller, buf: []u8) ?[]const u8 {
+    const a = p.ask(.mode, 1500);
+    const m = (if (a.ok) a.mode else null) orelse return not_answering_refusal;
+    if (m != .vc) return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}), not voltage clamp", .{ m.words(), m.name() }) catch "the amplifier is not in voltage clamp";
+    var snap: Snapshot = .{};
+    var seen: u32 = 0;
+    _ = p.read(&snap, &seen);
+    if (snap.answering() and snap.state.mode == .vc) if (snap.state.code(.command_sensitivity)) |c| if (c == 0)
+        return "the amplifier's external command input is off: set it to 20 or 100 mV/V";
+    return null;
 }
 
 pub const Poller = struct {
@@ -235,6 +349,12 @@ pub const Poller = struct {
     said_late: bool = false,
     last_raw: ?mc.MetersRaw = null,
 
+    /// `ask`: 0 nothing, 1 asked, 3 being served, 2 answered.
+    ask_state: Atomic(u8) = .init(0),
+    ask_req: Ask = .mode,
+    ask_ans: Answer = .{},
+    interrupt_flag: Atomic(bool) = .init(false),
+
     pub fn init(config: mc_config.Config) Poller {
         var p: Poller = .{ .config = config };
         p.snap.channel = config.channel;
@@ -272,8 +392,9 @@ pub const Poller = struct {
 
     fn run(self: *Poller) void {
         while (!self.stop_flag.load(.acquire)) {
+            self.serveAsked();
             var wait = self.step();
-            while (wait > 0 and !self.stop_flag.load(.acquire)) {
+            while (wait > 0 and !self.stop_flag.load(.acquire) and self.ask_state.load(.acquire) != 1) {
                 const part = @min(wait, 20 * ns_per_ms);
                 self.clock.sleep(part);
                 wait -= part;
@@ -327,7 +448,7 @@ pub const Poller = struct {
                 }
                 return e;
             };
-            var amp: mc.MultiClamp = .{ .t = t, .clock = self.clock, .cancel = &self.stop_flag, .pace_ns = self.pace_ns };
+            var amp: mc.MultiClamp = .{ .t = t, .clock = self.clock, .cancel = &self.stop_flag, .interrupt = &self.interrupt_flag, .pace_ns = self.pace_ns };
             // What another program's last command left on its way is let arrive first.
             amp.drain(50) catch |e| {
                 amp.close();
@@ -466,12 +587,125 @@ pub const Poller = struct {
         log.info("channel {d}: {s} {s} -> {s}", .{ self.config.channel, name, was, is });
         self.event("{s} {s} -> {s}", .{ name, was, is });
     }
+
+    // --- a question or a set from another thread -----------------------------------------
+
+    /// Asks the amplifier now, from the window's thread (or headless's): the mode, read
+    /// afresh, or one of the four settings set and read back. The poller's own round is
+    /// broken off for it and begun again after. Waits for the answer, at most
+    /// `timeout_ms`; with no thread running (the tests, step by step) it is done here.
+    /// The only caller with a `.set` is the patch display's Apply (gui/patch.zig).
+    pub fn ask(self: *Poller, req: Ask, timeout_ms: u32) Answer {
+        if (self.thread == null) return self.serve(req);
+        self.ask_req = req;
+        self.ask_state.store(1, .release);
+        self.interrupt_flag.store(true, .release);
+        var waited: u32 = 0;
+        while (self.ask_state.load(.acquire) != 2) : (waited += 2) {
+            // Not begun in time: withdrawn, and nothing was sent. Begun: waited for to
+            // the end (a set is never left half way, and every reply it waits for has a
+            // time limit of its own), so that the answer read here is this question's.
+            if (waited >= timeout_ms and self.ask_state.cmpxchgStrong(1, 0, .acq_rel, .acquire) == null) {
+                self.interrupt_flag.store(false, .release);
+                var a: Answer = .{};
+                a.say("the amplifier's reader did not get to it in {d} ms: nothing was sent", .{timeout_ms});
+                return a;
+            }
+            self.clock.sleep(2 * ns_per_ms);
+        }
+        const a = self.ask_ans;
+        self.ask_state.store(0, .release);
+        return a;
+    }
+
+    /// On the poller's thread: what was asked, if anything was.
+    fn serveAsked(self: *Poller) void {
+        if (self.ask_state.cmpxchgStrong(1, 3, .acq_rel, .acquire) != null) return;
+        self.interrupt_flag.store(false, .release);
+        self.ask_ans = self.serve(self.ask_req);
+        self.ask_state.store(2, .release);
+    }
+
+    fn serve(self: *Poller, req: Ask) Answer {
+        var a: Answer = .{};
+        if (self.amp == null or self.snap.link != .answering) {
+            a.say("the amplifier is not answering", .{});
+            return a;
+        }
+        const amp = &self.amp.?;
+        const ch = self.config.channel;
+        switch (req) {
+            .mode => {
+                a.mode = amp.readMode(ch) catch |e| {
+                    a.say("the amplifier did not answer ({t})", .{e});
+                    return a;
+                };
+                a.ok = true;
+            },
+            .set => |what| {
+                if (!self.snap.has_state) {
+                    a.say("the amplifier's settings have not been read yet", .{});
+                    return a;
+                }
+                const out = mc.setSetting(amp, ch, what) catch |e| {
+                    switch (e) {
+                        error.NotVoltageClamp => a.say("the amplifier is not in voltage clamp: nothing was sent", .{}),
+                        error.OutOfRange => a.say("not a value that can be set: nothing was sent", .{}),
+                        error.ScaleUnknown => a.say("the amplifier's scale for it is not known (its constants, or a filter that is not a Bessel): nothing was sent", .{}),
+                        error.NotAllowed => a.say("refused by the list of what may be sent: nothing was sent", .{}),
+                        else => a.say("the amplifier did not answer ({t}); what it is set to now is not known until it is read again", .{e}),
+                    }
+                    if (e != error.NotVoltageClamp and e != error.OutOfRange and e != error.ScaleUnknown and e != error.NotAllowed) {
+                        log.warn("ch{d} set {t} failed ({t}) (by dimna): what it is set to now is not known until it is read again", .{ ch, what.field(), e });
+                        self.event("set {t} failed ({t}) (by dimna)", .{ what.field(), e });
+                    }
+                    return a;
+                };
+                a.outcome = out;
+                // As it was and as it reads now, in the words the section shows.
+                var was_state = self.snap.state;
+                var now_state = self.snap.state;
+                var want_state = self.snap.state;
+                for (0..out.n_fields) |k| {
+                    const i = @backingInt(out.fields[k]);
+                    was_state.codes[i] = out.was[k];
+                    now_state.codes[i] = out.now[k];
+                    want_state.codes[i] = out.wanted[k];
+                }
+                var b: [3][64]u8 = undefined;
+                const f = what.field();
+                const was = mc.valueText(&b[0], &was_state, f, .plain);
+                const now = mc.valueText(&b[1], &now_state, f, .plain);
+                const want = mc.valueText(&b[2], &want_state, f, .plain);
+                // What it reads as is what it is: shown and followed from this turn on,
+                // and not told again as a change seen.
+                self.snap.state = now_state;
+                self.snap.sets +%= 1;
+                self.publish();
+                var sent_buf: [40]u8 = undefined;
+                var sw: std.Io.Writer = .fixed(&sent_buf);
+                for (0..out.n_sent) |k| sw.print("{s}{s}", .{ if (k > 0) " " else "", out.sentText(k) }) catch {};
+                if (out.matches()) {
+                    a.ok = true;
+                    a.say("{t} {s} -> {s}", .{ f, was, now });
+                    log.info("ch{d} set {t} {s} -> {s} (by dimna; sent {s})", .{ ch, f, was, now, sw.buffered() });
+                    self.event("set {t} {s} -> {s} (by dimna)", .{ f, was, now });
+                } else {
+                    a.say("{t}: asked for {s}, and the amplifier reads back {s} (sent {s}). Nothing more is sent", .{ f, want, now, sw.buffered() });
+                    log.warn("ch{d} set {t} {s} -> {s} asked (by dimna; sent {s}), and the amplifier reads back {s}. Nothing more is sent", .{ ch, f, was, want, sw.buffered(), now });
+                    self.event("set {t} {s} -> {s} asked, reads back {s} (by dimna)", .{ f, was, want, now });
+                }
+            },
+        }
+        return a;
+    }
 };
 
 const testing = std.testing;
 const FakeAmp = @import("multiclamp_fake.zig").FakeAmp;
 const ManualClock = @import("ced1401_fake.zig").ManualClock;
 const toml = @import("toml.zig");
+const types = @import("types.zig");
 
 fn testWall(out: *[8]u8) void {
     out.* = "14:16:08".*;
@@ -796,4 +1030,126 @@ test "the poller on its own thread: started, read from another thread, stopped a
     try testing.expect(mc.Clock.system.now() - t0 < 600 * ns_per_ms);
     try testing.expectEqual(0, fake.not_questions);
     try testing.expect(!fake.open_now);
+}
+
+test "dimna's sets: each press sends what Commander sends for it (the captures), reads it back, and is a line of its own; nothing else is sent" {
+    var rig: Rig = .{};
+    rig.init(.{});
+    rig.step();
+    var buf: [600]u8 = undefined;
+    _ = rig.lines(&buf);
+    const Case = struct { what: mc.Setting, sent: []const []const u8, said: []const u8 };
+    const cases = [_]Case{
+        // Holding (20261208_160157_02_holding_mode_gain and session/20261208_161923).
+        .{ .what = .{ .holding_mv = -60 }, .sent = &.{"<I1A-1792>"}, .said = "holding 0 mV -> -60 mV" },
+        .{ .what = .{ .holding_mv = -90 }, .sent = &.{"<I1A-2695>"}, .said = "holding -60 mV -> -90 mV" },
+        .{ .what = .{ .holding_mv = -30 }, .sent = &.{"<I1A-888>"}, .said = "holding -90 mV -> -30 mV" },
+        .{ .what = .{ .holding_mv = 30 }, .sent = &.{"<I1A918>"}, .said = "holding -30 mV -> 30 mV" },
+        .{ .what = .{ .holding_mv = 60 }, .sent = &.{"<I1A1822>"}, .said = "holding 30 mV -> 60 mV" },
+        .{ .what = .{ .holding_mv = 0 }, .sent = &.{"<I1A15>"}, .said = "holding 60 mV -> 0 mV" },
+        // Gain: one command within the 1-2-5 stage; across x10, the stage that lowers it
+        // first (5 -> 10: <O1G0> <O1P1>; 10 -> 5: <O1P0> <O1G2>), as Commander's wheel.
+        .{ .what = .{ .primary_gain = 2 }, .sent = &.{"<O1G1>"}, .said = "primary_gain 1 -> 2" },
+        .{ .what = .{ .primary_gain = 5 }, .sent = &.{"<O1G2>"}, .said = "primary_gain 2 -> 5" },
+        .{ .what = .{ .primary_gain = 10 }, .sent = &.{ "<O1G0>", "<O1P1>" }, .said = "primary_gain 5 -> 10" },
+        .{ .what = .{ .primary_gain = 20 }, .sent = &.{"<O1G1>"}, .said = "primary_gain 10 -> 20" },
+        .{ .what = .{ .primary_gain = 10 }, .sent = &.{"<O1G0>"}, .said = "primary_gain 20 -> 10" },
+        .{ .what = .{ .primary_gain = 5 }, .sent = &.{ "<O1P0>", "<O1G2>" }, .said = "primary_gain 10 -> 5" },
+        .{ .what = .{ .primary_gain = 1 }, .sent = &.{"<O1G0>"}, .said = "primary_gain 5 -> 1" },
+        // The Bessel's corner.
+        .{ .what = .{ .primary_filter_hz = 2000 }, .sent = &.{"<O1F38>"}, .said = "primary_filter 10 kHz -> 2 kHz" },
+        .{ .what = .{ .primary_filter_hz = 10_000 }, .sent = &.{"<O1F47>"}, .said = "primary_filter 2 kHz -> 10 kHz" },
+        // The external command sensitivity (20261211_gains_feedback_resistor).
+        .{ .what = .{ .command_index = 2 }, .sent = &.{"<I1G2>"}, .said = "command_sensitivity 20 mV/V -> 100 mV/V" },
+        .{ .what = .{ .command_index = 0 }, .sent = &.{"<I1G0>"}, .said = "command_sensitivity 100 mV/V -> off" },
+        .{ .what = .{ .command_index = 1 }, .sent = &.{"<I1G1>"}, .said = "command_sensitivity off -> 20 mV/V" },
+    };
+    var sets: usize = 0;
+    for (cases) |c| {
+        const a = rig.poller.ask(.{ .set = c.what }, 1000);
+        testing.expect(a.ok) catch |e| {
+            std.debug.print("{any}: {s}\n", .{ c.what, a.text() });
+            return e;
+        };
+        try testing.expectEqualStrings(c.said, a.text());
+        try testing.expectEqual(sets + c.sent.len, rig.fake.sets);
+        for (c.sent, 0..) |cmd, k| try testing.expectEqualStrings(cmd, rig.fake.setCommand(sets + k));
+        sets += c.sent.len;
+        var want: [200]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "multiclamp ch1 set {s} (by dimna)\n", .{c.said}), rig.lines(&buf));
+        // Read again: the amplifier is as set, and that is no change seen.
+        rig.step();
+        try testing.expectEqualStrings("", rig.lines(&buf));
+    }
+    // Every command that was not a question was one of these.
+    try testing.expectEqual(sets, rig.fake.not_questions);
+
+    // Refused, with nothing sent: beyond +-200 mV, a gain or a corner not on Commander's
+    // lists.
+    for ([_]mc.Setting{ .{ .holding_mv = 250 }, .{ .holding_mv = -200.5 }, .{ .primary_gain = 3 }, .{ .primary_filter_hz = 2100 }, .{ .command_index = 3 } }) |what| {
+        const a = rig.poller.ask(.{ .set = what }, 1000);
+        try testing.expect(!a.ok);
+        try testing.expectEqualStrings("not a value that can be set: nothing was sent", a.text());
+    }
+    try testing.expectEqual(sets, rig.fake.not_questions);
+
+    // The amplifier sets something else than was asked (here: nothing): said, not retried.
+    rig.fake.ignore_sets = true;
+    var a = rig.poller.ask(.{ .set = .{ .holding_mv = -10 } }, 1000);
+    try testing.expect(!a.ok);
+    try testing.expectEqualStrings("holding: asked for -10 mV, and the amplifier reads back 0 mV (sent <I1A-286>). Nothing more is sent", a.text());
+    try testing.expectEqualStrings("multiclamp ch1 set holding 0 mV -> -10 mV asked, reads back 0 mV (by dimna)\n", rig.lines(&buf));
+    try testing.expectEqual(sets + 1, rig.fake.not_questions);
+    rig.fake.ignore_sets = false;
+    sets += 1;
+
+    // Current clamp, read afresh at the press: nothing is sent.
+    rig.fake.setInt("<M1C?>", 1);
+    a = rig.poller.ask(.{ .set = .{ .primary_gain = 2 } }, 1000);
+    try testing.expectEqualStrings("the amplifier is not in voltage clamp: nothing was sent", a.text());
+    a = rig.poller.ask(.mode, 1000);
+    try testing.expect(a.ok and a.mode == .ic);
+    rig.fake.setInt("<M1C?>", 0);
+    // Not answering: nothing is sent, nor can be.
+    rig.fake.present = false;
+    rig.step();
+    rig.step();
+    a = rig.poller.ask(.{ .set = .{ .primary_gain = 2 } }, 1000);
+    try testing.expectEqualStrings("the amplifier is not answering", a.text());
+    a = rig.poller.ask(.mode, 1000);
+    try testing.expect(!a.ok);
+    try testing.expectEqual(sets, rig.fake.not_questions);
+}
+
+test "the scales followed: the config's until the amplifier answers, then its gain's and its command's; the last it said when it stops answering" {
+    var rig: Rig = .{};
+    rig.init(.{});
+    var e: Expect = .{ .primary = .{ .units = .pA, .per_volt = 2000 }, .command_mv_per_v = 20, .channel = 0 };
+    var s: Scales = .fromConfig(&e);
+    try testing.expectEqual(2000, s.pa_per_v);
+    try testing.expect(!s.pa_from_amp and !s.command_from_amp);
+    rig.step();
+    var snap = rig.snap();
+    s = s.follow(&e, &snap);
+    try testing.expect(s.pa_from_amp and s.command_from_amp and !s.stale);
+    try testing.expectEqual(2000, s.pa_per_v);
+    rig.fake.setInt("<O1G?>", 2);
+    rig.fake.setInt("<I1G?>", 2);
+    rig.step();
+    snap = rig.snap();
+    const t = s.follow(&e, &snap);
+    try testing.expect(!t.eql(s));
+    try testing.expectEqual(400, t.pa_per_v);
+    try testing.expectEqual(100, t.command_mv_per_v);
+    try testing.expectEqual(types.ScaleCommand{ .pa_per_v = 400, .command_mv_per_v = 100, .channel = 0 }, t.command(&e));
+    rig.fake.present = false;
+    rig.step();
+    rig.step();
+    snap = rig.snap();
+    const u = t.follow(&e, &snap);
+    try testing.expect(u.stale and u.eql(t));
+    // A config with no table: nothing is followed.
+    const off: Snapshot = .{};
+    try testing.expect(Scales.fromConfig(&e).follow(&e, &off).eql(Scales.fromConfig(&e)));
+    e.channel = null;
 }

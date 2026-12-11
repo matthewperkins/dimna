@@ -12,6 +12,10 @@ holds the values at the start, and each change is a line of events.tsv. It says 
 recording continues another after a restart on a read error ([start] continues), and why it
 was stopped when that was not the user's request ([final] reason).
 
+A channel's signal_per_volt in meta.toml is its scale as the recording began. Where dimna
+followed a MultiClamp 700B's scale ([multiclamp] follows_primary), each later change is a
+`scale` line of events.tsv, and Recording.signal() applies each value from its sample on.
+
     python3 dimna_read.py RECORDING_DIR
 """
 import sys
@@ -86,6 +90,35 @@ class Recording:
         self.settings_changes = [e for e in self.events if settings_kind(e)]
         # Events never written because their queue was full ([final], when it says).
         self.events_dropped = m.get("final", {}).get("events_dropped", 0)
+
+    def scale_changes(self, channel):
+        """[(sample, signal_per_volt)] for `channel` (index or name): the value meta.toml
+        has, from the first sample, then each `scale` line of events.tsv that names the
+        channel ("channel=Im1 per_volt=400 was=2000 units=pA from=amplifier"), from its
+        sample on."""
+        i = channel if isinstance(channel, int) else self.channel_names.index(channel)
+        per_volt = self.meta["channels"].get("signal_per_volt", [0.0] * self.num_channels)
+        out = [(self.first_sample, float(per_volt[i]))]
+        for sample, kind, text in self.events:
+            if kind != "scale":
+                continue
+            f = dict(w.split("=", 1) for w in text.split() if "=" in w)
+            if f.get("channel") == self.channel_names[i] and "per_volt" in f:
+                out.append((sample, float(f["per_volt"])))
+        return out
+
+    def signal(self, channel):
+        """`channel` (index or name) in its signal units ([channels] signal_units) for every
+        verified row: raw * bit_volts * signal_per_volt, the scale taken piecewise from
+        scale_changes() (raw counts are volts at the ADC whatever the scale was). NaN
+        where the scale is not known (0)."""
+        i = channel if isinstance(channel, int) else self.channel_names.index(channel)
+        volts = self.samples[:, i].astype(np.float64) * self.bit_volts[i]
+        numbers = self.sample_numbers()
+        scale = np.empty_like(volts)
+        for k, (sample, per_volt) in enumerate(self.scale_changes(i)):
+            scale[numbers >= sample] = per_volt if per_volt != 0 else np.nan
+        return volts * scale
 
     def sample_numbers(self):
         """Board sample number of every verified row (handles gaps via the index)."""
@@ -164,6 +197,10 @@ class Recording:
                 problems.append(f"{tail} bytes past the last index record in a complete recording")
             if self.group is not None and len(self.group) != self.num_channels:
                 problems.append(f"[channels] group has {len(self.group)} entries for {self.num_channels} channels")
+            if "scale_events" in f:
+                n = sum(1 for e in self.events if e[1] == "scale")
+                if f["scale_events"] != n:
+                    problems.append(f"[final] scale_events {f['scale_events']} != {n} 'scale' lines in events.tsv")
             if "settings_changed" in f:
                 for kind, key in SETTINGS_EVENTS.items():
                     n = sum(1 for e in self.settings_changes if settings_kind(e) == kind)
@@ -241,6 +278,11 @@ def main(argv):
             print(f"    sample {sample}: {kind} {text}")
         if len(r.settings_changes) > 10:
             print(f"    ... and {len(r.settings_changes) - 10} more")
+    scales = [e for e in r.events if e[1] == "scale"]
+    if scales:
+        print(f"  scales followed the amplifier ({len(scales)} change(s)); signal() applies each from its sample:")
+        for sample, kind, text in scales[:10]:
+            print(f"    sample {sample}: {text}")
     if r.events_dropped:
         print(f"  WARNING: {r.events_dropped} event(s) were never written (their queue was full): "
               f"events.tsv and the counts of settings changes may be short")

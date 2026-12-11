@@ -353,6 +353,24 @@ pub fn main(init: std.process.Init) !u8 {
         _ = p.waitLooked(6000);
         amp_watch.poller = p;
         amp_watch.atStart();
+        if (ced) |*c| {
+            // A command in mV goes out only while the amplifier, asked now, says voltage
+            // clamp (and its external command input is on).
+            if (args.protocol != null or args.test_pulse) {
+                var why_buf: [300]u8 = undefined;
+                if (dimna.multiclamp_poll.outputRefusal(p, &why_buf)) |why| {
+                    log.err("{s} refused: {s}. Nothing was sent to the 1401", .{ if (args.protocol != null) "--protocol" else "--test-pulse", why });
+                    return 2;
+                }
+            }
+            // The scales the amplifier has, from the first sample on (meta.toml has
+            // them); every later change is a `scale` line of events.tsv.
+            amp_watch.scales = .fromConfig(&amp_watch.expect);
+            amp_watch.scales = amp_watch.scales.follow(&amp_watch.expect, &amp_watch.snap);
+            c.setScales(amp_watch.scales.command(&amp_watch.expect)) catch |e| log.err("the amplifier's scales could not be taken: {t}", .{e});
+            amp_watch.follows = true;
+        }
+        amp_watch.warned.checkInForce(&amp_watch.expect, amp_watch.scales, &amp_watch.snap);
     }
 
     // The board's and its simulator's are `args.settings`'; a 1401's goes with its rate.
@@ -365,7 +383,7 @@ pub fn main(init: std.process.Init) !u8 {
     const me = ring.addConsumer().?;
     var rec: ?*dimna.record.Recorder = null;
     if (args.record_root) |root| {
-        rec = createRecorder(gpa, io, &ring, root, layout, source, "", null, args.probes, amp_watch.poller) catch return 1;
+        rec = createRecorder(gpa, io, &ring, root, layout, source, "", null, args.probes, if (amp_poller != null) &amp_watch else null) catch return 1;
     }
     var health: dimna.types.Health = .{};
     var acq: dimna.acquisition.Acquisition = .{
@@ -377,6 +395,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     defer acq.scratch.deinit(gpa);
     if (amp_poller) |*p| acq.extra_events = &p.changes;
+    amp_watch.acq = &acq;
 
     if (@import("builtin").os.tag == .windows) {
         dimna.os.onInterrupt(&onInterrupt);
@@ -790,6 +809,12 @@ const AmpWatch = struct {
     warned: dimna.multiclamp_poll.WarnOnce = .{},
     /// The longest and the last read of all settings, and how many snapshots had one.
     longest_ms: u32 = 0,
+    /// The scales in force (the amplifier's where it answers; multiclamp_poll.zig's
+    /// `Scales`), followed with a 1401 only, and the acquisition they are given to.
+    scales: dimna.multiclamp_poll.Scales = .{ .pa_per_v = 0, .command_mv_per_v = 0 },
+    follows: bool = false,
+    said_stale: bool = false,
+    acq: ?*dimna.acquisition.Acquisition = null,
 
     fn atStart(self: *AmpWatch) void {
         const p = self.poller.?;
@@ -812,7 +837,6 @@ const AmpWatch = struct {
         if (s.state.primaryScale()) |k| log.info("amplifier ch{d}: one volt of the primary output is {d} {t}", .{ s.channel, k.per_volt, k.units });
         if (s.state.commandScale()) |k| log.info("amplifier ch{d}: one volt at the external command input is {d} {t}", .{ s.channel, k.per_volt, k.units });
         log.info("amplifier ch{d}: meters {d:.1} mV, {d:.1} pA; all settings read in {d} ms", .{ s.channel, s.meters.v_mv, s.meters.i_pa, s.read_ms });
-        self.warned.check(&self.expect, s);
     }
 
     /// Once a second: the newest snapshot, and the warnings if they changed.
@@ -820,7 +844,17 @@ const AmpWatch = struct {
         const p = self.poller orelse return;
         if (!p.read(&self.snap, &self.seen)) return;
         self.longest_ms = @max(self.longest_ms, self.snap.read_ms);
-        self.warned.check(&self.expect, &self.snap);
+        if (self.follows) if (self.acq) |acq| {
+            const followed = self.scales.follow(&self.expect, &self.snap);
+            if (!followed.eql(self.scales)) {
+                if (acq.submit(.{ .scales = followed.command(&self.expect) })) |_| {
+                    self.scales = followed;
+                } else |e| log.err("the amplifier's scales could not be given to the 1401's source: {t}; tried again", .{e});
+            } else self.scales = followed;
+            if (self.scales.stale and !self.said_stale) log.warn("the amplifier is not answering: the scales are kept as it last said them ({d} pA/V, {d} mV/V)", .{ self.scales.pa_per_v, self.scales.command_mv_per_v });
+            self.said_stale = self.scales.stale;
+        };
+        self.warned.checkInForce(&self.expect, self.scales, &self.snap);
     }
 
     fn atEnd(self: *AmpWatch) void {
@@ -906,7 +940,7 @@ fn createRecorder(
     start_text: []const u8,
     continues: ?dimna.record.Info.Continues,
     probes: dimna.probe.Probes,
-    amp: ?*dimna.multiclamp_poll.Poller,
+    amp_watch: ?*const AmpWatch,
 ) !*dimna.record.Recorder {
     var info: dimna.record.Info = .{
         .start_text = start_text,
@@ -931,13 +965,15 @@ fn createRecorder(
             info.ced1401 = c.recordInfo();
         },
     }
-    // The amplifier as it was last read: now, when the recording is made.
-    if (amp) |p| {
+    // The amplifier as it was last read: now, when the recording is made; and the
+    // scales taken from it, with a 1401.
+    if (amp_watch) |a| if (a.poller) |p| {
         var snap: dimna.multiclamp_poll.Snapshot = .{};
         var seen: u32 = 0;
         _ = p.read(&snap, &seen);
         info.multiclamp = snap;
-    }
+        if (a.follows) info.multiclamp_scales = a.scales;
+    };
     return dimna.record.Recorder.create(gpa, io, ring, root, info) catch |e| {
         log.err("could not create the recording under '{s}': {t}", .{ root, e });
         return e;
@@ -1417,7 +1453,7 @@ const Soak = struct {
             .path = self.last_path_buf[0..self.last_path_len],
             .end_sample = self.last_end_sample,
             .last_wall_ns = self.last_wall_ns,
-        }, self.probes, if (self.amp) |a| a.poller else null) catch {
+        }, self.probes, self.amp) catch {
             self.rec_ok = false;
             return;
         };

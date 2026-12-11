@@ -253,6 +253,11 @@ pub fn check(p: *const Protocol, rig: Rig, msg: *Message) ?Timing {
         .post = samples(p.post_ms, rig.sample_rate),
         .interval = samples(p.interval_ms, rig.sample_rate),
     };
+    // No way from the DAC to the cell: nothing is played.
+    if (!(rig.command_mv_per_v > 0)) {
+        msg.set("refused: the amplifier's external command input is off, so nothing from the DAC reaches the cell. Nothing of this protocol is played", .{});
+        return null;
+    }
     // The limit first: it is what must never be passed.
     const allowed = limitAtCell(rig);
     for (0..p.count) |k| {

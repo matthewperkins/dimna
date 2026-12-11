@@ -41,6 +41,8 @@ pub const Command = union(enum) {
     pulse: types.PulseCommand,
     /// A 1401's protocol: run, or stopped. Its lines for events.tsv are the source's.
     protocol: types.ProtocolCommand,
+    /// A 1401's scales, as the amplifier now has them. Its lines are the source's.
+    scales: types.ScaleCommand,
 };
 
 pub const Change = enum {
@@ -309,6 +311,14 @@ pub const Acquisition = struct {
             .protocol => |p| blk: {
                 has_event = false;
                 self.source.protocol(p) catch |e| {
+                    self.noteFailure(.output, e);
+                    break :blk false;
+                };
+                break :blk true;
+            },
+            .scales => |s| blk: {
+                has_event = false;
+                self.source.setScales(s) catch |e| {
                     self.noteFailure(.output, e);
                     break :blk false;
                 };
@@ -584,7 +594,7 @@ test "every field of Settings is in a class, and a live or amplifier change send
             while (acq.commands.pop()) |cmd| switch (cmd) {
                 .amp => |amp| _ = try acq.source.setAmpLive(amp, 0),
                 .live => |l| try acq.source.live(l),
-                .pulse, .protocol => unreachable,
+                .pulse, .protocol, .scales => unreachable,
             };
             if (!std.meta.eql(sim.settings, b)) {
                 std.debug.print("Settings.{s}: class {t}, but the commands sent ({d}) do not give the source the new value\n", .{ name, class, acq.submitted });

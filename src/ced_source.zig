@@ -773,6 +773,9 @@ pub const CedSource = struct {
     pub fn setPulse(self: *CedSource, cmd: types.PulseCommand) Error!types.PulseApplied {
         if (!self.test_pulse_on) return error.Unsupported;
         if (self.stream == null) return error.NotRunning;
+        // The amplifier's command input is off: a step at the DAC would be no step at
+        // the cell, and how large it is at the DAC cannot be said.
+        if (cmd.on and !(self.config.test_pulse.?.command_mv_per_v > 0)) return error.BadTestPulse;
         defer {
             self.pulse_changed_sample.store(self.sampleNow(), .release);
             _ = self.pulse_changes.fetchAdd(1, .release);
@@ -906,6 +909,64 @@ pub const CedSource = struct {
             return self.stepStart(k) + @as(i64, @intCast(self.t.step));
         }
     };
+
+    /// The scales as the amplifier has them now (multiclamp_poll.zig's `Scales`), on the
+    /// thread that reads blocks. From here on the current channel's samples are read at
+    /// the new scale and a step asked for in mV at the cell is made with the new command
+    /// scale; `dac_limit_mv` stays what it is, a limit at the DAC.
+    ///
+    /// A change of the command scale while the DAC plays would make every step at the
+    /// cell another size than was asked for: the output is stopped outright (DAC 0 at
+    /// 0 V), and has to be switched on again. A change of the current's scale ends a
+    /// protocol that is running (its sweeps would not be one family) and leaves the test
+    /// pulse on; its measurement begins again. Each change is a `scale` line for
+    /// events.tsv at the sample being taken: a reader scales the samples before it with
+    /// the old value and those from it on with the new.
+    pub fn setScales(self: *CedSource, cmd: types.ScaleCommand) Error!void {
+        const sample = self.sampleNow();
+        const v_per_count = @as(f64, @floatFromInt(self.adc_range_mv)) / 1000.0 / 32768.0;
+        if (self.test_pulse_on) {
+            const p = &self.config.test_pulse.?;
+            if (cmd.command_mv_per_v != p.command_mv_per_v) {
+                const was = p.command_mv_per_v;
+                const playing = self.proto != null or self.pulse_playing;
+                if (playing) _ = self.setPulse(.{ .on = false, .kill = true }) catch |e| {
+                    // Not stopped: the scale is not taken either, and the caller is told.
+                    return e;
+                };
+                p.command_mv_per_v = cmd.command_mv_per_v;
+                if (self.meter) |*m| {
+                    if (cmd.command_mv_per_v > 0) m.settings.mv_per_count = v_per_count * cmd.command_mv_per_v;
+                    m.reset();
+                }
+                if (self.backend == .fake and self.fake_open) if (self.fake.loopback) |*l| {
+                    if (cmd.command_mv_per_v > 0) l.command_mv_per_v = cmd.command_mv_per_v;
+                };
+                self.protocolEvent(sample, "scale", "command_mv_per_v={d} was={d} from=amplifier{s}", .{ cmd.command_mv_per_v, was, if (playing) " output_stopped" else "" });
+                log.warn("the amplifier's external command sensitivity is {d} mV/V (it was {d}){s}{s}", .{ cmd.command_mv_per_v, was, if (cmd.command_mv_per_v > 0) "" else ": off, and no output is accepted until it is on again", if (playing) ". The output was stopped (DAC 0 at 0 V): a step would have been another size at the cell than was asked for" else "" });
+            }
+        }
+        const index = cmd.channel orelse (if (self.test_pulse_on) self.current_index else return);
+        if (index >= self.nch) return;
+        const ch = &self.config.channels[index];
+        const was_pa = ced_config.paPerVolt(ch) orelse return;
+        if (cmd.pa_per_v == was_pa or !(cmd.pa_per_v > 0)) return;
+        const ended = self.proto != null;
+        if (ended) self.endProtocol(.stop, true);
+        ch.per_volt = if (std.mem.eql(u8, ch.units.get(), "nA")) cmd.pa_per_v / 1000 else cmd.pa_per_v;
+        self.adc[index].signal_per_volt = ch.per_volt;
+        if (self.test_pulse_on and index == self.current_index) {
+            if (self.meter) |*m| {
+                m.settings.pa_per_count = v_per_count * cmd.pa_per_v;
+                m.reset();
+            }
+            if (self.backend == .fake and self.fake_open) if (self.fake.loopback) |*l| {
+                l.pa_per_v = cmd.pa_per_v;
+            };
+        }
+        self.protocolEvent(sample, "scale", "channel={s} per_volt={d} was={d} units={s} from=amplifier{s}", .{ self.adc[index].name, ch.per_volt, if (std.mem.eql(u8, ch.units.get(), "nA")) was_pa / 1000 else was_pa, ch.units.get(), if (ended) " protocol_stopped" else "" });
+        log.info("channel \"{s}\": one volt is {d} pA from here on (it was {d}): the amplifier's primary output{s}", .{ self.adc[index].name, cmd.pa_per_v, was_pa, if (ended) ". The protocol that was running was stopped: its sweeps would not have been one family" else "" });
+    }
 
     /// What a protocol is played on here.
     pub fn rig(self: *const CedSource) protocol.Rig {
@@ -1807,6 +1868,88 @@ test "the display's pulse: zeros play from the start; on, off and every change a
     try run.read(3000, 0, 1638, 400);
     // And from there in place again.
     try testing.expect((try src.setPulse(.{ .on = false })).in_place);
+    try src.stop();
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+}
+
+test "scales that follow the amplifier: a gain of 5 is a line at its sample, the window being measured is let go, the counts are five times and the resistance the same; 100 mV/V stops the pulse and makes 5 mV 50 mV at the DAC; off refuses any output" {
+    var rig: PulseRig = .{ .interactive = true };
+    try rig.init(500);
+    defer rig.source.close();
+    const src = &rig.source;
+    var blk = try Block.init(testing.allocator, 2, 64);
+    defer blk.deinit(testing.allocator);
+    try src.start(&rig.health);
+    _ = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    const Read = struct {
+        /// Reads `frames` more, and gives the current channel's least and greatest count.
+        fn read(s: *CedSource, b: *Block, frames: i64) ![2]i16 {
+            var n: i64 = 0;
+            var lo: i16 = std.math.maxInt(i16);
+            var hi: i16 = std.math.minInt(i16);
+            while (n < frames) {
+                try s.readBlock(b);
+                for (0..b.len) |i| {
+                    lo = @min(lo, b.data[2 * i]);
+                    hi = @max(hi, b.data[2 * i]);
+                }
+                n += @intCast(b.len);
+            }
+            return .{ lo, hi };
+        }
+    };
+    _ = try Read.read(src, &blk, 4000);
+    const before = try Read.read(src, &blk, 30_000);
+    const windows_before = rig.n;
+    try testing.expect(windows_before >= 2);
+    while (src.takeEvent()) |_| {}
+    // The gain turned 1 -> 5: 400 pA a volt from here on.
+    const at = src.sampleNow();
+    try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 20, .channel = 0 });
+    const ev = src.takeEvent().?;
+    try testing.expectEqualStrings("scale", ev.kind());
+    try testing.expectEqualStrings("channel=Im1 per_volt=400 was=2000 units=pA from=amplifier", ev.text());
+    try testing.expectEqual(at, ev.sample);
+    try testing.expectEqual(null, src.takeEvent());
+    try testing.expectEqual(400.0, src.layout().adc_channels[0].signal_per_volt);
+    // The pulses being averaged were let go: the next window is 25 whole pulses at the new scale.
+    try testing.expectEqual(0, src.meter.?.windows);
+    const after = try Read.read(src, &blk, 30_000);
+    try testing.expect(rig.n > windows_before);
+    // The same cell, the current five times the counts.
+    const ratio = @as(f64, @floatFromInt(@as(i32, after[1]) - after[0])) / @as(f64, @floatFromInt(@as(i32, before[1]) - before[0]));
+    try testing.expectApproxEqRel(5.0, ratio, 0.1);
+    for (rig.windows[windows_before..rig.n]) |r| {
+        try testing.expect(r.ok);
+        try testing.expectApproxEqRel(515.0, r.resistance_mohm, 0.15);
+    }
+    // The same scale again: nothing.
+    try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 20, .channel = 0 });
+    try testing.expectEqual(null, src.takeEvent());
+
+    // 100 mV/V at the command input while the pulse plays: the output is stopped (DAC 0
+    // at 0 V); dac_limit_mv stays 500, which is now 50 mV at the cell.
+    try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 100, .channel = 0 });
+    try testing.expect(!src.pulse_playing and !src.memdac_alive);
+    try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+    var e = src.takeEvent().?;
+    while (!std.mem.eql(u8, e.kind(), "scale")) e = src.takeEvent().?;
+    try testing.expectEqualStrings("command_mv_per_v=100 was=20 from=amplifier output_stopped", e.text());
+    try testing.expectEqual(500, src.rig().dac_limit_mv);
+    try testing.expectEqual(100.0, src.rig().command_mv_per_v);
+    rig.clock.now_ns += 3 * std.time.ns_per_ms;
+    const done = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    try testing.expectApproxEqAbs(50.0, done.dac_mv, 0.2);
+    try testing.expectApproxEqAbs(5.0, done.amplitude_mv, 0.01);
+    try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 51, .period_ms = 20 }));
+    // Off: no output is accepted, of the pulse or of a protocol.
+    try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 0, .channel = 0 });
+    try testing.expect(!src.pulse_playing);
+    try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 }));
+    var p: protocol.Protocol = .{};
+    var msg: protocol.Message = .{};
+    try testing.expectEqual(null, protocol.check(&p, src.rig(), &msg));
+    try testing.expect(std.mem.indexOf(u8, msg.get(), "external command input is off") != null);
     try src.stop();
     try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
 }

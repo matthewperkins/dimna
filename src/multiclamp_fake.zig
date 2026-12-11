@@ -163,6 +163,9 @@ pub const FakeAmp = struct {
     vanish_at_ns: ?i128 = null,
     vanish_for_ns: i128 = 0,
     first_open_ns: ?i128 = null,
+    /// For a run with no amplifier to hand: its primary gain is turned to 5 this long
+    /// after it was first opened, as if at Commander (`fromEnv`'s "gain5at=").
+    gain5_at_ns: ?i128 = null,
 
     /// Reports waiting to be read, the oldest first.
     pending: [8][report_len]u8 = undefined,
@@ -173,6 +176,11 @@ pub const FakeAmp = struct {
     /// must send none), and the last few as text.
     commands: usize = 0,
     not_questions: usize = 0,
+    /// The commands that set something, in order (the first 64), and how many.
+    set_log: [64][report_len]u8 = undefined,
+    sets: usize = 0,
+    /// It acknowledges a set and does not carry it out (for the read-back's test).
+    ignore_sets: bool = false,
     last: [64][report_len]u8 = undefined,
     opens: usize = 0,
     open_now: bool = false,
@@ -212,18 +220,48 @@ pub const FakeAmp = struct {
     /// Makes the reply to `cmd` the number `v`, written as the amplifier writes that
     /// reply (its sign and its digits).
     pub fn setInt(self: *FakeAmp, cmd: []const u8, v: i32) void {
-        const i = indexOf(cmd).?;
+        var buf: [report_len]u8 = undefined;
+        self.set(cmd, self.intText(indexOf(cmd).?, v, &buf));
+    }
+
+    fn intText(self: *const FakeAmp, i: usize, v: i32, out: *[report_len]u8) []const u8 {
         const was = mc.replyText(&self.replies[i]);
         const signed = was.len > 0 and (was[0] == '+' or was[0] == '-');
         const digits = was.len - @intFromBool(signed);
-        var buf: [report_len]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
+        var w: std.Io.Writer = .fixed(out);
         if (signed) w.writeByte(if (v < 0) '-' else '+') catch unreachable;
         var num: [12]u8 = undefined;
         const text = std.fmt.bufPrint(&num, "{d}", .{@abs(v)}) catch unreachable;
         for (text.len..@max(digits, text.len)) |_| w.writeByte('0') catch unreachable;
         w.print("{s}:\r", .{text}) catch unreachable;
-        self.set(cmd, w.buffered());
+        return w.buffered();
+    }
+
+    /// A command that sets a number (`<I1A-286>`): the reply to its question (`<I1A?>`)
+    /// is that number from now on, as the amplifier does. Under the lock.
+    fn takeSet(self: *FakeAmp, cmd: []const u8) void {
+        if (self.sets < self.set_log.len) {
+            self.set_log[self.sets] = @splat(0);
+            @memcpy(self.set_log[self.sets][0..cmd.len], cmd);
+        }
+        self.sets += 1;
+        if (self.ignore_sets or cmd.len < 6) return;
+        var at: usize = 3;
+        while (at < cmd.len and std.ascii.isUpper(cmd[at])) at += 1;
+        const v = std.fmt.parseInt(i32, cmd[at .. cmd.len - 1], 10) catch return;
+        var q: [report_len]u8 = undefined;
+        const question = std.fmt.bufPrint(&q, "{s}?>", .{cmd[0..at]}) catch return;
+        const i = indexOf(question) orelse return;
+        var buf: [report_len]u8 = undefined;
+        const text = self.intText(i, v, &buf);
+        self.replies[i] = @splat(0);
+        @memcpy(self.replies[i][0..text.len], text);
+    }
+
+    /// The k-th set command it was sent, as text.
+    pub fn setCommand(self: *const FakeAmp, k: usize) []const u8 {
+        const r = &self.set_log[k];
+        return r[0 .. std.mem.indexOfScalar(u8, r, 0) orelse r.len];
     }
 
     /// A report nobody asked for, waiting to be read: what another program's last
@@ -272,7 +310,8 @@ pub const FakeAmp = struct {
     /// colon by colon, what differs from the captures: "gain10" (primary gain 10),
     /// "cmd100" (command sensitivity 100 mV/V), "ic" (current clamp), "absent" (no
     /// amplifier), "vanish=AT,FOR" (gone AT seconds after it was found, for FOR
-    /// seconds). Null: `text` does not begin with "fake".
+    /// seconds), "gain5at=AT" (its primary gain turned from 1 to 5 AT seconds after it
+    /// was found). Null: `text` does not begin with "fake".
     pub fn fromEnv(text: []const u8) ?FakeAmp {
         var it = std.mem.splitScalar(u8, text, ':');
         if (!std.mem.eql(u8, it.first(), "fake")) return null;
@@ -288,6 +327,10 @@ pub const FakeAmp = struct {
                 const dur = std.fmt.parseFloat(f64, nums.next() orelse "5") catch 5;
                 f.vanish_at_ns = @intFromFloat(at * 1e9);
                 f.vanish_for_ns = @intFromFloat(dur * 1e9);
+            }
+            if (std.mem.startsWith(u8, opt, "gain5at=")) {
+                const at = std.fmt.parseFloat(f64, opt["gain5at=".len..]) catch continue;
+                f.gain5_at_ns = @intFromFloat(at * 1e9);
             }
         }
         return f;
@@ -315,6 +358,11 @@ pub const FakeAmp = struct {
         self.lock();
         defer self.unlock();
         if (self.gone or !self.present or self.vanished()) return error.NoDevice;
+        if (self.gain5_at_ns) |at| if (self.clock.now() - (self.first_open_ns orelse 0) >= at) {
+            self.gain5_at_ns = null;
+            self.takeSet("<O1G2>");
+            self.sets -= 1;
+        };
         const cmd = report[0 .. std.mem.indexOfScalar(u8, report, 0) orelse report.len];
         self.last[self.commands % self.last.len] = report.*;
         self.commands += 1;
@@ -327,6 +375,7 @@ pub const FakeAmp = struct {
         } else if (indexOf(cmd)) |i| {
             reply = self.replies[i];
         } else if (!question) {
+            self.takeSet(cmd);
             reply[0] = ':';
             reply[1] = '\r';
         } else return; // a question it does not know: nothing

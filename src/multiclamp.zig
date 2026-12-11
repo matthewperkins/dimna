@@ -589,6 +589,9 @@ pub const MultiClamp = struct {
     cal: [4]Cal = @splat(.{}),
     /// When this turns true no further command is sent (the poller is being stopped).
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// Set by another thread that wants the device for a question of its own: the next
+    /// command fails with error.Cancelled (multiclamp_poll.zig's `ask`).
+    interrupt: ?*const std.atomic.Value(bool) = null,
 
     pub fn close(self: *MultiClamp) void {
         self.t.closeFn(self.t.ctx);
@@ -611,7 +614,23 @@ pub const MultiClamp = struct {
     /// reaches the transport, and only if `allowed`.
     pub fn raw(self: *MultiClamp, cmd: []const u8, out: *[report_len]u8) Error!void {
         if (!allowed(cmd)) return error.NotAllowed;
+        return self.exchange(cmd, out);
+    }
+
+    /// A command that changes a setting: one of `setAllowed`'s forms, or nothing is
+    /// sent. The amplifier's reply to a set is an empty one (":").
+    fn sendSet(self: *MultiClamp, cmd: []const u8) Error!void {
+        if (!setAllowed(cmd)) return error.NotAllowed;
+        var out: [report_len]u8 = undefined;
+        try self.exchange(cmd, &out);
+        if (replyText(&out).len != 0) return error.BadReply;
+    }
+
+    /// The one place a report goes out. Private, and called by `raw` and `sendSet` only,
+    /// each after its list has allowed the text.
+    fn exchange(self: *MultiClamp, cmd: []const u8, out: *[report_len]u8) Error!void {
         if (self.cancel) |c| if (c.load(.acquire)) return error.Cancelled;
+        if (self.interrupt) |c| if (c.load(.acquire)) return error.Cancelled;
         var report: [report_len]u8 = @splat(0);
         @memcpy(report[0..cmd.len], cmd);
         try self.drain(if (self.late) 100 else 0);
@@ -845,6 +864,190 @@ pub fn writeState(w: *std.Io.Writer, s: *const State) !void {
     }
 }
 
+// --- the settings dimna may change ------------------------------------------------------
+//
+// Four, and in voltage clamp only: the holding potential, the primary output's gain, the
+// corner of its low-pass filter, and the external command sensitivity. Everything else
+// stays the amplifier's own software's to set. A set goes out only through `setSetting`,
+// which multiclamp_poll.zig calls for a press in the window's Amplifier section and for
+// nothing else (docs/multiclamp.md, "What dimna sets").
+
+/// The primary output's gains Commander offers.
+pub const gains = [_]f64{ 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000 };
+/// The most a holding potential may be set to, either way, in mV.
+pub const holding_limit_mv = 200;
+/// The filter's corners Commander offers, as their index: 0 (bypass) to 57 (30 kHz).
+pub const filter_index_max = 57;
+/// 200 mV at 30.11 codes a mV is 6022 codes from the zero code (15): a little over, for
+/// another unit's constants. `setSetting` checks the mV themselves against the unit's scale.
+const holding_code_limit = 6200;
+
+/// Whether `cmd` is one of the set commands dimna may send, with a value in range:
+/// `<IsAn>` (holding), `<OsPn>` and `<OsGn>` (gain), `<OsFn>` (filter corner), `<IsGn>`
+/// (command sensitivity), for the voltage clamp slots 1 and 2 only.
+pub fn setAllowed(cmd: []const u8) bool {
+    if (cmd.len < 6 or cmd.len > report_len or cmd[0] != '<' or cmd[cmd.len - 1] != '>') return false;
+    if (cmd[2] != '1' and cmd[2] != '2') return false;
+    const digits = cmd[4 .. cmd.len - 1];
+    const n = std.fmt.parseInt(i32, digits, 10) catch return false;
+    // No sign but a minus, no leading zeros: as Commander writes them.
+    var canon: [16]u8 = undefined;
+    if (!std.mem.eql(u8, std.fmt.bufPrint(&canon, "{d}", .{n}) catch return false, digits)) return false;
+    return switch (cmd[1]) {
+        'I' => switch (cmd[3]) {
+            'A' => n >= -holding_code_limit and n <= holding_code_limit,
+            'G' => n >= 0 and n <= 2,
+            else => false,
+        },
+        'O' => switch (cmd[3]) {
+            'P' => n == 0 or n == 1,
+            'G' => n >= 0 and n <= 7,
+            'F' => n >= 0 and n <= filter_index_max,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// What is asked for.
+pub const Setting = union(enum) {
+    /// mV: what the holding DAC is to be, which in voltage clamp is the holding
+    /// potential and the pipette offset together (they are one DAC in the amplifier).
+    holding_mv: f64,
+    /// One of `gains`.
+    primary_gain: f64,
+    /// The corner in Hz, one of Commander's list (`besselHz`); 0 is bypass.
+    primary_filter_hz: f64,
+    /// 0 off, 1 20 mV/V, 2 100 mV/V.
+    command_index: u8,
+
+    pub fn field(self: Setting) Field {
+        return switch (self) {
+            .holding_mv => .holding,
+            .primary_gain => .primary_gain,
+            .primary_filter_hz => .primary_filter,
+            .command_index => .command_sensitivity,
+        };
+    }
+};
+
+pub const SetError = Error || error{
+    /// The amplifier does not report voltage clamp for the channel.
+    NotVoltageClamp,
+    /// Not a value Commander offers, or beyond the limit.
+    OutOfRange,
+    /// The scale that turns the value into a code is not known (the slot's constants
+    /// were not read or are not as decoded, or the filter is not a Bessel).
+    ScaleUnknown,
+};
+
+/// What a set did: what was sent, and what the amplifier then said the setting is.
+pub const SetOutcome = struct {
+    sent: [2][report_len]u8 = undefined,
+    sent_len: [2]usize = @splat(0),
+    n_sent: usize = 0,
+    /// The fields read back, and their codes before, as asked for, and after.
+    fields: [2]Field = undefined,
+    was: [2]i32 = @splat(0),
+    wanted: [2]i32 = @splat(0),
+    now: [2]i32 = @splat(0),
+    n_fields: usize = 0,
+
+    pub fn sentText(self: *const SetOutcome, k: usize) []const u8 {
+        return self.sent[k][0..self.sent_len[k]];
+    }
+    /// The amplifier reads back as what was asked for.
+    pub fn matches(self: *const SetOutcome) bool {
+        for (0..self.n_fields) |k| if (self.now[k] != self.wanted[k]) return false;
+        return true;
+    }
+};
+
+/// The index of the corner `hz` in Commander's list; null: not one of them.
+pub fn filterIndex(hz: f64) ?i32 {
+    var i: i32 = 0;
+    while (i <= filter_index_max) : (i += 1) if (besselHz(i).? == hz) return i;
+    return null;
+}
+
+/// The two codes of a gain: the x10 stage and the 1-2-5 stage, as Commander splits them
+/// (1, 2 and 5 without the x10 stage; 10 and more with it).
+pub fn gainCodes(gain: f64) ?[2]i32 {
+    const post = [_]f64{ 1, 2, 5, 10, 20, 50, 100, 200 };
+    const pre: f64 = if (gain >= 10) 10 else 1;
+    for (post, 0..) |g, k| if (g * pre == gain) return .{ @intFromBool(pre == 10), @intCast(k) };
+    return null;
+}
+
+/// Sets one of the four settings on `channel`, which must report voltage clamp now, and
+/// reads it back. One command; for a gain that needs both of its stages changed two, the
+/// stage that lowers the gain first, as Commander sends them (so the gain is never for
+/// a moment higher than both the old and the new). Nothing is retried, whatever comes
+/// back: the caller is told what was sent and what the amplifier then says.
+pub fn setSetting(amp: *MultiClamp, channel: u8, what: Setting) SetError!SetOutcome {
+    if (channel != 1 and channel != 2) return error.OutOfRange;
+    if (try amp.readMode(channel) != .vc) return error.NotVoltageClamp;
+    const slot = channel;
+    var out: SetOutcome = .{};
+    var q: [16]u8 = undefined;
+    const Plan = struct { letter: u8, rest: u8, field: Field, code: i32 };
+    var plan: [2]Plan = undefined;
+    var n: usize = 0;
+    switch (what) {
+        .holding_mv => |mv| {
+            if (!(@abs(mv) <= holding_limit_mv)) return error.OutOfRange;
+            const cal = try amp.calibration(slot);
+            if (!cal.known or cal.hold_k == 0) return error.ScaleUnknown;
+            const k = @as(f64, @floatFromInt(cal.hold_k)) * std.math.pow(f64, 10, @floatFromInt(cal.hold_k_exp)) / 100;
+            // Between 20 and 40 codes a mV, or the constants are not what was decoded.
+            if (!(k > 20 and k < 40)) return error.ScaleUnknown;
+            plan[0] = .{ .letter = 'I', .rest = 'A', .field = .holding, .code = @intFromFloat(@round(@as(f64, @floatFromInt(cal.hold_n)) + k * mv)) };
+            n = 1;
+        },
+        .primary_gain => |gain| {
+            const codes = gainCodes(gain) orelse return error.OutOfRange;
+            plan[0] = .{ .letter = 'O', .rest = 'P', .field = .primary_gain_pre, .code = codes[0] };
+            plan[1] = .{ .letter = 'O', .rest = 'G', .field = .primary_gain, .code = codes[1] };
+            n = 2;
+        },
+        .primary_filter_hz => |hz| {
+            // The list of corners is the Bessel's; a Butterworth's was never captured.
+            const kind = try amp.int(std.fmt.bufPrint(&q, "<O{d}T?>", .{slot}) catch unreachable);
+            if (kind != 0) return error.ScaleUnknown;
+            plan[0] = .{ .letter = 'O', .rest = 'F', .field = .primary_filter, .code = filterIndex(hz) orelse return error.OutOfRange };
+            n = 1;
+        },
+        .command_index => |idx| {
+            if (idx > 2) return error.OutOfRange;
+            plan[0] = .{ .letter = 'I', .rest = 'G', .field = .command_sensitivity, .code = idx };
+            n = 1;
+        },
+    }
+    // As it is now, asked afresh.
+    for (plan[0..n], 0..) |pl, k| {
+        out.fields[k] = pl.field;
+        out.wanted[k] = pl.code;
+        out.was[k] = try amp.int(std.fmt.bufPrint(&q, "<{c}{d}{c}?>", .{ pl.letter, slot, pl.rest }) catch unreachable);
+    }
+    out.n_fields = n;
+    // The gain's two stages: the one that lowers it first.
+    var order = [2]usize{ 0, 1 };
+    if (n == 2 and plan[1].code < out.was[1]) order = .{ 1, 0 };
+    for (order[0..n]) |k| {
+        const pl = plan[k];
+        // A stage of the gain that is already as wanted is not sent again.
+        if (n == 2 and pl.code == out.was[k]) continue;
+        const cmd = std.fmt.bufPrint(&out.sent[out.n_sent], "<{c}{d}{c}{d}>", .{ pl.letter, slot, pl.rest, pl.code }) catch unreachable;
+        out.sent_len[out.n_sent] = cmd.len;
+        out.n_sent += 1;
+        try amp.sendSet(cmd);
+    }
+    for (plan[0..n], 0..) |pl, k| {
+        out.now[k] = try amp.int(std.fmt.bufPrint(&q, "<{c}{d}{c}?>", .{ pl.letter, slot, pl.rest }) catch unreachable);
+    }
+    return out;
+}
+
 const testing = std.testing;
 
 test "the allowed list: every question dimna asks is on it" {
@@ -974,15 +1177,69 @@ test "the allowed list refuses every command that sets or starts something" {
     try testing.expectEqual(100, n_allowed);
 }
 
-test "the only way to the transport is through the allowed list" {
-    // `raw` checks before anything else, and nothing else hands the transport a report.
+test "the only way to the transport is through one of the two lists" {
+    // One function hands the transport a report. It is private, and called twice: by
+    // `raw` after the list of questions has allowed the text, and by `sendSet` after the
+    // list of sets has. `sendSet` is private too, and `setSetting` is its only caller.
     const all = @embedFile("multiclamp.zig");
     const src = all[0..std.mem.indexOf(u8, all, "const testing = std.testing;").?];
-    const raw_at = std.mem.indexOf(u8, src, "pub fn raw(self: *MultiClamp").?;
-    const check = std.mem.indexOfPos(u8, src, raw_at, "if (!allowed(cmd)) return error.NotAllowed;").?;
-    const send = std.mem.indexOfPos(u8, src, raw_at, "sendFn(").?;
-    try testing.expect(check < send);
     try testing.expectEqual(1, std.mem.count(u8, src, "sendFn("));
+    const ex = std.mem.indexOf(u8, src, "    fn exchange(self: *MultiClamp").?;
+    try testing.expect(std.mem.indexOfPos(u8, src, ex, "sendFn(").? > ex);
+    try testing.expectEqual(2, std.mem.count(u8, src, "self.exchange("));
+    try testing.expect(std.mem.indexOf(u8, src, "if (!allowed(cmd)) return error.NotAllowed;\n        return self.exchange(cmd, out);") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "if (!setAllowed(cmd)) return error.NotAllowed;\n        var out: [report_len]u8 = undefined;\n        try self.exchange(cmd, &out);") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "pub fn exchange") == null and std.mem.indexOf(u8, src, "pub fn sendSet") == null);
+    try testing.expectEqual(1, std.mem.count(u8, src, ".sendSet("));
+    try testing.expect(std.mem.indexOf(u8, src, "try amp.sendSet(cmd);").? > std.mem.indexOf(u8, src, "pub fn setSetting(").?);
+}
+
+test "the list of sets: the four settings in range for the voltage clamp slots, and every other set form of the protocol notes still refused" {
+    for ([_][]const u8{ "<I1A15>", "<I1A-1792>", "<I2A0>", "<I1A6037>", "<I1A-6007>", "<I1G0>", "<I1G1>", "<I2G2>", "<O1P0>", "<O2P1>", "<O1G0>", "<O1G7>", "<O1F0>", "<O1F47>", "<O2F57>" }) |cmd| {
+        testing.expect(setAllowed(cmd)) catch |e| {
+            std.debug.print("refused: {s}\n", .{cmd});
+            return e;
+        };
+        // None of them is a question.
+        try testing.expect(!allowed(cmd));
+    }
+    // Out of range, the current clamp slots, and anything not written as Commander does.
+    for ([_][]const u8{ "<I1A6201>", "<I1A-6201>", "<I1A99999>", "<I3A-31>", "<I4A0>", "<I1G3>", "<I3G1>", "<O1P2>", "<O1G8>", "<O1F58>", "<O3F47>", "<O1G-1>", "<I1A+15>", "<I1A015>", "<I1A>", "<I1A1.5>", "<I1A15", "I1A15>", "<I1A15>>", "<I1A?>", "<O1G0><E1Z>" }) |cmd| {
+        testing.expect(!setAllowed(cmd)) catch |e| {
+            std.debug.print("allowed: {s}\n", .{cmd});
+            return e;
+        };
+    }
+    // Every set form of PROTOCOL.md's tables, for every slot: only the four are let
+    // through, and those only for slots 1 and 2.
+    var buf: [report_len]u8 = undefined;
+    var let: usize = 0;
+    for (set_forms) |form| {
+        for ("1234") |slot| {
+            const cmd = buf[0..form.len];
+            @memcpy(cmd, form);
+            if (std.mem.indexOfScalar(u8, cmd, '#')) |i| cmd[i] = slot;
+            if (!setAllowed(cmd)) continue;
+            let += 1;
+            const mine = (cmd[1] == 'I' and (cmd[3] == 'A' or cmd[3] == 'G')) or (cmd[1] == 'O' and (cmd[3] == 'P' or cmd[3] == 'G' or cmd[3] == 'F'));
+            testing.expect(mine and (slot == '1' or slot == '2') and cmd.len >= 6) catch |e| {
+                std.debug.print("let through: {s}\n", .{cmd});
+                return e;
+            };
+        }
+    }
+    try testing.expect(let > 0);
+    for (set_whole) |cmd| try testing.expect(!setAllowed(cmd));
+    // The codes of the gains, and the corners.
+    try testing.expectEqual([2]i32{ 0, 2 }, gainCodes(5).?);
+    try testing.expectEqual([2]i32{ 1, 0 }, gainCodes(10).?);
+    try testing.expectEqual([2]i32{ 1, 7 }, gainCodes(2000).?);
+    try testing.expectEqual(null, gainCodes(3));
+    for (gains) |g| try testing.expect(gainCodes(g) != null);
+    try testing.expectEqual(47, filterIndex(10_000).?);
+    try testing.expectEqual(38, filterIndex(2000).?);
+    try testing.expectEqual(0, filterIndex(0).?);
+    try testing.expectEqual(null, filterIndex(2100));
 }
 
 test "numbers as the amplifier writes them" {

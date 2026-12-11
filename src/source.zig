@@ -59,6 +59,13 @@ pub const Source = union(enum) {
             else => error.Unsupported,
         };
     }
+    /// A 1401's scales, as the amplifier has them now (see `CedSource.setScales`).
+    pub fn setScales(self: Source, cmd: types.ScaleCommand) !void {
+        switch (self) {
+            .ced => |c| try c.setScales(cmd),
+            else => return error.Unsupported,
+        }
+    }
     /// A 1401's protocol, run or stopped (see `CedSource.runProtocol`).
     pub fn protocol(self: Source, cmd: types.ProtocolCommand) !void {
         switch (self) {
