@@ -165,6 +165,9 @@ pub const help_keys = [_][2][]const u8{
     .{ "[  ]", "amplitude down / up 1 mV (+ and -)   } the Cell column (the blue" },
     .{ "-  =", "the step's duration down / up        } bar along its top)" },
     .{ ",  .", "fewer / more pulses drawn under their mean (0 to 16; display only)" },
+    .{ "n", "Run the Protocol section's protocol with the values shown there (pointer anywhere; nothing while Run is off)" },
+    .{ "m", "Stop the protocol that is playing (pointer anywhere)" },
+    .{ "", "(the protocol's values: - and + or the wheel, Shift for larger steps; a press on a number types it, Enter takes it, Esc leaves it)" },
     .{ ",  .", "with a protocol's sweeps shown: the sweep before / after is the bright one (pointer anywhere)" },
     .{ "", "(a protocol is run and stopped by the buttons of the Protocol section: it has no key but F12)" },
     .{ "wheel", "over the current: its scale (the sweeps': about the pointer's height)" },
@@ -187,6 +190,30 @@ const Point = struct { sample: i64, mohm: f32 };
 
 /// A box of the last frame drawn, for the pointer (x, y, w, h).
 pub const Box = [4]f32;
+
+pub const Fold = enum { auto, open, closed };
+
+/// What the column gives up, in this order, when it is longer than the window: the
+/// reminders of keys beside its buttons (the key summary has them), the times before
+/// and after the step among the protocol's values (the file's are played), the plot of
+/// the family (its slope stays), then the section the screen shown needs least (the
+/// Cell's numbers and pulse controls under the sweeps, the protocol's values under the
+/// test pulse), then the other. A section opened or closed by its heading stays so.
+const ColumnPart = enum { hints, prepost, plot, cell, values };
+const field_count = std.enums.values(protocol.Field).len;
+
+/// A protocol's values as changed in the window: the file they belong to, the values,
+/// and the file's own when the first of them was changed.
+pub const ProtoEdit = struct {
+    file_buf: [96]u8 = undefined,
+    file_len: usize = 0,
+    working: protocol.Protocol = .{},
+    base: protocol.Protocol = .{},
+
+    fn file(self: *const ProtoEdit) []const u8 {
+        return self.file_buf[0..self.file_len];
+    }
+};
 
 pub const Patch = struct {
     gpa: std.mem.Allocator,
@@ -357,6 +384,39 @@ pub const Patch = struct {
     drawn: struct { from: usize = 0, to: usize = 0, px_per_sample: f32 = 0, joined: bool = false, dots: bool = false } = .{},
     /// One sweep in pA or mV, for drawing.
     scratch: []f32 = &.{},
+    /// A protocol's values as they were changed in the window, by the file they belong
+    /// to: kept for the session, never written anywhere.
+    edits: [protocol.max_entries]ProtoEdit = undefined,
+    n_edits: usize = 0,
+    /// The value being typed, and what was typed of it so far.
+    typing: ?protocol.Field = null,
+    typed_buf: [12]u8 = undefined,
+    typed_len: usize = 0,
+    value_boxes: [field_count]Box = @splat(@splat(0)),
+    /// Shift is held (a stepper's larger step).
+    shift_held: bool = false,
+    /// The sections of the column that fold: the Cell's read-outs, the protocol's
+    /// values, the plot of the family. `auto`: open where there is room and use for it.
+    cell_fold: Fold = .auto,
+    values_fold: Fold = .auto,
+    iv_fold: Fold = .auto,
+    /// What the last frame showed of them, and where their headings and the values'
+    /// buttons were (minus, plus; nothing when not drawn).
+    cell_shown: bool = true,
+    values_shown: bool = false,
+    prepost_shown: bool = false,
+    plot_shown: bool = false,
+    cell_heading_box: Box = @splat(0),
+    values_box: Box = @splat(0),
+    iv_box: Box = @splat(0),
+    revert_box: Box = @splat(0),
+    field_boxes: [field_count][2]Box = @splat(@splat(@splat(0))),
+    /// The height of the frame being drawn, and where the column's last row ended.
+    frame_h: f32 = 0,
+    column_end: f32 = 0,
+    /// How much of the column gives way in this frame so that all of it is in the
+    /// window (`fold_order`): 0, nothing.
+    auto_level: u8 = 0,
     run_box: Box = @splat(0),
     proto_stop_box: Box = @splat(0),
     reload_box: Box = @splat(0),
@@ -463,6 +523,213 @@ pub const Patch = struct {
         self.chosen = for (self.library.slice(), 0..) |*e, i| {
             if (std.mem.eql(u8, e.file(), was)) break i;
         } else @min(self.chosen, self.library.n -| 1);
+        self.pruneEdits();
+    }
+
+    /// Whether a part of the column that gives way by itself is shown in this frame.
+    fn autoShown(self: *const Patch, part: ColumnPart) bool {
+        const steps = self.view == .steps;
+        const at: u8 = switch (part) {
+            .hints => 1,
+            .prepost => 2,
+            .plot => 3,
+            .cell => if (steps) 4 else 5,
+            .values => if (steps) 5 else 4,
+        };
+        return self.auto_level < at;
+    }
+
+    fn foldShown(self: *const Patch, fold: Fold, part: ColumnPart) bool {
+        return switch (fold) {
+            .auto => self.autoShown(part),
+            .open => true,
+            .closed => false,
+        };
+    }
+
+    // ---- A protocol's values, changed in the window ----
+    //
+    // The file supplies the values a protocol starts with; the window holds the ones
+    // that will be played. Changing one never writes anything: not to the file (dimna
+    // only reads the folder) and not to the 1401 (a value is sent when Run is pressed,
+    // after every check Run makes).
+
+    fn editIndex(self: *const Patch, file: []const u8) ?usize {
+        for (self.edits[0..self.n_edits], 0..) |*e, i| {
+            if (std.mem.eql(u8, e.file(), file)) return i;
+        }
+        return null;
+    }
+
+    fn dropEdit(self: *Patch, i: usize) void {
+        self.n_edits -= 1;
+        self.edits[i] = self.edits[self.n_edits];
+    }
+
+    /// After the folder was read again: the changed values of a file that is no longer
+    /// there are forgotten, and so are those that are now what the file says. Values
+    /// that differ from the file are kept, whatever the file has become.
+    fn pruneEdits(self: *Patch) void {
+        var i: usize = 0;
+        while (i < self.n_edits) {
+            const e = &self.edits[i];
+            const entry = for (self.library.slice()) |*le| {
+                if (std.mem.eql(u8, le.file(), e.file())) break le;
+            } else null;
+            if (entry == null or (entry.?.usable and protocol.sameValues(&entry.?.request.p, &e.working))) self.dropEdit(i) else i += 1;
+        }
+    }
+
+    /// The chosen protocol as it will be played: the file's values, or those changed
+    /// here. Null: none is chosen, or its file is not a protocol.
+    pub fn workingProtocol(self: *const Patch) ?protocol.Protocol {
+        const entry = self.chosenEntry() orelse return null;
+        if (!entry.usable) return null;
+        const i = self.editIndex(entry.file()) orelse return entry.request.p;
+        var p = self.edits[i].working;
+        p.setName(entry.request.p.name());
+        return p;
+    }
+
+    /// The values to be played are not the file's.
+    pub fn protocolEdited(self: *const Patch) bool {
+        const entry = self.chosenEntry() orelse return false;
+        const w = self.workingProtocol() orelse return false;
+        return !protocol.sameValues(&w, &entry.request.p);
+    }
+
+    /// The file is not what it was when its values were first changed here: they are
+    /// kept all the same, and `revertProtocol` takes the file as it is now.
+    pub fn fileChangedUnderEdits(self: *const Patch) bool {
+        const entry = self.chosenEntry() orelse return false;
+        const i = self.editIndex(entry.file()) orelse return false;
+        return entry.usable and !protocol.sameValues(&entry.request.p, &self.edits[i].base);
+    }
+
+    /// One value of the chosen protocol a step up or down (`protocol.stepped`), `coarse`
+    /// with Shift. Not while a run plays. Nothing is asked of the 1401.
+    pub fn stepField(self: *Patch, field: protocol.Field, by: i32, coarse: bool) void {
+        if (by == 0 or self.protocolRunning()) return;
+        const now = self.workingProtocol() orelse return;
+        self.typing = null;
+        self.setWorking(protocol.stepped(now, field, by, coarse, protocol.longestStepMs(self.rig())));
+    }
+
+    /// One value as it was typed. One that no protocol file may hold is not taken, and
+    /// the Protocol section says what it may be.
+    pub fn setField(self: *Patch, field: protocol.Field, v: f64) void {
+        if (self.protocolRunning()) return;
+        const now = self.workingProtocol() orelse return;
+        var msg: protocol.Message = .{};
+        if (protocol.withValue(now, field, v, &msg)) |to| self.setWorking(to) else self.proto_message = msg;
+    }
+
+    fn setWorking(self: *Patch, to: protocol.Protocol) void {
+        const entry = self.chosenEntry() orelse return;
+        const now = self.workingProtocol() orelse return;
+        self.proto_message = .{};
+        if (protocol.sameValues(&to, &now)) return;
+        const i = self.editIndex(entry.file()) orelse new: {
+            if (self.n_edits == self.edits.len) return;
+            const e = &self.edits[self.n_edits];
+            e.* = .{ .base = entry.request.p };
+            e.file_len = @min(entry.file().len, e.file_buf.len);
+            @memcpy(e.file_buf[0..e.file_len], entry.file()[0..e.file_len]);
+            self.n_edits += 1;
+            break :new self.n_edits - 1;
+        };
+        self.edits[i].working = to;
+        // Back at what the file says: no longer changed.
+        if (protocol.sameValues(&to, &entry.request.p)) self.dropEdit(i);
+    }
+
+    /// A value is typed from now: digits, a minus and a point; Enter takes it, Esc
+    /// leaves it as it was.
+    pub fn startTyping(self: *Patch, field: protocol.Field) void {
+        if (self.protocolRunning() or self.workingProtocol() == null) return;
+        self.typing = field;
+        self.typed_len = 0;
+    }
+
+    /// While a value is typed every key is its text: none of them reaches the notes,
+    /// the key summary or the display's own keys (F12 was taken before this).
+    pub fn takeEntryKeys(self: *Patch, in: *Input) void {
+        const field = self.typing orelse return;
+        var done: enum { no, take, leave } = .no;
+        for (in.keys[0..in.num_keys]) |k| switch (k) {
+            .named => |n| switch (n) {
+                .enter => done = .take,
+                .escape => done = .leave,
+                .backspace => self.typed_len -|= 1,
+                else => {},
+            },
+            else => {},
+        };
+        for (in.text[0..in.text_len]) |ch| {
+            const ok = (ch >= '0' and ch <= '9') or ch == '.' or (ch == '-' and self.typed_len == 0);
+            if (ok and self.typed_len < self.typed_buf.len) {
+                self.typed_buf[self.typed_len] = ch;
+                self.typed_len += 1;
+            }
+        }
+        in.num_keys = 0;
+        in.text_len = 0;
+        switch (done) {
+            .no => {},
+            .leave => self.typing = null,
+            .take => {
+                self.typing = null;
+                // Nothing typed: the value stays.
+                if (self.typed_len > 0) self.setField(field, std.fmt.parseFloat(f64, self.typed_buf[0..self.typed_len]) catch std.math.nan(f64));
+            },
+        }
+    }
+
+    /// The file's values again (the file as it is now).
+    pub fn revertProtocol(self: *Patch) void {
+        if (self.protocolRunning()) return;
+        const entry = self.chosenEntry() orelse return;
+        if (self.editIndex(entry.file())) |i| self.dropEdit(i);
+        self.proto_message = .{};
+        self.typing = null;
+    }
+
+    /// Why Run would refuse the chosen protocol as it stands (the checks Run makes, as
+    /// the 1401's source makes them again): in `msg`. False: nothing is wrong with it.
+    pub fn protocolRefusal(self: *const Patch, msg: *protocol.Message) bool {
+        const entry = self.chosenEntry() orelse return false;
+        if (!entry.usable) {
+            msg.* = entry.message;
+            return true;
+        }
+        const w = self.workingProtocol().?;
+        const r = self.rig();
+        if (protocol.check(&w, r, msg) != null) return false;
+        // The common ones in fewer words, in the order `check` makes them; any other
+        // as it says it.
+        const limit = r.dac_limit_mv * r.command_mv_per_v / 1000;
+        const longest = protocol.longestStepMs(r);
+        const sweep_ms = w.pre_ms + w.step_ms + w.post_ms;
+        const least_interval = @max(sweep_ms, w.step_ms + protocol.window_ms);
+        for (0..w.count) |k| {
+            const level = w.levelMv(k);
+            if (@abs(level) > limit + 1e-9) {
+                msg.set("refused: sweep {d} is {s}{d} mV at the cell. The limit allows -{d} to +{d} mV (dac_limit_mv = {d})", .{ k + 1, plus(level), level, limit, limit, r.dac_limit_mv });
+                return true;
+            }
+        }
+        if (w.step_ms > longest) {
+            msg.set("refused: a step of {d} ms is too long. At most {d} ms here (wave_s of [ced1401] makes it longer)", .{ w.step_ms, longest });
+        } else if (w.interval_ms < least_interval) {
+            msg.set("refused: every {d} ms is too short for these times. {d} ms or more", .{ w.interval_ms, least_interval });
+        }
+        return true;
+    }
+
+    /// Run would be carried out now.
+    pub fn canRun(self: *const Patch) bool {
+        var msg: protocol.Message = .{};
+        return self.chosenEntry() != null and !self.protocolRunning() and !self.protocolRefusal(&msg);
     }
 
     /// The next protocol file down or up the list, which is read anew first.
@@ -499,23 +766,25 @@ pub const Patch = struct {
     pub fn runProtocol(self: *Patch) void {
         if (self.protocolRunning()) return;
         const e = self.chosenEntry() orelse return;
-        if (!e.usable) {
-            self.proto_message = e.message;
-            return;
-        }
         var msg: protocol.Message = .{};
-        if (protocol.check(&e.request.p, self.rig(), &msg) == null) {
-            self.proto_message = msg;
-            log.warn("protocol \"{s}\" ({s}): {s}. Nothing was asked of the 1401", .{ e.request.p.name(), e.request.path(), msg.get() });
+        if (self.protocolRefusal(&msg)) {
+            // (A file that is not a protocol says so in its own line already.)
+            if (e.usable) self.proto_message = msg;
+            if (e.usable) log.warn("protocol \"{s}\" ({s}): {s}. Nothing was asked of the 1401", .{ e.request.p.name(), e.request.path(), msg.get() });
             return;
         }
+        self.typing = null;
+        var req = e.request;
+        req.p = self.workingProtocol().?;
+        req.edited = self.protocolEdited();
+        req.file_p = e.request.p;
         self.proto_message = .{};
         self.pulse_was_on = self.on;
         self.on = false;
         self.killed = false;
         self.request = null;
-        self.proto_ask = .{ .run = e.request };
-        self.family_p = e.request.p;
+        self.proto_ask = .{ .run = req };
+        self.family_p = req.p;
         self.proto_waiting = true;
         self.not_recording = self.rec.state != .recording;
     }
@@ -1020,6 +1289,7 @@ pub const Patch = struct {
             self.shift_click = in.shift and !in.ctrl and !in.alt;
         }
         if (in.middle_clicks > 0) self.middle_click = true;
+        self.shift_held = in.shift;
         self.middle_down = in.middle_down;
         self.left_down = in.left_down;
         // The wheel as the scrolling display has it: Alt the time base, Ctrl+Shift or a
@@ -1039,6 +1309,11 @@ pub const Patch = struct {
             if (k.isNamed(.kp7)) self.setStage(.bath);
             if (k.isNamed(.kp8)) self.setStage(.seal);
             if (k.isNamed(.kp9)) self.setStage(.whole_cell);
+            // Run and Stop of the Protocol section, wherever the pointer is (not while
+            // a note is typed: its keys never come here). Run is as the button is: it
+            // does nothing while the protocol is refused or one is running.
+            if (k.is('n') and !in.shift) self.runProtocol();
+            if (k.is('m') and !in.shift) self.stopProtocol();
         }
         // With a protocol's sweeps shown , and . choose the bright one, wherever the
         // pointer is: of the display only, like the stage keys.
@@ -1269,6 +1544,7 @@ pub const Patch = struct {
         if (line_h <= 0) return;
         const w: f32 = @floatFromInt(width);
         const h: f32 = @floatFromInt(height);
+        self.frame_h = h;
         const bar_h = topHeight(line_h);
         const col_x = @round(w * 0.66);
         const divider = colourOf(theme.panel_divider);
@@ -1788,7 +2064,9 @@ pub const Patch = struct {
         self.proto_stop_box = @splat(0);
         const entry = self.chosenEntry();
         if (entry) |e| {
-            const by = ui.stepper("", e.label(), 150);
+            // Narrower in a narrow column, so that reload stays on the row.
+            const rest = ui.x - ui.left + 2 * (@round(batch.font.width("-")) + 21) + 16 + @round(batch.font.width("reload")) + 21 + 20;
+            const by = ui.stepper("", e.label(), std.math.clamp(right - x0 - 24 - rest, 60, 150));
             if (by != 0) self.chooseProtocol(by);
         }
         self.reload_box = .{ ui.x, ui.y, @round(batch.font.width("reload")) + 18, line_h + 8 };
@@ -1797,11 +2075,13 @@ pub const Patch = struct {
             self.proto_message = .{};
         }
         ui.newline();
+        const working = self.workingProtocol();
+        const edited = self.protocolEdited();
         if (entry) |e| {
             if (e.usable) {
                 var sum: [160]u8 = undefined;
-                ui.text(protocol.summary(&sum, &e.request.p), theme.text_bright);
-                ui.text(std.fmt.bufPrint(&text, "({d} of {d}: {s})", .{ self.chosen + 1, lib.n, e.file() }) catch "", theme.text_dim);
+                ui.text(protocol.summary(&sum, &working.?), theme.text_bright);
+                if (edited) ui.text("edited", theme.text_warn);
             } else {
                 ui.text(std.fmt.bufPrint(&text, "{s} cannot be run: {s}", .{ e.file(), e.message.get() }) catch "", theme.text_warn);
             }
@@ -1816,11 +2096,18 @@ pub const Patch = struct {
         ui.newline();
 
         const running = self.protocolRunning();
-        if (entry != null) {
+        var refusal: protocol.Message = .{};
+        const refused = entry != null and entry.?.usable and self.protocolRefusal(&refusal);
+        if (entry) |e| {
+            // Run is flat and inert while the values are refused, or the file is not a
+            // protocol; lit while one plays.
             self.run_box = .{ ui.x, ui.y, @round(batch.font.width("Run")) + 18, line_h + 8 };
-            if (ui.button("Run", running)) self.runProtocol();
+            if (refused or !e.usable) ui.buttonOff("Run") else if (ui.button("Run", running)) self.runProtocol();
             self.proto_stop_box = .{ ui.x, ui.y, @round(batch.font.width("Stop")) + 18, line_h + 8 };
-            if (ui.button("Stop", false)) self.stopProtocol();
+            if (running) {
+                if (ui.button("Stop", false)) self.stopProtocol();
+            } else ui.buttonOff("Stop");
+            ui.text("n  m", theme.text_dim);
             ui.space(6);
         }
         const st = &self.proto;
@@ -1840,16 +2127,26 @@ pub const Patch = struct {
             .idle, .refused => if (self.proto_waiting) ui.text("starting", theme.text_dim),
         }
         ui.newline();
-        if (self.proto_message.len > 0) {
+        // What Run would refuse, as soon as a value makes it so; else what the last
+        // press was told.
+        if (refused and !running) {
+            const why = refusal.get();
+            const lead = "refused: ";
+            ui.text(std.fmt.bufPrint(&text, "Run is off: {s}", .{if (std.mem.startsWith(u8, why, lead)) why[lead.len..] else why}) catch why, theme.text_warn);
+            ui.newline();
+        }
+        if (self.proto_message.len > 0 and !(refused and std.mem.eql(u8, self.proto_message.get(), refusal.get()))) {
             ui.text(self.proto_message.get(), theme.text_warn);
             ui.newline();
         }
+        self.drawValues(ui, batch, line_h, working, edited, running);
         if (self.not_recording and (running or st.state == .completed or st.state == .stopped)) {
             ui.text(if (running) "NOT RECORDING: this run is not kept" else "not recording: that run was not kept", theme.text_warn);
             ui.newline();
         }
-        if (self.pulse_was_on and !self.on) {
-            ui.text("the test pulse was on: it is off, until it is switched on above", theme.text_dim);
+        // (With the Cell folded its one line says the pulse is off.)
+        if (self.pulse_was_on and !self.on and self.cell_shown) {
+            ui.text("the test pulse was on: it is off, until switched on", theme.text_dim);
             ui.newline();
         }
 
@@ -1859,7 +2156,8 @@ pub const Patch = struct {
             box.* = .{ ui.x, ui.y, @round(batch.font.width(label)) + 18, line_h + 8 };
             if (ui.button(label, self.view == screen)) self.setView(screen);
         }
-        if (self.view == .steps) ui.text(",  .  the sweep before / after", theme.text_dim);
+        const hints = self.autoShown(.hints);
+        if (self.view == .steps and hints) ui.text(",  .  the sweep before / after", theme.text_dim);
         ui.newline();
         // The sweeps' time: all of it, or closely about the step's start or its end.
         if (self.view == .steps and self.family != null) {
@@ -1869,8 +2167,10 @@ pub const Patch = struct {
                 box.* = .{ ui.x, ui.y, @round(batch.font.width(label)) + 18, line_h + 8 };
                 if (ui.button(label, now != null and now.? == part)) self.showTime(part);
             }
-            ui.text("w  o  t   or drag across the sweeps", theme.text_dim);
-            ui.newline();
+            if (hints) {
+                ui.text("w  o  t   or drag across the sweeps", theme.text_dim);
+                ui.newline();
+            } else ui.space(8);
             // The current's scale: every sample of every sweep in view again, or what
             // is shown of the bright sweep fitted once.
             ui.text("pA", theme.text_dim);
@@ -1880,16 +2180,143 @@ pub const Patch = struct {
                     if (which == 0) self.steps_y = null else self.fitY();
                 }
             }
-            ui.text("a  f   wheel, and the middle button to move", theme.text_dim);
+            if (hints) ui.text("a  f   wheel, and the middle button to move", theme.text_dim);
             ui.newline();
         } else {
             self.time_boxes = @splat(@splat(0));
             self.y_boxes = @splat(@splat(0));
         }
+        self.iv_box = @splat(0);
+        self.plot_shown = false;
         if (self.family) |*fam| {
-            ui.y = self.drawIv(batch, fam, ui.left, ui.y + 2, right - x0 - 24, line_h) + 6;
-            ui.x = ui.left;
+            self.plot_shown = self.foldShown(self.iv_fold, .plot);
+            self.iv_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} I-V")) + 18, line_h + 8 };
+            if (ui.heading("I-V", self.plot_shown)) self.iv_fold = if (self.plot_shown) .closed else .open;
+            if (!self.plot_shown) {
+                // Closed, the slope still shows.
+                var ohm_buf: [40]u8 = undefined;
+                if (fam.fit()) |f| ui.text(std.fmt.bufPrint(&text, "slope {s}", .{if (f.mohm) |m| fmtOhms(&ohm_buf, m) else "not a resistance"}) catch "", theme.text_bright);
+                ui.newline();
+            } else {
+                ui.newline();
+                ui.y = self.drawIv(batch, fam, ui.left, ui.y, right - x0 - 24, line_h) + 6;
+                ui.x = ui.left;
+            }
         }
+    }
+
+    /// The chosen protocol's values, each with a button down and up (the wheel over it
+    /// does the same; Shift makes the step larger) and typed after a press on the
+    /// number. A changed value is amber with the file's beside it. While a run plays
+    /// they are drawn flat and take nothing.
+    fn drawValues(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, line_h: f32, working: ?protocol.Protocol, edited: bool, running: bool) void {
+        var text: [200]u8 = undefined;
+        self.values_box = @splat(0);
+        self.revert_box = @splat(0);
+        self.field_boxes = @splat(@splat(@splat(0)));
+        self.value_boxes = @splat(@splat(0));
+        self.values_shown = false;
+        const w = working orelse {
+            self.typing = null;
+            return;
+        };
+        const entry = self.chosenEntry().?;
+        const file_p = entry.request.p;
+        const open = self.foldShown(self.values_fold, .values);
+        self.values_shown = open;
+        self.prepost_shown = open and self.autoShown(.prepost);
+        // A click anywhere but on the number being typed leaves it as it was.
+        if (self.typing) |f| {
+            if (ui.clicked and !inBox(self.value_boxes[@backingInt(f)], .{ ui.mouse_x, ui.mouse_y })) self.typing = null;
+            if (running or !open or (!self.prepost_shown and (f == .pre_ms or f == .post_ms))) self.typing = null;
+        }
+        const was_boxes = self.value_boxes;
+        self.value_boxes = @splat(@splat(0));
+        _ = was_boxes;
+        self.values_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} values")) + 18, line_h + 8 };
+        if (ui.heading("values", open)) self.values_fold = if (open) .closed else .open;
+        if (edited) {
+            // Back to the file: its name and what it says, dim beside the button.
+            self.revert_box = .{ ui.x, ui.y, @round(batch.font.width("revert")) + 18, line_h + 8 };
+            if (running) ui.buttonOff("revert") else if (ui.button("revert", false)) self.revertProtocol();
+            var sum: [160]u8 = undefined;
+            var w_text: std.Io.Writer = .fixed(&text);
+            // (Only its name where the column is short of room: the amber values are
+            // the changed ones.)
+            if (self.autoShown(.prepost)) {
+                w_text.print("to {s}: {s}", .{ entry.file(), protocol.summary(&sum, &file_p) }) catch {};
+                if (w.pre_ms != file_p.pre_ms or w.post_ms != file_p.post_ms) w_text.print(", {d} ms before, {d} after", .{ file_p.pre_ms, file_p.post_ms }) catch {};
+            } else w_text.print("to {s}", .{entry.file()}) catch {};
+            ui.text(w_text.buffered(), theme.text_dim);
+            if (self.fileChangedUnderEdits()) {
+                ui.newline();
+                ui.text("The file changed on disk: your values are kept. revert takes the file's.", theme.text_warn);
+            }
+        } else {
+            ui.text(std.fmt.bufPrint(&text, "as {s} has them ({d} of {d})", .{ entry.file(), self.chosen + 1, self.library.n }) catch "", theme.text_dim);
+        }
+        if (running and open) ui.text("(not while it plays)", theme.text_dim);
+        ui.newline();
+        if (!open) return;
+        const fields = [_]struct { f: protocol.Field, label: []const u8, unit: []const u8 }{
+            .{ .f = .first_mv, .label = "first", .unit = " mV" },
+            .{ .f = .step_mv, .label = "step", .unit = " mV" },
+            .{ .f = .count, .label = "count", .unit = "" },
+            .{ .f = .step_ms, .label = "duration", .unit = " ms" },
+            .{ .f = .interval_ms, .label = "every", .unit = " ms" },
+            .{ .f = .pre_ms, .label = "before", .unit = " ms" },
+            .{ .f = .post_ms, .label = "after", .unit = " ms" },
+        };
+        const btn = @round(batch.font.width("-")) + 18;
+        const value_w: f32 = @round(batch.font.width("+1000 mV")) + 4;
+        const label_w = @round(batch.font.width("duration")) + 8;
+        ui.indent = 0;
+        for (fields) |fd| {
+            if (!self.prepost_shown and (fd.f == .pre_ms or fd.f == .post_ms)) continue;
+            const k = @backingInt(fd.f);
+            const v = protocol.fieldValue(&w, fd.f);
+            const of_file = protocol.fieldValue(&file_p, fd.f);
+            const changed = v != of_file;
+            const mv = fd.f == .first_mv or fd.f == .step_mv;
+            ui.fit(label_w + 2 * btn + 6 + value_w + 6);
+            const row_x = ui.x;
+            ui.text(fd.label, theme.text_dim);
+            ui.x = row_x + label_w;
+            self.field_boxes[k][0] = .{ ui.x, ui.y, btn, line_h + 8 };
+            var by: i32 = 0;
+            if (running) ui.buttonOff("-") else if (ui.button("-", false)) {
+                by = -1;
+            }
+            self.value_boxes[k] = .{ ui.x, ui.y, value_w, line_h + 8 };
+            const typing = self.typing != null and self.typing.? == fd.f and !running;
+            if (typing) {
+                // The number as typed so far, in a box.
+                ui.fill(ui.x, ui.y, value_w, line_h + 8, theme.button_on);
+                ui.value_colour = theme.text_bright;
+                ui.value(std.fmt.bufPrint(&text, "{s}_", .{self.typed_buf[0..self.typed_len]}) catch "", value_w);
+            } else {
+                if (!running and ui.clicked and inBox(self.value_boxes[k], .{ ui.mouse_x, ui.mouse_y })) self.startTyping(fd.f);
+                ui.value_colour = if (running) theme.text_dim else if (changed) theme.text_warn else null;
+                ui.value(std.fmt.bufPrint(&text, "{s}{d}{s}", .{ if (mv) plus(v) else "", v, fd.unit }) catch "", value_w);
+            }
+            ui.value_colour = null;
+            self.field_boxes[k][1] = .{ ui.x, ui.y, btn, line_h + 8 };
+            if (running) ui.buttonOff("+") else if (ui.button("+", false)) {
+                by = 1;
+            }
+            if (by == 0 and !running and ui.wheel != 0 and inBox(.{ row_x, ui.y, ui.x - row_x, line_h + 8 }, .{ ui.mouse_x, ui.mouse_y })) by = if (ui.wheel < 0) 1 else -1;
+            ui.x += 8;
+            if (by != 0) self.stepField(fd.f, by, self.shift_held);
+            if (fd.f == .interval_ms) {
+                // The interval is from one step's start to the next one's: what that
+                // leaves between steps is said beside it.
+                ui.text("(start to start)", theme.text_dim);
+                const gap = w.interval_ms - w.step_ms;
+                ui.text(std.fmt.bufPrint(&text, "{d} ms between steps", .{gap}) catch "", if (gap < protocol.window_ms) theme.text_warn else theme.text_bright);
+                ui.newline();
+            }
+        }
+        if (ui.x > ui.left) ui.newline();
     }
 
     /// The steady current of every sweep measured against its step, the line fitted
@@ -2011,24 +2438,44 @@ pub const Patch = struct {
     }
 
     /// The Cell section, from (x0, y0) to the display's right edge `right`.
+    /// The column, with as much of it as the window has room for: laid out without the
+    /// pointer until nothing of it is under the window's edge (`Part`), then drawn.
     fn drawCell(self: *Patch, batch: *font.Batch, x0: f32, y0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
+        const first = batch.len;
+        self.auto_level = 0;
+        while (true) {
+            self.drawCellPass(batch, x0, y0, right, line_h, notes, false);
+            batch.len = first;
+            if (self.column_end <= self.frame_h - 2 or self.auto_level == 5) break;
+            self.auto_level += 1;
+        }
+        self.drawCellPass(batch, x0, y0, right, line_h, notes, true);
+    }
+
+    /// `live`: the pointer's press and wheel act; else the column is only laid out.
+    fn drawCellPass(self: *Patch, batch: *font.Batch, x0: f32, y0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes, live: bool) void {
         var ui: ui_mod.Ui = .{
             .batch = batch,
             .mouse_x = self.mouse[0],
             .mouse_y = self.mouse[1],
-            .clicked = self.click,
-            .wheel = self.wheel,
+            .clicked = self.click and live,
+            .wheel = if (live) self.wheel else 0,
             .left = x0 + 12,
             .x = x0 + 12,
             .y = y0 + 12,
             .width = right,
         };
         // The stop button is drawn later, over this: a press on it is its own.
-        if (self.stopPressed()) {
+        if (live and self.stopPressed()) {
             ui.clicked = false;
             self.stopAll();
         }
-        _ = ui.heading("Cell", true);
+        defer self.column_end = ui.y + (if (ui.x > ui.left) line_h + 12 else 0);
+        // The heading folds the Cell's numbers and the pulse's controls away (p and the
+        // keypad's keys go on working); the stages stay beside it.
+        self.cell_shown = self.foldShown(self.cell_fold, .cell);
+        self.cell_heading_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} Cell")) + 18, line_h + 8 };
+        if (ui.heading("Cell", self.cell_shown)) self.cell_fold = if (self.cell_shown) .closed else .open;
         const stages = [_]struct { stage: Stage, label: []const u8 }{
             .{ .stage = .bath, .label = "bath" },
             .{ .stage = .seal, .label = "seal" },
@@ -2041,6 +2488,21 @@ pub const Patch = struct {
         }
         if (pressed) |s| self.setStage(s);
         ui.newline();
+        if (!self.cell_shown) {
+            self.off_box = @splat(0);
+            self.on_box = @splat(0);
+            var line: [96]u8 = undefined;
+            ui.text(if (self.killed)
+                "Stopped (F12). On or Run starts sampling again: a gap."
+            else if (self.on)
+                std.fmt.bufPrint(&line, "test pulse on, {s}{d} mV, {d} ms   p", .{ plus(self.amplitude_mv), self.amplitude_mv, self.duration_ms }) catch ""
+            else
+                "test pulse off: DAC 0 is at 0 V", if (self.on) theme.text_dim else theme.text_warn);
+            ui.newline();
+            self.drawProtocol(&ui, batch, x0, right, line_h);
+            self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
+            return;
+        }
 
         // The numbers of this stage, large. A dash where there is none.
         const r = self.result;
@@ -2104,9 +2566,15 @@ pub const Patch = struct {
             }) catch "", theme.text_dim);
         } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
         ui.newline();
-        if (self.killed) ui.text("Stopped (F12). On or Run starts sampling again: a gap.", theme.text_warn);
-        ui.newline();
+        if (self.killed) {
+            ui.text("Stopped (F12). On or Run starts sampling again: a gap.", theme.text_warn);
+            ui.newline();
+        }
         self.drawProtocol(&ui, batch, x0, right, line_h);
+        self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
+    }
+
+    fn drawColumnNotes(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
 
         // The notes, while the second row's Notes is open: a button that opens one to be
         // typed, and what the control window's Notes section holds.
@@ -2120,7 +2588,7 @@ pub const Patch = struct {
         if (ui.button(open_label, notes.editing)) self.note_open_ask = true;
         ui.newline();
         const status = session.notesStatus(notes, self.o.sample_rate);
-        if (control.notesBody(&ui, &status)) |preset| self.preset_ask = preset;
+        if (control.notesBody(ui, &status)) |preset| self.preset_ask = preset;
     }
 };
 
@@ -3777,7 +4245,7 @@ test "the Protocol section: without a folder it says where a protocol file goes;
     text = try rig.draw();
     try TestRig.expectHas(text, "IV steps");
     try TestRig.expectHas(text, "11 sweeps, -10 to +10 mV, 100 ms, every 500 ms");
-    try TestRig.expectHas(text, "(2 of 2: iv-steps.toml)");
+    try TestRig.expectHas(text, "as iv-steps.toml has them (2 of 2)");
     testing.allocator.free(text);
 
     // A file put there later is found by reload; the one chosen stays chosen. The
@@ -3900,9 +4368,10 @@ test "a protocol with a level beyond the limit is refused in the window: it says
     try testing.expect(p.on and p.view == .sealing and p.takeRequest() == null);
     const text = try rig.draw();
     defer testing.allocator.free(text);
-    try TestRig.expectSays(text, "refused: sweep 11 is +11 mV at the cell (550.0 mV at the");
-    try TestRig.expectSays(text, "dac_limit_mv = 500 at 20 mV/V allows -10");
-    try TestRig.expectSays(text, "Nothing of this protocol");
+    // Said before Run was pressed, and Run is flat.
+    try TestRig.expectSays(text, "Run is off: sweep 11 is +11 mV");
+    try testing.expect(!p.canRun());
+    try TestRig.expectSays(text, "dac_limit_mv = 500");
 }
 
 test "a run while nothing is recorded says so plainly; Stop ends it at its sweep; the pulse switched on in a run shows the pulse's screen; F12 is asked as ever" {
@@ -4663,4 +5132,478 @@ test "currents from the ADC's limit down to a few pA: charging currents of 10 nA
     // traces are held at the plot's edge, not drawn outside it.
     p.steps_y = .{ .centre = 50_000, .step = 6 };
     try z.frame();
+}
+
+fn frameSized(w: *std.Io.Writer, rig: *TestRig, name: []const u8, width: u32, height: u32) !void {
+    var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
+    rig.patch.mouse = .{ 400, 400 };
+    rig.patch.draw(&batch, width, height, &rig.notes, rig.n);
+    rig.patch.drawStop(&batch, width);
+    try testing.expect(batch.len + 6 <= rig.vertices.len);
+    try w.print("frame {s} {d} {d}\n", .{ name, width, height });
+    try writeQuadLines(w, rig.vertices[0..batch.len]);
+}
+
+/// Types `string` into the value being typed, and Enter.
+fn typeValue(p: *Patch, string: []const u8) void {
+    var in: Input = .{};
+    @memcpy(in.text[0..string.len], string);
+    in.text_len = string.len;
+    in.keys[0] = .{ .named = .enter };
+    in.num_keys = 1;
+    p.takeEntryKeys(&in);
+}
+
+test "frames of the Protocol section's values, written out when DIMNA_PATCH_EDIT_OUT names a file: as the file has them, changed, refused by the limit, refused for a step too long, and both window sizes" {
+    const path = std.c.getenv("DIMNA_PATCH_EDIT_OUT") orelse return;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.rec.state = .recording;
+    try frameSized(&out.writer, &z.rig, "1-unedited", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "1-unedited-small", 1000, 700);
+    p.stepField(.step_mv, -1, false);
+    p.stepField(.first_mv, 1, true);
+    p.stepField(.count, -1, false);
+    p.stepField(.step_ms, 1, false);
+    p.stepField(.interval_ms, 1, false);
+    try frameSized(&out.writer, &z.rig, "2-edited", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "2-edited-small", 1000, 700);
+    p.startTyping(.first_mv);
+    var in: Input = .{};
+    @memcpy(in.text[0..3], "-12");
+    in.text_len = 3;
+    p.takeEntryKeys(&in);
+    try frameSized(&out.writer, &z.rig, "3-typing", 1400, 870);
+    typeValue(p, "");
+    try frameSized(&out.writer, &z.rig, "4-refused-limit", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "4-refused-limit-small", 1000, 700);
+    p.revertProtocol();
+    p.startTyping(.step_ms);
+    typeValue(p, "5000");
+    p.startTyping(.interval_ms);
+    typeValue(p, "6000");
+    try frameSized(&out.writer, &z.rig, "5-refused-long", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "5-refused-long-small", 1000, 700);
+    // The test pulse's screen, with the Cell's numbers, and a run under way.
+    p.revertProtocol();
+    p.setView(.sealing);
+    try frameSized(&out.writer, &z.rig, "6-pulse-screen", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "6-pulse-screen-small", 1000, 700);
+    p.setField(.count, 6);
+    p.setField(.step_ms, 200);
+    p.setField(.interval_ms, 1000);
+    p.runProtocol();
+    z.rig.takeProtocol();
+    z.rig.feed(1.6);
+    try frameSized(&out.writer, &z.rig, "7-running", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "7-running-small", 1000, 700);
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
+}
+
+const second_protocol = "name = \"pair\"\nkind = \"steps\"\nfirst_mv = -4\nstep_mv = 8\ncount = 2\npre_ms = 20\nstep_ms = 50\npost_ms = 30\ninterval_ms = 300\n";
+
+/// A press of the minus (0) or plus (1) button of a value, with Shift or not.
+fn pressField(rig: *TestRig, field: protocol.Field, which: usize, shift: bool) !void {
+    testing.allocator.free(try rig.draw());
+    const box = rig.patch.field_boxes[@backingInt(field)][which];
+    try testing.expect(box[2] > 0);
+    var in: Input = .{ .shift = shift };
+    in.clicks = 1;
+    rig.patch.input(&in, box[0] + box[2] / 2, box[1] + box[3] / 2);
+    testing.allocator.free(try rig.draw());
+}
+
+test "the protocol's values are changed in the window by their buttons, the wheel and by typing; the summary and the gap between steps follow; nothing is asked of the 1401 or written" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    const p = &rig.patch;
+    rig.feed(0.3);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "11 sweeps, -10 to +10 mV, 100 ms, every 500 ms");
+    try TestRig.expectHas(text, "as iv-steps.toml has them (1 of 1)");
+    try TestRig.expectHas(text, "(start to start)");
+    try TestRig.expectHas(text, "400 ms between steps");
+    try testing.expect(!TestRig.has(text, "edited") and !TestRig.has(text, "revert"));
+    try testing.expect(p.values_shown and p.prepost_shown and p.canRun() and !p.protocolEdited());
+    testing.allocator.free(text);
+
+    // Each by its buttons: 1 mV, or 5 with Shift; the count by 1; times along 10, 20, 50.
+    try pressField(&rig, .step_mv, 0, false);
+    try testing.expectEqual(1, p.workingProtocol().?.step_mv);
+    try pressField(&rig, .first_mv, 1, true);
+    try testing.expectEqual(-5, p.workingProtocol().?.first_mv);
+    try pressField(&rig, .count, 0, false);
+    try testing.expectEqual(10, p.workingProtocol().?.count);
+    try pressField(&rig, .step_ms, 1, false);
+    try testing.expectEqual(200, p.workingProtocol().?.step_ms);
+    try pressField(&rig, .interval_ms, 1, false);
+    try testing.expectEqual(1000, p.workingProtocol().?.interval_ms);
+    try pressField(&rig, .pre_ms, 1, false);
+    try testing.expectEqual(50, p.workingProtocol().?.pre_ms);
+    try pressField(&rig, .post_ms, 0, false);
+    try testing.expectEqual(50, p.workingProtocol().?.post_ms);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "10 sweeps, -5 to +4 mV, 200 ms, every 1000 ms");
+    try TestRig.expectHas(text, "800 ms between steps");
+    try TestRig.expectHas(text, "edited");
+    try TestRig.expectHas(text, "revert");
+    // The file's own, dim beside revert.
+    try TestRig.expectSays(text, "to iv-steps.toml: 11 sweeps, -10 to +10 mV, 100 ms,");
+    try TestRig.expectHas(text, "-5 mV");
+    try TestRig.expectHas(text, "+1 mV");
+    try testing.expect(p.protocolEdited() and p.canRun());
+    testing.allocator.free(text);
+
+    // The wheel over a value: one step of it.
+    const box = p.value_boxes[@backingInt(protocol.Field.count)];
+    var in: Input = .{ .scroll_y = -15 };
+    p.input(&in, box[0] + 5, box[1] + 5);
+    testing.allocator.free(try rig.draw());
+    try testing.expectEqual(11, p.workingProtocol().?.count);
+
+    // Typed: a press on the number, the digits, Enter. While it is typed no key goes
+    // anywhere else (n would be Run), and Esc leaves the value as it was.
+    try rig.press(&p.value_boxes[@backingInt(protocol.Field.first_mv)]);
+    try testing.expectEqual(protocol.Field.first_mv, p.typing.?);
+    in = .{};
+    in.keys[0] = .{ .char = 'n' };
+    in.num_keys = 1;
+    @memcpy(in.text[0..5], "n-7.5");
+    in.text_len = 5;
+    p.takeEntryKeys(&in);
+    try testing.expectEqual(0, in.num_keys);
+    try testing.expectEqual(0, in.text_len);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "-7.5_");
+    testing.allocator.free(text);
+    typeValue(p, "");
+    try testing.expect(p.typing == null);
+    try testing.expectEqual(-7.5, p.workingProtocol().?.first_mv);
+    try rig.press(&p.value_boxes[@backingInt(protocol.Field.count)]);
+    in = .{};
+    in.text[0] = '3';
+    in.text_len = 1;
+    in.keys[0] = .{ .named = .escape };
+    in.num_keys = 1;
+    p.takeEntryKeys(&in);
+    try testing.expect(p.typing == null and in.num_keys == 0);
+    try testing.expectEqual(11, p.workingProtocol().?.count);
+    // A press elsewhere leaves it too.
+    try rig.press(&p.value_boxes[@backingInt(protocol.Field.count)]);
+    try testing.expect(p.typing != null);
+    try rig.press(&p.view_boxes[0]);
+    try testing.expect(p.typing == null);
+    // A number no protocol file may hold is not taken, and it says what may be.
+    try rig.press(&p.value_boxes[@backingInt(protocol.Field.count)]);
+    typeValue(p, "401");
+    try testing.expectEqual(11, p.workingProtocol().?.count);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "not taken: 401 steps.");
+    testing.allocator.free(text);
+
+    // revert: the file's values, and nothing marked.
+    try rig.press(&p.revert_box);
+    try testing.expect(!p.protocolEdited() and p.n_edits == 0);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "11 sweeps, -10 to +10 mV, 100 ms, every 500 ms");
+    try testing.expect(!TestRig.has(text, "edited") and !TestRig.has(text, "revert"));
+    testing.allocator.free(text);
+    // Back at the file's value by the buttons: not changed either.
+    try pressField(&rig, .count, 1, false);
+    try testing.expect(p.protocolEdited());
+    try pressField(&rig, .count, 0, false);
+    try testing.expect(!p.protocolEdited() and p.n_edits == 0);
+
+    // All of that asked nothing of the 1401, and the file is as it was.
+    try testing.expect(p.takeProtocol() == null and p.takeRequest() == null and rig.runs_asked == 0);
+    var buf: [600]u8 = undefined;
+    try testing.expectEqualStrings(protocol.example, try rig.dir.?.dir.readFile(testing.io, "iv-steps.toml", &buf));
+}
+
+test "a value that Run would refuse is refused as it is set: which check and what is allowed, and Run does nothing by its button or its key until the value is allowed again" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    const p = &rig.patch;
+    rig.feed(0.3);
+    testing.allocator.free(try rig.draw());
+    // A level beyond the limit (500 mV at 20 mV/V: 10 mV at the cell).
+    p.setField(.first_mv, -12);
+    var text = try rig.draw();
+    try TestRig.expectSays(text, "Run is off: sweep 1 is -12 mV at the cell.");
+    try TestRig.expectSays(text, "allows -10 to +10 mV");
+    testing.allocator.free(text);
+    try testing.expect(!p.canRun());
+    try rig.press(&p.run_box);
+    try testing.expect(p.takeProtocol() == null and !p.protocolRunning());
+    rig.keyAt('n', 100, 300);
+    try testing.expect(p.takeProtocol() == null and !p.protocolRunning());
+    // The pulse and the screen are as they were.
+    try testing.expect(p.on and p.view == .sealing and p.takeRequest() == null);
+    p.revertProtocol();
+    try testing.expect(p.canRun());
+
+    // A step longer than the stretch of memory plays (800 ms here, less 150).
+    p.setField(.interval_ms, 2000);
+    p.setField(.step_ms, 700);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "Run is off: a step of 700 ms is too long. At most 650");
+    testing.allocator.free(text);
+    try testing.expect(!p.canRun());
+    // The buttons do not go beyond the longest step.
+    p.setField(.step_ms, 500);
+    p.stepField(.step_ms, 1, false);
+    try testing.expectEqual(650, p.workingProtocol().?.step_ms);
+    try testing.expect(p.canRun());
+
+    // An interval too short for the step.
+    p.setField(.interval_ms, 700);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "Run is off: every 700 ms is too short for these");
+    try TestRig.expectSays(text, "800 ms or more");
+    try TestRig.expectHas(text, "50 ms between steps");
+    testing.allocator.free(text);
+    try testing.expect(!p.canRun());
+    p.revertProtocol();
+
+    // More samples than a run may hold.
+    p.setField(.interval_ms, 100_000);
+    p.setField(.pre_ms, 60_000);
+    p.setField(.count, 400);
+    p.setField(.step_mv, 0);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "a run may hold");
+    testing.allocator.free(text);
+    try testing.expect(!p.canRun());
+    rig.keyAt('n', 100, 300);
+    try testing.expect(p.takeProtocol() == null and rig.runs_asked == 0);
+
+    // Allowed again: the key runs it, with the values shown.
+    p.revertProtocol();
+    p.setField(.count, 3);
+    rig.keyAt('n', 100, 300);
+    try testing.expect(p.protocolRunning());
+    rig.takeProtocol();
+    try testing.expectEqual(1, rig.runs_asked);
+    try testing.expectEqual(3, rig.asked.?.run.p.count);
+}
+
+test "the changed values are kept for each protocol across choosing another and reload; a file that changed on disk under them is said, and revert takes it as it is now" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.useProtocols(&.{ .{ "iv-steps.toml", protocol.example }, .{ "pair.toml", second_protocol } });
+    const p = &rig.patch;
+    rig.feed(0.3);
+    testing.allocator.free(try rig.draw());
+    try testing.expectEqualStrings("IV steps", p.workingProtocol().?.name());
+    p.setField(.count, 5);
+    p.chooseProtocol(1);
+    try testing.expectEqualStrings("pair", p.workingProtocol().?.name());
+    try testing.expect(!p.protocolEdited());
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "2 sweeps, -4 to +4 mV, 50 ms, every 300 ms");
+    testing.allocator.free(text);
+    p.setField(.step_ms, 60);
+    p.chooseProtocol(-1);
+    try testing.expectEqual(5, p.workingProtocol().?.count);
+    try testing.expect(p.protocolEdited());
+    p.chooseProtocol(1);
+    try testing.expectEqual(60, p.workingProtocol().?.step_ms);
+    p.chooseProtocol(-1);
+
+    // reload, the files as they were: the values stay, and nothing is said.
+    try rig.press(&p.reload_box);
+    try testing.expectEqual(5, p.workingProtocol().?.count);
+    try testing.expect(!p.fileChangedUnderEdits());
+    text = try rig.draw();
+    try testing.expect(!TestRig.says(text, "changed on disk"));
+    try TestRig.expectHas(text, "5 sweeps, -10 to -2 mV, 100 ms, every 500 ms");
+    testing.allocator.free(text);
+
+    // The file is written anew by someone: the values here stay, and it is said.
+    const changed = "name = \"IV steps\"\nkind = \"steps\"\nfirst_mv = -8\nstep_mv = 2\ncount = 9\npre_ms = 20\nstep_ms = 50\npost_ms = 80\ninterval_ms = 500\n";
+    try rig.dir.?.dir.writeFile(testing.io, .{ .sub_path = "iv-steps.toml", .data = changed });
+    try rig.press(&p.reload_box);
+    try testing.expectEqual(5, p.workingProtocol().?.count);
+    try testing.expectEqual(-10, p.workingProtocol().?.first_mv);
+    try testing.expect(p.fileChangedUnderEdits() and p.protocolEdited());
+    text = try rig.draw();
+    try TestRig.expectSays(text, "The file changed on disk: your values are kept.");
+    try TestRig.expectSays(text, "to iv-steps.toml: 9 sweeps, -8 to +8 mV, 50 ms, every");
+    testing.allocator.free(text);
+    // What would be played is still the window's, and says both.
+    p.runProtocol();
+    rig.takeProtocol();
+    const req = rig.asked.?.run;
+    try testing.expect(req.edited);
+    try testing.expectEqual(5, req.p.count);
+    try testing.expectEqual(100, req.p.step_ms);
+    try testing.expectEqual(9, req.file_p.count);
+    try testing.expectEqual(50, req.file_p.step_ms);
+    try testing.expectEqualSlices(u8, &p.chosenEntry().?.request.sha256, &req.sha256);
+    rig.feed(4.0);
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    // revert takes the file as it is now.
+    try rig.press(&p.revert_box);
+    try testing.expect(!p.protocolEdited() and !p.fileChangedUnderEdits());
+    try testing.expectEqual(9, p.workingProtocol().?.count);
+    try testing.expectEqual(50, p.workingProtocol().?.step_ms);
+    // The other protocol's values were not touched by any of it.
+    p.chooseProtocol(1);
+    try testing.expectEqual(60, p.workingProtocol().?.step_ms);
+    // A file that becomes what the window has is no longer changed from it; one that
+    // is taken away takes its values with it.
+    const same = "name = \"pair\"\nkind = \"steps\"\nfirst_mv = -4\nstep_mv = 8\ncount = 2\npre_ms = 20\nstep_ms = 60\npost_ms = 30\ninterval_ms = 300\n";
+    try rig.dir.?.dir.writeFile(testing.io, .{ .sub_path = "pair.toml", .data = same });
+    try rig.press(&p.reload_box);
+    try testing.expect(!p.protocolEdited() and p.n_edits == 0);
+    // dimna wrote nothing there: the two files, as they were written above.
+    var buf: [600]u8 = undefined;
+    try testing.expectEqualStrings(changed, try rig.dir.?.dir.readFile(testing.io, "iv-steps.toml", &buf));
+    try testing.expectEqualStrings(same, try rig.dir.?.dir.readFile(testing.io, "pair.toml", &buf));
+    var it = rig.dir.?.dir.iterate();
+    var files: usize = 0;
+    while (try it.next(testing.io)) |_| files += 1;
+    try testing.expectEqual(2, files);
+}
+
+test "Run plays the values shown and says they were changed; while it plays no value changes, by button, wheel, typing or revert; m stops it; an unchanged protocol says so" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    const p = &rig.patch;
+    rig.feed(0.3);
+    testing.allocator.free(try rig.draw());
+    // As the file has it.
+    rig.keyAt('n', 100, 300);
+    rig.takeProtocol();
+    try testing.expect(!rig.asked.?.run.edited);
+    try testing.expectEqual(11, rig.asked.?.run.p.count);
+    // m, with the pointer over the traces: stopped.
+    rig.feed(1.0);
+    try testing.expect(p.protocolRunning());
+    rig.keyAt('m', 100, 300);
+    try testing.expectEqual(dimna.types.ProtocolCommand.stop, p.takeProtocol().?);
+    rig.patch.proto_ask = .stop;
+    rig.takeProtocol();
+    rig.feed(0.5);
+    try testing.expect(!p.protocolRunning());
+
+    // Changed, then run by the button.
+    p.setField(.first_mv, -6);
+    p.setField(.count, 4);
+    p.setField(.step_ms, 200);
+    p.setField(.interval_ms, 1000);
+    try rig.press(&p.run_box);
+    rig.takeProtocol();
+    const req = rig.asked.?.run;
+    try testing.expect(req.edited);
+    try testing.expectEqual(-6, req.p.first_mv);
+    try testing.expectEqual(4, req.p.count);
+    try testing.expectEqual(200, req.p.step_ms);
+    try testing.expectEqual(1000, req.p.interval_ms);
+    try testing.expectEqualStrings("IV steps", req.p.name());
+    try testing.expectEqual(-10, req.file_p.first_mv);
+    try testing.expectEqual(11, req.file_p.count);
+    try testing.expectEqual(100, req.file_p.step_ms);
+    try testing.expectEqualSlices(u8, &p.chosenEntry().?.request.sha256, &req.sha256);
+    rig.feed(1.5);
+    try testing.expect(p.protocolRunning());
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectHas(text, "(not while it plays)");
+    // Nothing moves a value now.
+    const was = p.workingProtocol().?;
+    try pressField(&rig, .count, 1, false);
+    try pressField(&rig, .first_mv, 0, true);
+    var in: Input = .{ .scroll_y = -15 };
+    const box = p.value_boxes[@backingInt(protocol.Field.count)];
+    p.input(&in, box[0] + 5, box[1] + 5);
+    testing.allocator.free(try rig.draw());
+    try rig.press(&p.value_boxes[@backingInt(protocol.Field.step_ms)]);
+    try testing.expect(p.typing == null);
+    p.setField(.count, 9);
+    p.stepField(.count, 1, false);
+    try rig.press(&p.revert_box);
+    p.revertProtocol();
+    try testing.expect(protocol.sameValues(&was, &p.workingProtocol().?) and p.protocolEdited());
+    // A second Run by its key while one plays: nothing.
+    const runs = rig.runs_asked;
+    rig.keyAt('n', 100, 300);
+    rig.takeProtocol();
+    try testing.expectEqual(runs, rig.runs_asked);
+    // Over: the values change again.
+    rig.feed(4.0);
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    try pressField(&rig, .count, 1, false);
+    try testing.expectEqual(5, p.workingProtocol().?.count);
+}
+
+test "the column gives way where the window is low: at 1400 x 870 and at 1000 x 700 nothing of it is under the window's edge, with the Cell open or folded, values changed and a run refused" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    for ([_]u8{ 0, 1, 2 }) |state| {
+        if (state == 1) {
+            p.setField(.count, 10);
+            p.setField(.interval_ms, 1000);
+        }
+        if (state == 2) p.setField(.first_mv, -12);
+        for ([_]Screen{ .steps, .sealing }) |screen| {
+            p.setView(screen);
+            for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+                const text = try z.rig.drawAt(size[0], size[1]);
+                defer testing.allocator.free(text);
+                try testing.expect(p.column_end <= @as(f32, @floatFromInt(size[1])));
+                // Every quad of the frame is inside the window.
+                for (0..z.rig.quads) |q| {
+                    for (z.rig.vertices[q * 6 ..][0..6]) |v| try testing.expect(v.pos[1] <= @as(f32, @floatFromInt(size[1])) + 0.5 and v.pos[0] <= @as(f32, @floatFromInt(size[0])) + 0.5);
+                }
+                try TestRig.expectHas(text, "Protocol");
+                try TestRig.expectHas(text, "Run");
+                if (size[1] == 870) {
+                    // The default window: the Cell, the values and the plot together.
+                    try testing.expect(p.cell_shown and p.values_shown);
+                    if (screen == .steps) try testing.expect(p.plot_shown);
+                } else if (screen == .steps) {
+                    // The low one, under the sweeps: the Cell folds first, and the values stay.
+                    try testing.expect(!p.cell_shown and p.values_shown and !p.plot_shown);
+                    try TestRig.expectHas(text, "test pulse off: DAC 0 is at 0 V");
+                }
+            }
+        }
+    }
+    // The headings fold and open by a press, and stay as they were put.
+    p.setView(.steps);
+    try z.rig.press(&p.iv_box);
+    try z.frame();
+    try testing.expect(!p.plot_shown and p.iv_fold == .closed);
+    try z.rig.press(&p.iv_box);
+    try z.frame();
+    try testing.expect(p.plot_shown and p.iv_fold == .open);
+    try z.rig.press(&p.values_box);
+    try z.frame();
+    try testing.expect(!p.values_shown);
+    try testing.expect(p.field_boxes[0][0][2] == 0);
+    try z.rig.press(&p.values_box);
+    try z.frame();
+    try testing.expect(p.values_shown);
+    try z.rig.press(&p.cell_heading_box);
+    try z.frame();
+    try testing.expect(!p.cell_shown and p.on_box[2] == 0);
+    try z.rig.press(&p.cell_heading_box);
+    try z.frame();
+    try testing.expect(p.cell_shown and p.on_box[2] > 0);
 }

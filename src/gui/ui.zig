@@ -32,6 +32,9 @@ pub const Ui = struct {
     indent: f32 = 64,
     /// Drawn mirrored, for a language read right to left (see the top of this file).
     rtl: bool = false,
+    /// The colour of a stepper's value, when not the usual bright one (a value that
+    /// is marked).
+    value_colour: ?Colour = null,
 
     /// With `rtl`, `mouse_x` is the pointer's position in the window, as unmirrored; a
     /// negative one (no pointer) stays so.
@@ -74,7 +77,7 @@ pub const Ui = struct {
     }
 
     /// Starts a continuation row if a widget `w` wide would not fit on this one.
-    fn fit(self: *Ui, w: f32) void {
+    pub fn fit(self: *Ui, w: f32) void {
         if (self.x + w > self.width - 8 and self.x > self.left + self.indent + 1) {
             self.newline();
             self.x = self.left + self.indent;
@@ -150,7 +153,7 @@ pub const Ui = struct {
     /// Text in a box at least `min_width` wide (so what follows does not move as it changes).
     pub fn value(self: *Ui, string: []const u8, min_width: f32) void {
         const w = @max(min_width, self.batch.font.width(string));
-        _ = self.textAt(self.x + (w - self.batch.font.width(string)) / 2, self.y + 4, string, theme.text_bright);
+        _ = self.textAt(self.x + (w - self.batch.font.width(string)) / 2, self.y + 4, string, self.value_colour orelse theme.text_bright);
         self.x += w + 6;
     }
 
@@ -199,6 +202,16 @@ pub const Ui = struct {
         _ = self.textAt(self.x + 9, self.y + 4, label, theme.text_bright);
         self.x += w + button_gap;
         return hot and self.clicked;
+    }
+
+    /// A button that cannot be pressed now: as wide as `button` draws it, flat and dim.
+    pub fn buttonOff(self: *Ui, label: []const u8) void {
+        const w = self.buttonWidth(label);
+        const h = self.lineHeight() + 8;
+        self.fit(w);
+        self.fill(self.x, self.y, w, h, theme.heading_idle);
+        _ = self.textAt(self.x + 9, self.y + 4, label, theme.text_dim);
+        self.x += w + button_gap;
     }
 
     /// A small toggle (a row number, say) of a fixed width, so a run of them lines up.

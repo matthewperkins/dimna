@@ -1025,7 +1025,15 @@ pub const CedSource = struct {
             run.id,                                                                                                  p.sweeps(), t.pre, t.step, t.post, t.interval, r.command_mv_per_v, r.dac_limit_mv, if (pulse_was_on) "on" else "off",
             if (gap > 0) std.fmt.bufPrint(&gap_buf, " sampling_restarted gap_samples={d}", .{gap}) catch "" else "",
         });
-        self.protocolEvent(run.start, "protocol", "file run={d} sha256={s} path={s}", .{ run.id, &std.fmt.bytesToHex(req.sha256, .lower), req.path() });
+        // The file as it was read, and whether what is played is what it says: values
+        // changed in the window are in the lines above, the file's own in one more.
+        self.protocolEvent(run.start, "protocol", "file run={d} sha256={s} edited={s} path={s}", .{ run.id, &std.fmt.bytesToHex(req.sha256, .lower), if (req.edited) "yes" else "no", req.path() });
+        if (req.edited) {
+            const f = &req.file_p;
+            self.protocolEvent(run.start, "protocol", "file_values run={d} first_mv={d} step_mv={d} count={d} repeats={d} pre_ms={d} step_ms={d} post_ms={d} interval_ms={d}", .{
+                run.id, f.first_mv, f.step_mv, f.count, f.repeats, f.pre_ms, f.step_ms, f.post_ms, f.interval_ms,
+            });
+        }
         self.proto_status = .{ .run = run.id, .state = .running, .start = run.start, .timing = t, .sweeps = @intCast(p.sweeps()) };
         self.publishProtocol();
         log.info("protocol \"{s}\": {d} sweeps from sample {d}, one every {d} samples", .{ p.name(), p.sweeps(), run.start, t.interval });
@@ -2055,6 +2063,9 @@ test "a protocol on the fake 1401: every sweep begins exactly one interval after
     const file = r.event("file", 0).?;
     try testing.expectEqualStrings("/somewhere/protocols/test.toml", protocol.value(file.text(), "path").?);
     try testing.expectEqualStrings(&std.fmt.bytesToHex(req.sha256, .lower), protocol.value(file.text(), "sha256").?);
+    // Played as the file has it: said so, and no second set of values.
+    try testing.expectEqualStrings("no", protocol.value(file.text(), "edited").?);
+    try testing.expect(r.event("file_values", 0) == null);
     try testing.expectEqual(11, r.count("sweep "));
     for (0..11) |k| {
         const e = r.event("sweep ", k).?;
@@ -2076,6 +2087,41 @@ test "a protocol on the fake 1401: every sweep begins exactly one interval after
     try testing.expectEqual(11, src.family_told);
     for (fam.sweeps, 0..) |sw, k| try testing.expectApproxEqAbs(req.p.levelMv(k), sw.step_mv, 0.01);
     try testing.expectApproxEqRel(515.0, fam.fit().?.mohm.?, 0.03);
+}
+
+test "a protocol whose values were changed in the window: the lines hold what was played, say it was edited, and give the file's own values; the hash is the file's" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(3000);
+    var req = try ProtocolRig.request(protocol.example);
+    const sha = req.sha256;
+    req.file_p = req.p;
+    req.edited = true;
+    req.p.first_mv = -6;
+    req.p.count = 5;
+    req.p.step_ms = 200;
+    req.p.interval_ms = 1000;
+    try src.runProtocol(&req);
+    var st: protocol.Status = .{};
+    var seen: u32 = 0;
+    try testing.expect(src.protocol_status.read(&st, &seen));
+    try testing.expectEqual(5, st.sweeps);
+    try testing.expectEqual(protocol.Timing{ .pre = 400, .step = 4000, .post = 1600, .interval = 20_000 }, st.timing);
+    try r.readTo(st.start + 5 * 20_000 + 4000);
+    try r.expectPlayed(&req.p, st.timing, st.start, 5, st.start, r.next);
+    try testing.expectEqualStrings("start run=1 name=\"IV steps\" kind=steps first_mv=-6 step_mv=2 count=5 repeats=1 pre_ms=20 step_ms=200 post_ms=80 interval_ms=1000", r.event("start", 0).?.text());
+    const file = r.event("file ", 0).?;
+    try testing.expectEqualStrings("yes", protocol.value(file.text(), "edited").?);
+    try testing.expectEqualStrings(&std.fmt.bytesToHex(sha, .lower), protocol.value(file.text(), "sha256").?);
+    try testing.expectEqualStrings("/somewhere/protocols/test.toml", protocol.value(file.text(), "path").?);
+    try testing.expectEqualStrings("file_values run=1 first_mv=-10 step_mv=2 count=11 repeats=1 pre_ms=20 step_ms=100 post_ms=80 interval_ms=500", r.event("file_values", 0).?.text());
+    // A value beyond the limit is refused whoever changed it: nothing is played.
+    try r.readTo(r.next + 20_000);
+    req.p.first_mv = -12;
+    try testing.expectError(error.ProtocolRefused, src.runProtocol(&req));
+    try testing.expectEqual(0, src.fake.forbidden);
 }
 
 test "a protocol whose sweeps are further apart than the stretch that plays, and one as quick as may be: the steps are on their samples all the same" {

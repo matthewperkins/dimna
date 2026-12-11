@@ -21,6 +21,9 @@
 //!   pulse=on, pulse=off             its test pulse buttons
 //!   protocol=run, protocol=stop     its Protocol section's Run and Stop
 //!   protocol=next                   the next protocol file of the folder
+//!   protocol=revert                 the chosen protocol's values as its file has them
+//!   value=<name>:<number>           one of its values as typed in the window: first_mv,
+//!                                   step_mv, count, step_ms, interval_ms, pre_ms, post_ms
 //!   show=sealing, show=steps        which screen its panels show
 //!   record=on, record=off           its Record and Stop recording buttons
 //!   note=open                       its button that opens a note to be typed
@@ -105,6 +108,17 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             if (display.patch) |pt| pt.stopProtocol();
         } else if (std.mem.eql(u8, what, "protocol=next")) {
             if (display.patch) |pt| pt.chooseProtocol(1);
+        } else if (std.mem.eql(u8, what, "protocol=revert")) {
+            if (display.patch) |pt| pt.revertProtocol();
+        } else if (std.mem.startsWith(u8, what, "value=")) {
+            // One of the protocol's values, as typed into it: value=count:5.
+            const protocol = @import("dimna").protocol;
+            if (display.patch) |pt| {
+                var parts = std.mem.splitScalar(u8, what[6..], ':');
+                const field = std.meta.stringToEnum(protocol.Field, parts.first());
+                const number = std.fmt.parseFloat(f64, parts.rest()) catch null;
+                if (field != null and number != null) pt.setField(field.?, number.?);
+            }
         } else if (std.mem.eql(u8, what, "show=sealing") or std.mem.eql(u8, what, "show=steps")) {
             if (display.patch) |pt| pt.setView(if (what[5] == 't') .steps else .sealing);
         } else if (std.mem.eql(u8, what, "record=on") or std.mem.eql(u8, what, "record=off")) {

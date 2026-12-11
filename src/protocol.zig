@@ -311,14 +311,242 @@ pub fn summary(buf: []u8, p: *const Protocol) []const u8 {
     return w.buffered();
 }
 
+// --- a protocol's values changed in the window (the patch display's Protocol section) ---
+
+/// Two protocols play the same: every value but the name.
+pub fn sameValues(a: *const Protocol, b: *const Protocol) bool {
+    return a.kind == b.kind and a.first_mv == b.first_mv and a.step_mv == b.step_mv and a.count == b.count and
+        a.pre_ms == b.pre_ms and a.step_ms == b.step_ms and a.post_ms == b.post_ms and a.interval_ms == b.interval_ms and a.repeats == b.repeats;
+}
+
+/// The values of a `steps` protocol that the window changes.
+pub const Field = enum { first_mv, step_mv, count, step_ms, interval_ms, pre_ms, post_ms };
+
+/// One of the values the window changes.
+pub fn fieldValue(p: *const Protocol, field: Field) f64 {
+    return switch (field) {
+        .first_mv => p.first_mv,
+        .step_mv => p.step_mv,
+        .count => @floatFromInt(p.count),
+        .step_ms => p.step_ms,
+        .interval_ms => p.interval_ms,
+        .pre_ms => p.pre_ms,
+        .post_ms => p.post_ms,
+    };
+}
+
+/// `p` with one value as it was typed, if a protocol file may hold that value (the
+/// ranges of `parse`); else null, with what it may be in `msg`. Whether the rig plays
+/// the result is `check`'s to say.
+pub fn withValue(p: Protocol, field: Field, v: f64, msg: *Message) ?Protocol {
+    var out = p;
+    if (!std.math.isFinite(v)) {
+        msg.set("not taken: that is not a number", .{});
+        return null;
+    }
+    switch (field) {
+        .first_mv, .step_mv => {
+            if (@abs(v) > 1000) {
+                msg.set("not taken: {d} mV. A level or a step is within -1000 to +1000 mV", .{v});
+                return null;
+            }
+            if (field == .first_mv) out.first_mv = v else out.step_mv = v;
+        },
+        .count => {
+            const most = @max(1, max_sweeps / @max(1, p.repeats));
+            if (v != @floor(v) or v < 1 or v > @as(f64, @floatFromInt(most))) {
+                msg.set("not taken: {d} steps. The count is a whole number from 1 to {d}", .{ v, most });
+                return null;
+            }
+            out.count = @intFromFloat(v);
+        },
+        .step_ms, .pre_ms, .post_ms, .interval_ms => {
+            const least: f64 = if (field == .post_ms) 0 else 1;
+            const most: f64 = if (field == .interval_ms) 600_000 else 60_000;
+            if (v < least or v > most) {
+                msg.set("not taken: {d} ms. This time is {d} to {d} ms", .{ v, least, most });
+                return null;
+            }
+            switch (field) {
+                .step_ms => out.step_ms = v,
+                .pre_ms => out.pre_ms = v,
+                .post_ms => out.post_ms = v,
+                else => out.interval_ms = v,
+            }
+        },
+    }
+    return out;
+}
+
+test "a typed value is taken only if a protocol file may hold it" {
+    const p: Protocol = .{ .first_mv = -10, .step_mv = 2, .count = 11, .pre_ms = 20, .step_ms = 100, .post_ms = 80, .interval_ms = 500 };
+    var msg: Message = .{};
+    try testing.expectEqual(-100, withValue(p, .first_mv, -100, &msg).?.first_mv);
+    try testing.expectEqual(2.5, withValue(p, .step_mv, 2.5, &msg).?.step_mv);
+    try testing.expectEqual(40, withValue(p, .count, 40, &msg).?.count);
+    try testing.expectEqual(0, withValue(p, .post_ms, 0, &msg).?.post_ms);
+    try testing.expectEqual(4000, withValue(p, .interval_ms, 4000, &msg).?.interval_ms);
+    try testing.expectEqual(4000, fieldValue(&withValue(p, .interval_ms, 4000, &msg).?, .interval_ms));
+    try testing.expect(withValue(p, .first_mv, 1001, &msg) == null);
+    try testing.expectEqualStrings("not taken: 1001 mV. A level or a step is within -1000 to +1000 mV", msg.get());
+    try testing.expect(withValue(p, .count, 401, &msg) == null);
+    try testing.expectEqualStrings("not taken: 401 steps. The count is a whole number from 1 to 400", msg.get());
+    try testing.expect(withValue(p, .count, 2.5, &msg) == null);
+    try testing.expect(withValue(p, .count, 0, &msg) == null);
+    try testing.expect(withValue(p, .step_ms, 0, &msg) == null);
+    try testing.expect(withValue(p, .pre_ms, 60_001, &msg) == null);
+    try testing.expectEqualStrings("not taken: 60001 ms. This time is 1 to 60000 ms", msg.get());
+    try testing.expect(withValue(p, .interval_ms, std.math.nan(f64), &msg) == null);
+}
+
+/// The longest step the rig plays, in whole ms (`check` refuses a longer one).
+pub fn longestStepMs(rig: Rig) f64 {
+    const window = samples(window_ms, rig.sample_rate);
+    return @floor(@as(f64, @floatFromInt(rig.region_samples -| window)) * 1000 / rig.sample_rate);
+}
+
+/// The next time up or down from `ms`: with `fine`, by one of its leading digit (1000,
+/// 2000, 3000 ...; 900 below 1000); else along 10, 20, 50, 100 ... . Within `least` and
+/// `most`, and never 0 unless `least` is.
+pub fn steppedMs(ms: f64, by: i32, fine: bool, least: f64, most: f64) f64 {
+    if (by == 0) return ms;
+    // Already at the limit or (a file's value) beyond it: no further up.
+    if (by > 0 and ms >= most) return ms;
+    var to = ms;
+    if (fine) {
+        const of = if (by > 0) @max(ms, 10) else @max(ms - 0.5, 10);
+        const unit = std.math.pow(f64, 10, @floor(@log10(of)));
+        to = if (by > 0) @floor(ms / unit + 1e-9) * unit + unit else @ceil(ms / unit - 1e-9) * unit - unit;
+    } else {
+        // 1, 2, 5 of each power of ten from 10 ms.
+        var list: [20]f64 = undefined;
+        for (&list, 0..) |*v, i| v.* = ([_]f64{ 1, 2, 5 })[i % 3] * std.math.pow(f64, 10, @floatFromInt(1 + i / 3));
+        if (by > 0) {
+            to = for (list) |v| {
+                if (v > ms + 1e-9) break v;
+            } else ms;
+        } else {
+            to = least;
+            for (list) |v| {
+                if (v < ms - 1e-9) to = @max(least, v);
+            }
+        }
+    }
+    if (to < 10 and least < 10 and by < 0) to = least;
+    // The limit itself is a value: the last step up ends on it.
+    return std.math.clamp(to, @min(least, ms), @max(most, @min(ms, most)));
+}
+
+/// `p` with one value a step up or down (`by` +1 or -1), as the window's steppers move
+/// it. Levels: 1 mV, or 5 with `coarse`; the count: 1, or 5; times: along 10, 20, 50 ...,
+/// or with `coarse` by one of the leading digit. Every value stays what a file may hold
+/// (`parse`), and the step no longer than `longest_step_ms`; whether the rig plays the
+/// result is `check`'s to say.
+pub fn stepped(p: Protocol, field: Field, by: i32, coarse: bool, longest_step_ms: f64) Protocol {
+    var out = p;
+    const sign: f64 = if (by > 0) 1 else -1;
+    switch (field) {
+        .first_mv, .step_mv => {
+            const unit: f64 = if (coarse) 5 else 1;
+            const v = if (field == .first_mv) p.first_mv else p.step_mv;
+            // To the next whole unit that way.
+            const to = std.math.clamp(if (by > 0) @floor(v / unit + 1e-9) * unit + unit else @ceil(v / unit - 1e-9) * unit - unit, -1000, 1000);
+            if (field == .first_mv) out.first_mv = to else out.step_mv = to;
+        },
+        .count => {
+            const most: i64 = @intCast(max_sweeps / @max(1, p.repeats));
+            const unit: i64 = if (coarse) 5 else 1;
+            out.count = @intCast(std.math.clamp(@as(i64, p.count) + @as(i64, @intFromFloat(sign)) * unit, 1, @max(1, most)));
+        },
+        .step_ms => out.step_ms = steppedMs(p.step_ms, by, coarse, 10, @max(10, @min(60_000, longest_step_ms))),
+        .interval_ms => out.interval_ms = steppedMs(p.interval_ms, by, coarse, 10, 600_000),
+        .pre_ms => out.pre_ms = steppedMs(p.pre_ms, by, coarse, 10, 60_000),
+        .post_ms => out.post_ms = steppedMs(p.post_ms, by, coarse, 0, 60_000),
+    }
+    return out;
+}
+
+test "a value a step up or down: whole mV, 1-2-5 times and the limit itself, the count within 400 sweeps" {
+    var p: Protocol = .{ .first_mv = -10, .step_mv = 2, .count = 11, .pre_ms = 20, .step_ms = 100, .post_ms = 80, .interval_ms = 500 };
+    try testing.expectEqual(-9, stepped(p, .first_mv, 1, false, 3850).first_mv);
+    try testing.expectEqual(-15, stepped(p, .first_mv, -1, true, 3850).first_mv);
+    try testing.expectEqual(5, stepped(p, .step_mv, 1, true, 3850).step_mv);
+    try testing.expectEqual(1, stepped(p, .step_mv, -1, false, 3850).step_mv);
+    // From a value between: to the next whole one that way.
+    p.first_mv = -7.5;
+    try testing.expectEqual(-7, stepped(p, .first_mv, 1, false, 3850).first_mv);
+    try testing.expectEqual(-8, stepped(p, .first_mv, -1, false, 3850).first_mv);
+    try testing.expectEqual(-5, stepped(p, .first_mv, 1, true, 3850).first_mv);
+    p.first_mv = 1000;
+    try testing.expectEqual(1000, stepped(p, .first_mv, 1, false, 3850).first_mv);
+    // The count: 1 to 400 sweeps in all.
+    try testing.expectEqual(12, stepped(p, .count, 1, false, 3850).count);
+    try testing.expectEqual(6, stepped(p, .count, -1, true, 3850).count);
+    p.count = 1;
+    try testing.expectEqual(1, stepped(p, .count, -1, false, 3850).count);
+    p.count = 398;
+    try testing.expectEqual(400, stepped(p, .count, 1, true, 3850).count);
+    p.repeats = 2;
+    p.count = 200;
+    try testing.expectEqual(200, stepped(p, .count, 1, false, 3850).count);
+    // Times along 10, 20, 50 ...; the longest step the rig plays is the last one up.
+    try testing.expectEqual(200, stepped(p, .step_ms, 1, false, 3850).step_ms);
+    try testing.expectEqual(50, stepped(p, .step_ms, -1, false, 3850).step_ms);
+    p.step_ms = 2000;
+    try testing.expectEqual(3850, stepped(p, .step_ms, 1, false, 3850).step_ms);
+    p.step_ms = 3850;
+    try testing.expectEqual(3850, stepped(p, .step_ms, 1, false, 3850).step_ms);
+    try testing.expectEqual(2000, stepped(p, .step_ms, -1, false, 3850).step_ms);
+    p.step_ms = 10;
+    try testing.expectEqual(10, stepped(p, .step_ms, -1, false, 3850).step_ms);
+    // Finer: one of the leading digit.
+    p.step_ms = 1000;
+    try testing.expectEqual(2000, stepped(p, .step_ms, 1, true, 3850).step_ms);
+    try testing.expectEqual(900, stepped(p, .step_ms, -1, true, 3850).step_ms);
+    p.step_ms = 3000;
+    try testing.expectEqual(3850, stepped(p, .step_ms, 1, true, 3850).step_ms);
+    p.step_ms = 150;
+    try testing.expectEqual(200, stepped(p, .step_ms, 1, true, 3850).step_ms);
+    try testing.expectEqual(100, stepped(p, .step_ms, -1, true, 3850).step_ms);
+    // The interval: as far as a file may say.
+    p.interval_ms = 4000;
+    try testing.expectEqual(5000, stepped(p, .interval_ms, 1, false, 3850).interval_ms);
+    try testing.expectEqual(3000, stepped(p, .interval_ms, -1, true, 3850).interval_ms);
+    p.interval_ms = 600_000;
+    try testing.expectEqual(600_000, stepped(p, .interval_ms, 1, false, 3850).interval_ms);
+    // After the step may be nothing; before it not.
+    p.post_ms = 10;
+    try testing.expectEqual(0, stepped(p, .post_ms, -1, false, 3850).post_ms);
+    try testing.expectEqual(10, stepped(stepped(p, .post_ms, -1, false, 3850), .post_ms, 1, false, 3850).post_ms);
+    p.pre_ms = 10;
+    try testing.expectEqual(10, stepped(p, .pre_ms, -1, false, 3850).pre_ms);
+    // A file's step longer than the rig plays comes down to what it does.
+    p.step_ms = 5000;
+    try testing.expectEqual(2000, stepped(p, .step_ms, -1, false, 3850).step_ms);
+    try testing.expectEqual(5000, stepped(p, .step_ms, 1, false, 3850).step_ms);
+    try testing.expectEqual(3850, longestStepMs(.{ .sample_rate = 20_000, .region_samples = 80_000, .dac_limit_mv = 500, .command_mv_per_v = 20 }));
+    try testing.expect(sameValues(&p, &p));
+    var q = p;
+    q.setName("another");
+    try testing.expect(sameValues(&p, &q));
+    q.post_ms += 1;
+    try testing.expect(!sameValues(&p, &q));
+}
+
 // --- a run, as it is asked for and as it is told of -------------------------------------
 
 /// A protocol to run, with where it came from: what the 1401's source is handed.
 pub const Request = struct {
+    /// What is played: the file's values, or (from the patch display) those values as
+    /// they were changed in the window.
     p: Protocol = .{},
     path_buf: [max_path]u8 = undefined,
     path_len: usize = 0,
+    /// Of the file as it was read, whatever was changed in the window afterwards.
     sha256: [32]u8 = @splat(0),
+    /// `p` is not what the file says: `file_p` is.
+    edited: bool = false,
+    file_p: Protocol = .{},
 
     pub fn path(self: *const Request) []const u8 {
         return self.path_buf[0..self.path_len];

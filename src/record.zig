@@ -953,6 +953,8 @@ pub const ProtocolRuns = struct {
         start: Text = .{},
         played: Text = .{},
         file: Text = .{},
+        /// The file's own values, of a run whose values were changed in the window.
+        file_values: Text = .{},
         end: Text = .{},
         end_sample: i64 = 0,
         sweeps_begun: u32 = 0,
@@ -979,6 +981,8 @@ pub const ProtocolRuns = struct {
             run.played.set(text);
         } else if (std.mem.eql(u8, word, "file")) {
             run.file.set(text);
+        } else if (std.mem.eql(u8, word, "file_values")) {
+            run.file_values.set(text);
         } else if (std.mem.eql(u8, word, "sweep")) {
             run.sweeps_begun += 1;
         } else if (std.mem.eql(u8, word, "completed") or std.mem.eql(u8, word, "stopped")) {
@@ -995,8 +999,9 @@ pub const ProtocolRuns = struct {
             \\# protocol as its file had it (mV at the cell, ms), its times in samples, the first
             \\# sample of its first sweep (sweep k, from 0, begins at start_sample + k *
             \\# interval_samples, and its step pre_samples after that), the file it was read from and
-            \\# that file's SHA-256. events.tsv has the same in its `protocol` lines, and a line for
-            \\# every sweep.
+            \\# that file's SHA-256. edited = "yes": the values were changed in the window before the
+            \\# run, the ones here are those played, and the file's own are the file_... ones.
+            \\# events.tsv has the same in its `protocol` lines, and a line for every sweep.
             \\
         , .{self.total});
         for (self.runs[0..self.n]) |*run| {
@@ -1004,11 +1009,18 @@ pub const ProtocolRuns = struct {
             for ([_][]const u8{ "run", "name", "kind", "first_mv", "step_mv", "count", "repeats", "pre_ms", "step_ms", "post_ms", "interval_ms" }) |key| try writeValue(w, run.start.get(), key);
             for ([_][]const u8{ "sweeps", "pre_samples", "step_samples", "post_samples", "interval_samples", "command_mv_per_v", "dac_limit_mv", "test_pulse_was", "gap_samples" }) |key| try writeValue(w, run.played.get(), key);
             try writeValue(w, run.file.get(), "sha256");
+            // Whether the values above are the file's, or were changed in the window:
+            // then the file's own follow its path.
+            const path_at = std.mem.indexOf(u8, run.file.get(), " path=") orelse run.file.len;
+            try writeValue(w, run.file.get()[0..path_at], "edited");
             // The path is the rest of its line: it may hold spaces.
             if (std.mem.indexOf(u8, run.file.get(), " path=")) |at| {
                 try w.writeAll("file = ");
                 try tomlStr(w, run.file.get()[at + 6 ..]);
                 try w.writeAll("\n");
+            }
+            for ([_][]const u8{ "first_mv", "step_mv", "count", "repeats", "pre_ms", "step_ms", "post_ms", "interval_ms" }) |key| {
+                if (protocol.value(run.file_values.get(), key)) |v| try w.print("file_{s} = {s}\n", .{ key, v });
             }
             try w.print("sweeps_begun = {d}\nended = ", .{run.sweeps_begun});
             if (run.end.len > 0) {
@@ -1027,7 +1039,7 @@ pub const ProtocolRuns = struct {
     fn writeValue(w: *Io.Writer, text: []const u8, key: []const u8) !void {
         const v = protocol.value(text, key) orelse return;
         try w.print("{s} = ", .{key});
-        const text_key = for ([_][]const u8{ "name", "kind", "sha256", "test_pulse_was" }) |k| {
+        const text_key = for ([_][]const u8{ "name", "kind", "sha256", "test_pulse_was", "edited" }) |k| {
             if (std.mem.eql(u8, k, key)) break true;
         } else false;
         if (!text_key and std.fmt.parseFloat(f64, v) != error.InvalidCharacter) try w.writeAll(v) else try tomlStr(w, v);
@@ -1183,7 +1195,8 @@ test "the protocols run in a recording, from their events.tsv lines, as tables o
     runs.note(100, "test_pulse", "off");
     runs.note(2433, "protocol", "start run=2 name=\"IV steps\" kind=steps first_mv=-10 step_mv=2 count=11 repeats=1 pre_ms=20 step_ms=100 post_ms=80 interval_ms=500");
     runs.note(2433, "protocol", "as_played run=2 sweeps=11 pre_samples=400 step_samples=2000 post_samples=1600 interval_samples=10000 command_mv_per_v=20 dac_limit_mv=500 test_pulse_was=on");
-    runs.note(2433, "protocol", "file run=2 sha256=43b4 path=/home/some one/dimna-protocols/iv steps.toml");
+    runs.note(2433, "protocol", "file run=2 sha256=43b4 edited=yes path=/home/some one/dimna-protocols/iv steps.toml");
+    runs.note(2433, "protocol", "file_values run=2 first_mv=-20 step_mv=2 count=11 repeats=1 pre_ms=20 step_ms=50 post_ms=80 interval_ms=500");
     for (0..4) |k| runs.note(@intCast(2433 + k * 10_000), "protocol", "sweep run=2 sweep=1 of=11 level_mv=-10 dac_mv=-499.878 step_sample=2833");
     runs.note(34_000, "protocol", "stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3 about_sample=34271");
     runs.note(50_000, "protocol", "start run=3 name=\"1\" kind=steps first_mv=1");
@@ -1192,7 +1205,7 @@ test "the protocols run in a recording, from their events.tsv lines, as tables o
     for ([_][]const u8{
         "during the recording (2)",
         "[[ced1401.protocol_run]]\nstart_sample = 2433\nrun = 2\nname = \"IV steps\"\nkind = \"steps\"\nfirst_mv = -10\nstep_mv = 2\ncount = 11\n",
-        "interval_samples = 10000\ncommand_mv_per_v = 20\ndac_limit_mv = 500\ntest_pulse_was = \"on\"\nsha256 = \"43b4\"\nfile = \"/home/some one/dimna-protocols/iv steps.toml\"\nsweeps_begun = 4\nended = \"stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3\"\nend_sample = 34271\n",
+        "interval_samples = 10000\ncommand_mv_per_v = 20\ndac_limit_mv = 500\ntest_pulse_was = \"on\"\nsha256 = \"43b4\"\nedited = \"yes\"\nfile = \"/home/some one/dimna-protocols/iv steps.toml\"\nfile_first_mv = -20\nfile_step_mv = 2\nfile_count = 11\nfile_repeats = 1\nfile_pre_ms = 20\nfile_step_ms = 50\nfile_post_ms = 80\nfile_interval_ms = 500\nsweeps_begun = 4\nended = \"stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3\"\nend_sample = 34271\n",
         // A name that reads as a number is a text all the same; a run not over is said.
         "start_sample = 50000\nrun = 3\nname = \"1\"\nkind = \"steps\"\nfirst_mv = 1\nsweeps_begun = 0\nended = \"not in this recording\"\n",
     }) |want| {
