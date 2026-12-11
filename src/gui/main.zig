@@ -576,9 +576,30 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     var tile_view = dimna.tile_view.TileView.read(args.views_doc);
     tiles_shared.initial_view = tile_view;
     var tile_report_seen: u32 = 0;
+    // The amplifier (multiclamp_poll.zig): read on a thread of its own from now until
+    // dimna ends, if the config has a [multiclamp] table. Nothing is ever sent to it
+    // but questions. `DIMNA_TEST_MULTICLAMP=fake` reads an imitated one.
+    var amp_fake: ?dimna.multiclamp_fake.FakeAmp = if (init.environ_map.get("DIMNA_TEST_MULTICLAMP")) |v| dimna.multiclamp_fake.FakeAmp.fromEnv(v) else null;
+    var amp_poller: ?dimna.multiclamp_poll.Poller = if (args.multiclamp) |cfg| .init(cfg) else null;
+    defer if (amp_poller) |*p| p.stop();
+    var amp_snap: dimna.multiclamp_poll.Snapshot = .{};
+    var amp_seen: u32 = 0;
+    var amp_warned: dimna.multiclamp_poll.WarnOnce = .{};
+    const amp_expect: dimna.multiclamp_poll.Expect = if (args.multiclamp) |*cfg| .from(cfg, &args.ced) else .{};
+    if (amp_poller) |*p| {
+        if (amp_fake) |*f| {
+            p.opener = f.opener();
+            log.info("the amplifier is an imitated one (DIMNA_TEST_MULTICLAMP)", .{});
+        }
+        p.start() catch |e| {
+            log.err("the amplifier's reader could not be started: {t}; dimna runs without the amplifier", .{e});
+            amp_poller = null;
+        };
+    }
     var pl: Pipeline = .{
         .gpa = gpa,
         .io = io,
+        .amp_events = if (amp_poller) |*p| &p.changes else null,
         .source = source,
         .args = args,
         .env = env,
@@ -846,6 +867,12 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // F12 stops all stimulation, whatever else is going on: before the notes, which
         // take every key while one is typed.
         if (display.patch) |pt| pt.takeStopKey(&input);
+        // The amplifier as last read: for the patch display, and the log where the
+        // config's scales are not its.
+        if (amp_poller) |*p| {
+            if (p.read(&amp_snap, &amp_seen)) amp_warned.check(&amp_expect, &amp_snap);
+            if (display.patch) |pt| pt.setAmplifier(&amp_snap, &amp_expect);
+        }
         if (display.patch) |pt| pt.clock_ms = @intCast(@divTrunc(nowNs(), std.time.ns_per_ms));
         // A protocol's value being typed takes every other key, as a note does.
         if (display.patch) |pt| pt.takeEntryKeys(&input);
@@ -916,7 +943,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                         // Review of an earlier recording ends where a new one begins.
                         review.active = false;
                         alarms.seen.gaps = 0;
-                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes), &acq.events, nowNs())) alarms.recording_failed = true;
+                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null), &acq.events, nowNs())) alarms.recording_failed = true;
                     } else if (!on) recording.requestStop();
                 },
                 .note_preset => |n| notes.stampPreset(n, note_stamp, recording.sessionPath()),
@@ -1164,7 +1191,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                     const prev = prev_buf[0..resume_at.continues.path.len];
                     @memcpy(prev, resume_at.continues.path);
                     var text_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-                    var info = recordInfo(layout, source, &display.set, &args.probes);
+                    var info = recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null);
                     info.continue_in = std.fs.path.dirname(prev) orelse prev;
                     info.continues = .{ .path = prev, .end_sample = resume_at.continues.end_sample, .last_wall_ns = resume_at.continues.last_wall_ns };
                     info.start_text = std.fmt.bufPrint(&text_buf, "after a read error ({t}); continues {s}", .{ reopen.read_error.?, prev }) catch "after a read error";
@@ -1383,8 +1410,10 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
 }
 
 /// What a recording of the source as it is now says about itself (meta.toml).
-fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes) dimna.record.Info {
+fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes, amp: ?*const dimna.multiclamp_poll.Snapshot) dimna.record.Info {
     return .{
+        // The amplifier as it was last read (this turn): with a [multiclamp] table.
+        .multiclamp = if (amp) |a| a.* else null,
         .probes = probes.*,
         .layout = layout.*,
         .settings = source.settings(),

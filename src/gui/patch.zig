@@ -42,6 +42,12 @@
 //! How many pulses are overlaid (the third stepper; , and . with the others' focus) changes
 //! what is drawn and nothing else: no output, and no number.
 //!
+//! The Amplifier section, under the Cell: the MultiClamp 700B as it was last read
+//! (multiclamp_poll.zig), when the config has a `[multiclamp]` table. It shows and
+//! changes nothing: there is no button or key in it but its heading, which folds it to
+//! one line. Where the config's scales are not the amplifier's, it says so in a line
+//! that stays when it is folded; nothing is rescaled.
+//!
 //! This file draws and keeps state; it sends nothing. What it wants done is taken from it
 //! each turn by main.zig: `takeRequest` (to the acquisition thread, which alone talks to
 //! the 1401), `takeNote` and `takeNoteOpen` (to the notes), and `takeEdit` (Record and
@@ -62,6 +68,8 @@ const alarmBarHeight = @import("display.zig").alarmBarHeight;
 const Input = @import("window.zig").Input;
 const testpulse = dimna.testpulse;
 const protocol = dimna.protocol;
+const mc = dimna.multiclamp;
+const mc_poll = dimna.multiclamp_poll;
 const Colour = font.Colour;
 const log = std.log.scoped(.patch);
 
@@ -185,6 +193,7 @@ pub const help_keys = [_][2][]const u8{
     .{ "`", "stamp the first draft note" },
     .{ "1 - 9", "stamp a preset note (the digits above the letters)" },
     .{ "", "(Record has no key: the button in the second row, or the control window's)" },
+    .{ "", "(the Amplifier section only shows what the MultiClamp is set to: dimna reads it and sets nothing; its heading folds it)" },
     .{ "?", "these keys" },
     .{ "Ctrl+Q or Esc", "quit (while recording: asks first)" },
 };
@@ -197,12 +206,15 @@ pub const Box = [4]f32;
 pub const Fold = enum { auto, open, closed };
 
 /// What the column gives up, in this order, when it is longer than the window: the
+/// amplifier's settings (its one line stays), the
 /// reminders of keys beside its buttons (the key summary has them), the times before
 /// and after the step among the protocol's values (the file's are played), the plot of
 /// the family (its slope stays), then the section the screen shown needs least (the
 /// Cell's numbers and pulse controls under the sweeps, the protocol's values under the
 /// test pulse), then the other. A section opened or closed by its heading stays so.
-const ColumnPart = enum { hints, prepost, plot, cell, values };
+const ColumnPart = enum { amp, hints, prepost, amp_line, plot, cell, values, long_warnings };
+/// The most `auto_level` can be: everything that gives way has.
+const auto_levels = 8;
 const field_count = std.enums.values(protocol.Field).len;
 
 /// A protocol's values as changed in the window: the file they belong to, the values,
@@ -414,6 +426,14 @@ pub const Patch = struct {
     cell_fold: Fold = .auto,
     values_fold: Fold = .auto,
     iv_fold: Fold = .auto,
+    amp_fold: Fold = .auto,
+    /// The amplifier as it was last read, and what the config says of its signals
+    /// (`setAmplifier`, every turn). `link` .off: the config has no [multiclamp] table.
+    amp: mc_poll.Snapshot = .{},
+    amp_expect: mc_poll.Expect = .{},
+    /// The amplifier's settings were drawn in the last frame, and where its heading was.
+    amp_shown: bool = false,
+    amp_heading_box: Box = @splat(0),
     /// What the last frame showed of them, and where their headings and the values'
     /// buttons were (minus, plus; nothing when not drawn).
     cell_shown: bool = true,
@@ -487,11 +507,25 @@ pub const Patch = struct {
         self.num_instruments += 1;
     }
 
+    /// The amplifier as main.zig last read it from the poller, and what the config
+    /// expects of it. Kept by value: shown until the next.
+    pub fn setAmplifier(self: *Patch, snap: *const mc_poll.Snapshot, expect: *const mc_poll.Expect) void {
+        self.amp = snap.*;
+        self.amp_expect = expect.*;
+    }
+
     /// The top row's instruments, " · " between them: as many, from the first, as are
-    /// no wider than `room` in `face` (the first always).
+    /// no wider than `room` in `face` (the first always). The amplifier is among them
+    /// while it answers, and only then.
     fn instrumentText(self: *const Patch, buf: []u8, face: *const font.Font, room: f32) []const u8 {
         var w: std.Io.Writer = .fixed(buf);
         w.writeAll(self.nameOf(2)) catch {};
+        if (self.amp.answering()) {
+            var name: [48]u8 = undefined;
+            const before = w.buffered().len;
+            w.print("{s}{s}", .{ instrument_separator, self.amp.instrument(&name) }) catch {};
+            if (face.width(w.buffered()) > room) w.end = before;
+        }
         for (self.instrument_buf[0..self.num_instruments], self.instrument_len[0..self.num_instruments]) |*name, len| {
             const before = w.buffered().len;
             w.print("{s}{s}", .{ instrument_separator, name[0..len] }) catch {};
@@ -544,11 +578,16 @@ pub const Patch = struct {
     fn autoShown(self: *const Patch, part: ColumnPart) bool {
         const steps = self.view == .steps;
         const at: u8 = switch (part) {
-            .hints => 1,
-            .prepost => 2,
-            .plot => 3,
-            .cell => if (steps) 4 else 5,
-            .values => if (steps) 5 else 4,
+            .amp => 1,
+            .hints => 2,
+            .prepost => 3,
+            // The line that only says there is no amplifier.
+            .amp_line => 4,
+            .plot => 5,
+            .cell => if (steps) 6 else 7,
+            .values => if (steps) 7 else 6,
+            // Last, the amplifier's warnings are said in a line each instead of in full.
+            .long_warnings => 8,
         };
         return self.auto_level < at;
     }
@@ -738,6 +777,17 @@ pub const Patch = struct {
             msg.set("refused: every {d} ms is too short for these times. {d} ms or more", .{ w.interval_ms, least_interval });
         }
         return true;
+    }
+
+    /// With a protocol of voltage steps chosen while the amplifier reports current
+    /// clamp or I=0: the line that says so. Null otherwise, and when the amplifier is
+    /// not answering (its mode is then not known).
+    pub fn ampModeWarning(self: *const Patch, buf: []u8) ?[]const u8 {
+        const entry = self.chosenEntry() orelse return null;
+        if (!entry.usable or !self.amp.answering() or self.amp.state.mode == .vc) return null;
+        const w = self.workingProtocol() orelse return null;
+        if (w.kind != .steps) return null;
+        return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}): this protocol's steps are in mV, for voltage clamp. Run is not held back.", .{ self.amp.state.mode.words(), self.amp.state.mode.name() }) catch null;
     }
 
     /// Run would be carried out now.
@@ -2296,6 +2346,12 @@ pub const Patch = struct {
         }
         if (lib.more) ui.text(std.fmt.bufPrint(&text, "(only the first {d} files are listed)", .{lib.n}) catch "", theme.text_dim);
         ui.newline();
+        // Steps in mV, and the amplifier says it is not in voltage clamp: said, and
+        // Run is left as it is (a warning, for now).
+        if (self.ampModeWarning(&text)) |line| {
+            ui.text(if (self.autoShown(.long_warnings)) line else "amplifier not in voltage clamp; steps are in mV", theme.text_warn);
+            ui.newline();
+        }
 
         const running = self.protocolRunning();
         var refusal: protocol.Message = .{};
@@ -2648,7 +2704,7 @@ pub const Patch = struct {
         while (true) {
             self.drawCellPass(batch, x0, y0, right, line_h, notes, false);
             batch.len = first;
-            if (self.column_end <= self.frame_h - 2 or self.auto_level == 5) break;
+            if (self.column_end <= self.frame_h - 2 or self.auto_level == auto_levels) break;
             self.auto_level += 1;
         }
         self.drawCellPass(batch, x0, y0, right, line_h, notes, true);
@@ -2701,6 +2757,7 @@ pub const Patch = struct {
             else
                 "test pulse off: DAC 0 is at 0 V", if (self.on) theme.text_dim else theme.text_warn);
             ui.newline();
+            self.drawAmplifier(&ui, batch, x0, right, line_h);
             self.drawProtocol(&ui, batch, x0, right, line_h);
             self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
             return;
@@ -2772,8 +2829,133 @@ pub const Patch = struct {
             ui.text("Stopped (F12). On or Run starts sampling again: a gap.", theme.text_warn);
             ui.newline();
         }
+        self.drawAmplifier(&ui, batch, x0, right, line_h);
         self.drawProtocol(&ui, batch, x0, right, line_h);
         self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
+    }
+
+    /// The Amplifier section: its heading and one line that says how things stand (the
+    /// settings in short, "no amplifier", or since when it does not answer), the lines
+    /// where the config's scales are not the amplifier's, and, open, every setting read
+    /// and the meters. Nothing in it but the heading takes a press.
+    fn drawAmplifier(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32) void {
+        var text: [400]u8 = undefined;
+        const a = &self.amp;
+        const before_rule = batch.len;
+        batch.rect(x0 + 12, ui.y, right - x0 - 24, 1, theme.rule);
+        ui.y += 10;
+        ui.x = ui.left;
+        ui.indent = 0;
+        // There is something to open once its settings have been read (also while it
+        // does not answer: they are shown as they were).
+        const can_open = a.has_state and (a.link == .answering or a.link == .lost);
+        if (!can_open) {
+            // Nothing to open: one plain line, as low as a line can be.
+            self.amp_shown = false;
+            self.amp_heading_box = @splat(0);
+            // With no amplifier the line says nothing that is needed: it goes before
+            // anything of the Protocol does. Not answering, it stays.
+            if (a.link != .lost and !self.autoShown(.amp_line)) {
+                ui.y -= 10;
+                batch.len = before_rule;
+                return;
+            }
+            ui.y -= 6;
+            _ = ui.textAt(ui.left, ui.y, "Amplifier", theme.text_dim);
+            var none: [200]u8 = undefined;
+            _ = ui.textAt(ui.left + @round(batch.font.width("Amplifier")) + 14, ui.y, a.statusLine(&none, .screen), if (a.link == .lost) theme.text_warn else theme.text_dim);
+            ui.y += line_h + 4;
+            ui.x = ui.left;
+            return;
+        }
+        self.amp_shown = can_open and self.foldShown(self.amp_fold, .amp);
+        self.amp_heading_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} Amplifier")) + 18, line_h + 8 };
+        if (ui.heading("Amplifier", self.amp_shown) and can_open) self.amp_fold = if (self.amp_shown) .closed else .open;
+        ui.indent = self.amp_heading_box[2] + 6;
+        ui.text(a.statusLine(&text, .screen), switch (a.link) {
+            .off, .absent => theme.text_dim,
+            .lost => theme.text_warn,
+            .answering => theme.text_bright,
+        });
+        ui.newline();
+        ui.indent = 0;
+        // The config against the amplifier: said whether the section is open or not.
+        var warn_bufs: [2][320]u8 = undefined;
+        const warnings = self.amp_expect.warnings(a, &warn_bufs);
+        if (self.autoShown(.long_warnings)) {
+            for (warnings) |line| if (line) |l| {
+                ui.text(l, theme.text_warn);
+                ui.newline();
+            };
+        } else if (warnings[0] != null) {
+            // No room for them in full (a low window): that they differ, in one line.
+            ui.text("config, amplifier scales differ: see log", theme.text_warn);
+            ui.newline();
+        }
+        if (!self.amp_shown) return;
+
+        const s = &a.state;
+        const dot = " \u{B7} ";
+        var v: [5][64]u8 = undefined;
+        const label_w = @round(batch.font.width("secondary")) + 14;
+        const colour = if (a.link == .answering) theme.text_bright else theme.text_dim;
+        const Row = struct {
+            ui: *ui_mod.Ui,
+            label_w: f32,
+            line_h: f32,
+            colour: Colour,
+            fn put(r: @This(), label: []const u8, value: []const u8) void {
+                r.ui.x = r.ui.left;
+                _ = r.ui.textAt(r.ui.x, r.ui.y + 4, label, theme.text_dim);
+                r.ui.x = r.ui.left + r.label_w;
+                r.ui.indent = r.label_w;
+                r.ui.text(value, r.colour);
+                r.ui.x = r.ui.left;
+                r.ui.y += r.line_h + 6;
+            }
+        };
+        const row: Row = .{ .ui = ui, .label_w = label_w, .line_h = line_h, .colour = colour };
+        const val = struct {
+            fn f(buf: *[64]u8, st: *const mc.State, field: mc.Field) []const u8 {
+                return mc.valueText(buf, st, field, .screen);
+            }
+        }.f;
+        if (a.link == .lost) row.put("", "as last read:");
+        row.put("mode", std.fmt.bufPrint(&text, "{s}   {s}", .{ s.mode.name(), s.mode.words() }) catch "");
+        // In voltage clamp the holding and the pipette offset are one DAC: one number.
+        row.put("holding", if (s.mode == .vc)
+            std.fmt.bufPrint(&text, "{s}   (with pipette offset)", .{val(&v[0], s, .holding)}) catch ""
+        else
+            val(&v[0], s, .holding));
+        row.put("Rf", val(&v[0], s, .feedback_resistor));
+        {
+            var w: std.Io.Writer = .fixed(&text);
+            w.print("{s}{s}gain {s}", .{ val(&v[0], s, .primary_signal), dot, val(&v[1], s, .primary_gain) }) catch {};
+            if (s.primaryScale()) |k| w.print("{s}{d} {t}/V", .{ dot, @round(k.per_volt * 1000) / 1000, k.units }) catch {};
+            row.put("primary", w.buffered());
+        }
+        row.put("filter", std.fmt.bufPrint(&text, "{s} {s}{s}{s}", .{ val(&v[0], s, .primary_filter_type), val(&v[1], s, .primary_filter), dot, val(&v[2], s, .primary_ac_coupling) }) catch "");
+        row.put("secondary", std.fmt.bufPrint(&text, "gain {s}{s}lowpass {s}", .{ val(&v[0], s, .secondary_gain), dot, val(&v[1], s, .secondary_lowpass) }) catch "");
+        row.put("command", val(&v[0], s, .command_sensitivity));
+        if (s.mode == .vc) {
+            row.put("whole cell", std.fmt.bufPrint(&text, "{s}{s}{s}{s}{s}", .{ val(&v[0], s, .whole_cell), dot, val(&v[1], s, .whole_cell_cm), dot, val(&v[2], s, .whole_cell_rs) }) catch "");
+            row.put("Rs comp", std.fmt.bufPrint(&text, "{s}{s}corr {s}{s}pred {s}", .{ val(&v[0], s, .rs_bandwidth), dot, val(&v[1], s, .rs_correction), dot, val(&v[2], s, .rs_prediction) }) catch "");
+            row.put("Cp fast", std.fmt.bufPrint(&text, "{s}{s}{s}", .{ val(&v[0], s, .cp_fast), dot, val(&v[1], s, .cp_fast_tau) }) catch "");
+            row.put("Cp slow", std.fmt.bufPrint(&text, "{s}{s}{s}{s}", .{ val(&v[0], s, .cp_slow), dot, val(&v[1], s, .cp_slow_tau), if (s.code(.cp_slow_tau_x20) == 1) " x 20" else "" }) catch "");
+            row.put("leak sub", std.fmt.bufPrint(&text, "{s}{s}{s}", .{ val(&v[0], s, .leak_subtraction), dot, val(&v[1], s, .leak_resistance) }) catch "");
+        } else {
+            row.put("bridge", std.fmt.bufPrint(&text, "{s}{s}{s}", .{ val(&v[0], s, .bridge_balance), dot, val(&v[1], s, .bridge_resistance) }) catch "");
+            row.put("Cp neut", val(&v[0], s, .cp_neutralization));
+            row.put("offset", val(&v[0], s, .ic_pipette_offset));
+        }
+        row.put("meters", if (a.link == .answering and a.meters.valid)
+            std.fmt.bufPrint(&text, "Vm {d:.1} mV     Im {d:.1} pA", .{ unsigned0(a.meters.v_mv, 0.05), unsigned0(a.meters.i_pa, 0.05) }) catch ""
+        else
+            "\u{2013}");
+        const dim: Row = .{ .ui = ui, .label_w = 0, .line_h = line_h, .colour = theme.text_dim };
+        dim.put("", std.fmt.bufPrint(&text, "s/n {s}{s}firmware {s}{s}read only", .{ a.ident.serialNumber(), dot, a.ident.firmwareVersion(), dot }) catch "");
+        ui.indent = 0;
+        ui.y += 4;
     }
 
     fn drawColumnNotes(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
@@ -6073,6 +6255,300 @@ test "frames of the zoom box, written out when DIMNA_PATCH_BOX_OUT names a file:
     try keyFrame(&z, .{ .char = 'u' }, false);
     try keyFrame(&z, .{ .char = 'u' }, false);
     try stepsFrameAt(&out.writer, &z.rig, "4-back-twice", .{ 400, 400 });
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
+}
+
+/// The imitated amplifier read by a poller on a clock of the test's: `step` reads it
+/// once more and gives the patch display what was read, as main.zig does every turn.
+const AmpRig = struct {
+    fake: dimna.multiclamp_fake.FakeAmp = .{},
+    clock: dimna.ced1401_fake.ManualClock = .{},
+    poller: mc_poll.Poller = undefined,
+    /// As the tests' config: Im1 at 2000 pA/V, the command at 20 mV/V.
+    expect: mc_poll.Expect = .{ .primary = .{ .units = .pA, .per_volt = 2000 }, .command_mv_per_v = 20 },
+
+    fn init(self: *AmpRig) void {
+        self.fake.clock = self.clock.clock();
+        self.poller = .init(.{});
+        self.poller.opener = self.fake.opener();
+        self.poller.clock = self.clock.clock();
+        self.poller.wall = struct {
+            fn f(out: *[8]u8) void {
+                out.* = "14:16:08".*;
+            }
+        }.f;
+        @memcpy(self.expect.name_buf[0..3], "Im1");
+        self.expect.name_len = 3;
+    }
+
+    fn step(self: *AmpRig, p: *Patch) void {
+        self.clock.now_ns += self.poller.step();
+        var snap: mc_poll.Snapshot = .{};
+        var seen: u32 = 0;
+        _ = self.poller.read(&snap, &seen);
+        p.setAmplifier(&snap, &self.expect);
+    }
+};
+
+test "the Amplifier section: no amplifier is one line; answering, a line of its settings, the amplifier in the first row, and open every setting read and the meters; nothing in it but its heading takes a press" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setView(.sealing);
+    // No [multiclamp] table, and a table with no amplifier found: one line, nothing to open.
+    var text = try z.rig.draw();
+    try TestRig.expectSays(text, "Amplifier");
+    try TestRig.expectSays(text, "no amplifier");
+    try testing.expect(std.mem.indexOf(u8, text, "700B") == null);
+    try testing.expectEqual(0, p.amp_heading_box[2]);
+    testing.allocator.free(text);
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.fake.present = false;
+    amp.step(p);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "no amplifier");
+    try testing.expect(std.mem.indexOf(u8, text, "700B") == null and !p.amp_shown);
+    testing.allocator.free(text);
+
+    // Found: the summary beside the heading, and the amplifier among the instruments.
+    amp.fake.present = true;
+    while (!p.amp.answering()) amp.step(p);
+    p.amp_fold = .closed;
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "VC \u{B7} 500 M? \u{B7} gain 1 \u{B7} 10 kHz \u{B7} hold 0 mV");
+    try TestRig.expectSays(text, "simulated CED Power1401 20 kHz \u{B7} MultiClamp 700B ch 1");
+    try testing.expect(std.mem.indexOf(u8, text, "Rs comp") == null and std.mem.indexOf(u8, text, "config says") == null);
+    testing.allocator.free(text);
+
+    // Its heading opens it: every setting read, in the words of PROTOCOL.md's scales.
+    try z.rig.press(&p.amp_heading_box);
+    try testing.expectEqual(Fold.open, p.amp_fold);
+    text = try z.rig.draw();
+    try testing.expect(p.amp_shown);
+    for ([_][]const u8{
+        "VC   voltage clamp",                                      "0 mV   (with pipette offset)",
+        "500 M?",                                                  "Membrane Current \u{B7} gain 1 \u{B7} 2000 pA/V",
+        "Bessel 10 kHz \u{B7} DC",                                 "gain 1 \u{B7} lowpass bypass",
+        "20 mV/V",                                                 "off \u{B7} 32.9 pF \u{B7} 10.01 M?",
+        "1.02 kHz \u{B7} corr code 0 \u{B7} pred code 0",          "0 pF \u{B7} 0.5 \u{B5}s",
+        "0 pF \u{B7} 10 \u{B5}s",                                  "Vm -0.2 mV     Im 1.7 pA",
+        "s/n 00123456 \u{B7} firmware 2.0.00.25 \u{B7} read only", "off \u{B7} 40.95 G?",
+    }) |string| try TestRig.expectSays(text, string);
+    testing.allocator.free(text);
+    // A press anywhere in the open section but on its heading asks for nothing and
+    // changes nothing: there is no control in it.
+    const commands = amp.fake.commands;
+    var y = p.amp_heading_box[1] + p.amp_heading_box[3] + 6;
+    while (y < p.amp_heading_box[1] + 250) : (y += 9) {
+        var x: f32 = p.amp_heading_box[0];
+        while (x < 1380) : (x += 37) {
+            if (y >= p.column_end) break;
+            var in: Input = .{};
+            in.clicks = 1;
+            const fold = p.amp_fold;
+            const proto_y = p.values_box[1];
+            if (proto_y > 0 and y >= proto_y - 30) break;
+            p.input(&in, x, y);
+            try z.frame();
+            try testing.expectEqual(fold, p.amp_fold);
+            try testing.expect(p.takeEdit() == null and p.takeRequest() == null);
+        }
+    }
+    try testing.expectEqual(commands, amp.fake.commands);
+    try testing.expectEqual(0, amp.fake.not_questions);
+
+    // Current clamp: the bridge and the neutralization in the whole cell's place.
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    amp.step(p);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "current clamp");
+    try TestRig.expectSays(text, "Cp neut");
+    try TestRig.expectSays(text, "bridge");
+    try testing.expect(std.mem.indexOf(u8, text, "Rs comp") == null);
+    testing.allocator.free(text);
+
+    // Unplugged: since when, in the section whether open or not; no longer an instrument.
+    amp.fake.present = false;
+    amp.step(p);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "amplifier not answering since 14:16:08");
+    try TestRig.expectSays(text, "as last read:");
+    try testing.expect(std.mem.indexOf(u8, text, "MultiClamp 700B ch 1") == null);
+    testing.allocator.free(text);
+    p.amp_fold = .closed;
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "amplifier not answering since 14:16:08");
+    testing.allocator.free(text);
+}
+
+test "the config against the amplifier: a line where a volt of the current channel or of the command is not what the amplifier is set to, open or folded; none where they agree or the amplifier is silent" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.step(p);
+    var text = try z.rig.draw();
+    try testing.expect(std.mem.indexOf(u8, text, "config says") == null);
+    testing.allocator.free(text);
+    // The gain turned to 10, and the command to 100 mV/V.
+    amp.fake.setInt("<O1P?>", 1);
+    amp.fake.setInt("<I1G?>", 2);
+    amp.step(p);
+    for ([_]Fold{ .closed, .open, .auto }) |fold| {
+        p.amp_fold = fold;
+        for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+            text = try z.rig.drawAt(size[0], size[1]);
+            defer testing.allocator.free(text);
+            // Held open where the column has no room for both, they are said in one line.
+            if (fold == .open) {
+                try testing.expect(TestRig.says(text, "config says 2000 pA/V for Im1") or TestRig.says(text, "config, amplifier scales"));
+                continue;
+            }
+            try TestRig.expectSays(text, "config says 2000 pA/V for Im1");
+            try TestRig.expectSays(text, "config says 20 mV/V of command");
+        }
+    }
+    amp.fake.present = false;
+    amp.step(p);
+    text = try z.rig.draw();
+    try testing.expect(std.mem.indexOf(u8, text, "config says") == null);
+    testing.allocator.free(text);
+}
+
+test "steps in mV chosen while the amplifier reports current clamp: the Protocol section says so, and Run is not held back; in voltage clamp, or with the amplifier silent, nothing is said" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.step(p);
+    var buf: [300]u8 = undefined;
+    try testing.expectEqual(null, p.ampModeWarning(&buf));
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    const text = try z.rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectSays(text, "the amplifier is in current clamp (IC): this protocol's");
+    try testing.expect(p.canRun());
+    amp.fake.setInt("<M1C?>", 2);
+    amp.step(p);
+    try testing.expect(std.mem.indexOf(u8, p.ampModeWarning(&buf).?, "(I=0)") != null);
+    amp.fake.present = false;
+    amp.step(p);
+    try testing.expectEqual(null, p.ampModeWarning(&buf));
+}
+
+test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is under the window's edge, answering, warned of, in current clamp or silent, folded, open or left to itself; its settings give way first and its line stays" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.step(p);
+    for ([_]u8{ 0, 1, 2, 3 }) |state| {
+        if (state == 1) {
+            amp.fake.setInt("<O1P?>", 1);
+            amp.fake.setInt("<I1G?>", 2);
+            amp.step(p);
+        }
+        if (state == 2) {
+            amp.fake.setInt("<M1C?>", 1);
+            amp.step(p);
+            amp.step(p);
+        }
+        if (state == 3) {
+            amp.fake.present = false;
+            amp.step(p);
+        }
+        for ([_]Fold{ .auto, .closed, .open }) |fold| {
+            p.amp_fold = fold;
+            for ([_]Screen{ .steps, .sealing }) |screen| {
+                p.setView(screen);
+                for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+                    const text = try z.rig.drawAt(size[0], size[1]);
+                    defer testing.allocator.free(text);
+                    // Open by hand it is as long as it is: what else can fold has.
+                    if (fold != .open) {
+                        testing.expect(p.column_end <= @as(f32, @floatFromInt(size[1]))) catch |e| {
+                            std.debug.print("state {d}, {t}, {t}, {d} x {d}: the column ends at {d}\n", .{ state, fold, screen, size[0], size[1], p.column_end });
+                            return e;
+                        };
+                        for (0..z.rig.quads) |q| {
+                            for (z.rig.vertices[q * 6 ..][0..6]) |v| try testing.expect(v.pos[1] <= @as(f32, @floatFromInt(size[1])) + 0.5 and v.pos[0] <= @as(f32, @floatFromInt(size[0])) + 0.5);
+                        }
+                    }
+                    try TestRig.expectSays(text, "Amplifier");
+                    try TestRig.expectSays(text, "Protocol");
+                    try TestRig.expectSays(text, "Run");
+                    // (In the narrow column the line wraps beside the heading.)
+                    if (state == 3) {
+                        try testing.expect(TestRig.says(text, "amplifier not answering since 14:16:08") or (TestRig.says(text, "amplifier not") and TestRig.says(text, "14:16:08")));
+                    } else try TestRig.expectSays(text, if (state == 2) "IC \u{B7} 500 M?" else "VC \u{B7} 500 M?");
+                    // Said in full, or where there is no room at all, that they differ.
+                    if (state == 1 or state == 2) try testing.expect(TestRig.says(text, "config says") or TestRig.says(text, "config, amplifier scales"));
+                    if (state == 2 and screen == .steps) try testing.expect(TestRig.says(text, "the amplifier is in current clamp (IC)") or TestRig.says(text, "amplifier not in voltage"));
+                    if (state == 1 and fold != .open) try TestRig.expectSays(text, "config says 2000 pA/V for Im1");
+                }
+            }
+        }
+    }
+}
+
+test "frames of the Amplifier section, written out when DIMNA_PATCH_AMP_OUT names a file: folded, open, no amplifier, a scale that differs, current clamp before a protocol in mV, and not answering" {
+    const path = std.c.getenv("DIMNA_PATCH_AMP_OUT") orelse return;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setView(.sealing);
+    try frameSized(&out.writer, &z.rig, "1-no-amplifier", 1400, 870);
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.step(p);
+    p.amp_fold = .closed;
+    try frameSized(&out.writer, &z.rig, "2-folded", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "2-folded-small", 1000, 700);
+    p.amp_fold = .open;
+    try frameSized(&out.writer, &z.rig, "3-open", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "3-open-small", 1000, 700);
+    p.amp_fold = .auto;
+    try frameSized(&out.writer, &z.rig, "4-auto", 1400, 870);
+    p.setView(.steps);
+    try frameSized(&out.writer, &z.rig, "4-auto-steps", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "4-auto-steps-small", 1000, 700);
+    amp.fake.setInt("<O1P?>", 1);
+    amp.fake.setInt("<I1G?>", 2);
+    amp.step(p);
+    p.setView(.sealing);
+    p.amp_fold = .closed;
+    try frameSized(&out.writer, &z.rig, "5-mismatch-folded", 1400, 870);
+    p.amp_fold = .open;
+    try frameSized(&out.writer, &z.rig, "5-mismatch-open", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "5-mismatch-open-small", 1000, 700);
+    amp.fake.setInt("<O1P?>", 0);
+    amp.fake.setInt("<I1G?>", 1);
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    amp.step(p);
+    try frameSized(&out.writer, &z.rig, "6-current-clamp-open", 1400, 870);
+    p.amp_fold = .auto;
+    p.setView(.steps);
+    try frameSized(&out.writer, &z.rig, "6-current-clamp-steps", 1400, 870);
+    amp.fake.present = false;
+    amp.step(p);
+    p.setView(.sealing);
+    try frameSized(&out.writer, &z.rig, "7-not-answering", 1400, 870);
     const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
     defer file.close(testing.io);
     try file.writeStreamingAll(testing.io, out.written());

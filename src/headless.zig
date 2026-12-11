@@ -4,7 +4,7 @@
 //!                  [--record ROOT] [--live-test] [--driver d3xx|usb] [--usb-block BYTES]
 //!                  [--sim 32,16] [--band LOW,HIGH] [--no-dsp] [--probe A1=each,B1=4]
 //!                  [--source board|ced1401] [--config FILE] [--sim ced[:N]] [--test-pulse]
-//!                  [--protocol FILE|NAME] [--stop-at-sweep K]
+//!                  [--protocol FILE|NAME] [--stop-at-sweep K] [--multiclamp]
 //!
 //! --source ced1401 acquires from a CED 1401 instead of the Open Ephys board: its ADC inputs
 //! as the `[ced1401]` and `[[ced1401.channel]]` tables of --config FILE say (ced_config.zig;
@@ -40,6 +40,15 @@
 //! refuses (a level beyond `dac_limit_mv`), is said and nothing is run: the 1401 is not
 //! even opened. --stop-at-sweep K stops all output (as F12 does) in the middle of sweep
 //! K's step, for testing that. Without --seconds the run lasts as long as the protocol.
+//!
+//! --multiclamp, or a `[multiclamp]` table in --config FILE (multiclamp_config.zig), reads
+//! the MultiClamp 700B amplifier beside the run: who it is and how the channel is set are
+//! printed at the start, with a warning where the config's scales are not the amplifier's;
+//! every setting seen to change is a line here and, when recording, in events.tsv; the
+//! recording's meta.toml has the amplifier as it was at the start. The amplifier is only
+//! read (multiclamp.zig lists every question asked of it). Not there, or gone part way:
+//! said, and the run goes on. `DIMNA_TEST_MULTICLAMP=fake` reads an imitated amplifier
+//! instead (multiclamp_fake.zig), for trying this with none connected.
 //!
 //! --sim runs from simulated headstages (channels each) instead of the board: no hardware is
 //! touched, and the acquisition thread does not ask for real-time priority.
@@ -131,6 +140,8 @@ const Args = struct {
     source_given: bool = false,
     /// `--test-pulse`: the config's test pulse on the 1401's DAC 0 for the whole run.
     test_pulse: bool = false,
+    /// `--multiclamp`: read the amplifier, also with no `[multiclamp]` table (channel 1).
+    multiclamp: bool = false,
     /// `--protocol`: a protocol file's path, or a name looked up in the protocols folder.
     protocol: ?[]const u8 = null,
     /// `--stop-at-sweep`: stop all output in the middle of this sweep's step (from 1).
@@ -173,6 +184,8 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             a.source_given = true;
         } else if (std.mem.eql(u8, arg, "--test-pulse")) {
             a.test_pulse = true;
+        } else if (std.mem.eql(u8, arg, "--multiclamp")) {
+            a.multiclamp = true;
         } else if (std.mem.eql(u8, arg, "--protocol")) {
             a.protocol = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--stop-at-sweep")) {
@@ -316,6 +329,32 @@ pub fn main(init: std.process.Init) !u8 {
     var disk: ?DiskAlarm = null;
     if (args.record_root) |root| disk = DiskAlarm.check(init, args, root, layout) orelse return 2;
 
+    // The amplifier, read on a thread of its own from before the recording is made (its
+    // meta.toml has the amplifier as it is now) until the run is over.
+    const amp_config: ?dimna.multiclamp_config.Config = ampConfig(init, args) catch return 2;
+    var amp_fake: ?dimna.multiclamp_fake.FakeAmp = if (init.environ_map.get("DIMNA_TEST_MULTICLAMP")) |v| dimna.multiclamp_fake.FakeAmp.fromEnv(v) else null;
+    var amp_poller: ?dimna.multiclamp_poll.Poller = if (amp_config) |cfg| .init(cfg) else null;
+    defer if (amp_poller) |*p| p.stop();
+    var amp_watch: AmpWatch = .{};
+    if (amp_poller) |*p| {
+        if (amp_fake) |*f| {
+            p.opener = f.opener();
+            log.info("the amplifier is an imitated one (DIMNA_TEST_MULTICLAMP)", .{});
+        }
+        if (ced) |*c| {
+            var buf: [400]u8 = undefined;
+            if (dimna.multiclamp_poll.primaryMistake(&buf, &amp_config.?, &c.config)) |mistake| {
+                log.err("--config: {s}", .{mistake});
+                return 2;
+            }
+            amp_watch.expect = .from(&amp_config.?, &c.config);
+        }
+        try p.start();
+        _ = p.waitLooked(6000);
+        amp_watch.poller = p;
+        amp_watch.atStart();
+    }
+
     // The board's and its simulator's are `args.settings`'; a 1401's goes with its rate.
     const bs = source.settings().block_samples;
     // The ring absorbs consumer stalls: 30 s when recording (disk), else 2 s.
@@ -326,7 +365,7 @@ pub fn main(init: std.process.Init) !u8 {
     const me = ring.addConsumer().?;
     var rec: ?*dimna.record.Recorder = null;
     if (args.record_root) |root| {
-        rec = createRecorder(gpa, io, &ring, root, layout, source, "", null, args.probes) catch return 1;
+        rec = createRecorder(gpa, io, &ring, root, layout, source, "", null, args.probes, amp_watch.poller) catch return 1;
     }
     var health: dimna.types.Health = .{};
     var acq: dimna.acquisition.Acquisition = .{
@@ -337,6 +376,7 @@ pub fn main(init: std.process.Init) !u8 {
         .scratch = try .init(gpa, nch, bs),
     };
     defer acq.scratch.deinit(gpa);
+    if (amp_poller) |*p| acq.extra_events = &p.changes;
 
     if (@import("builtin").os.tag == .windows) {
         dimna.os.onInterrupt(&onInterrupt);
@@ -363,6 +403,7 @@ pub fn main(init: std.process.Init) !u8 {
         .layout = layout,
         .record_root = args.record_root,
         .reopen = .init(.{}, Io.Clock.awake.now(io).nanoseconds),
+        .amp = if (amp_poller != null) &amp_watch else null,
     };
     try acq.start();
     if (args.protocol != null) {
@@ -377,6 +418,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     if (soak.rec) |r| soak.closeRecording(r, null);
     soak.carry();
+    if (amp_poller) |*p| {
+        // Before the 1401's own lines: no question is on its way when they are printed.
+        p.stop();
+        amp_watch.atEnd();
+    }
     if (ced) |*c| {
         if (c.test_pulse_on) {
             // Stopped already unless the run ended oddly; then where the DAC was left, by
@@ -733,6 +779,80 @@ const ProtocolRun = struct {
 
 var protocol_run: ProtocolRun = .{};
 
+/// The amplifier beside a run: what is said of it at the start, when the config and it
+/// come to disagree, and at the end.
+const AmpWatch = struct {
+    poller: ?*dimna.multiclamp_poll.Poller = null,
+    expect: dimna.multiclamp_poll.Expect = .{},
+    snap: dimna.multiclamp_poll.Snapshot = .{},
+    seen: u32 = 0,
+    /// The warnings said, each once while it holds.
+    warned: dimna.multiclamp_poll.WarnOnce = .{},
+    /// The longest and the last read of all settings, and how many snapshots had one.
+    longest_ms: u32 = 0,
+
+    fn atStart(self: *AmpWatch) void {
+        const p = self.poller.?;
+        _ = p.read(&self.snap, &self.seen);
+        const s = &self.snap;
+        if (!s.answering()) {
+            var buf: [200]u8 = undefined;
+            log.warn("{s}: the run goes on without the amplifier's settings", .{s.statusLine(&buf, .plain)});
+            return;
+        }
+        // Every setting, as it is shown and as the amplifier's code.
+        for (dimna.multiclamp.told_fields) |f| {
+            var v: [64]u8 = undefined;
+            const text = dimna.multiclamp.valueText(&v, &s.state, f, .plain);
+            if (text.len == 0) continue;
+            if (std.mem.startsWith(u8, text, "code ")) {
+                log.info("amplifier ch{d}: {t} = {s} (its scale is not known)", .{ s.channel, f, text });
+            } else log.info("amplifier ch{d}: {t} = {s} (code {d})", .{ s.channel, f, text, s.state.code(f).? });
+        }
+        if (s.state.primaryScale()) |k| log.info("amplifier ch{d}: one volt of the primary output is {d} {t}", .{ s.channel, k.per_volt, k.units });
+        if (s.state.commandScale()) |k| log.info("amplifier ch{d}: one volt at the external command input is {d} {t}", .{ s.channel, k.per_volt, k.units });
+        log.info("amplifier ch{d}: meters {d:.1} mV, {d:.1} pA; all settings read in {d} ms", .{ s.channel, s.meters.v_mv, s.meters.i_pa, s.read_ms });
+        self.warned.check(&self.expect, s);
+    }
+
+    /// Once a second: the newest snapshot, and the warnings if they changed.
+    fn poll(self: *AmpWatch) void {
+        const p = self.poller orelse return;
+        if (!p.read(&self.snap, &self.seen)) return;
+        self.longest_ms = @max(self.longest_ms, self.snap.read_ms);
+        self.warned.check(&self.expect, &self.snap);
+    }
+
+    fn atEnd(self: *AmpWatch) void {
+        const s = &self.snap;
+        var buf: [200]u8 = undefined;
+        std.debug.print("amplifier: {s}; {d} reads of all settings, the last in {d} ms, the longest in {d} ms\n", .{ s.statusLine(&buf, .plain), s.reads, s.read_ms, @max(self.longest_ms, s.read_ms) });
+    }
+};
+
+/// The `[multiclamp]` table of `--config`; with --multiclamp and no table, channel 1.
+/// Null: the amplifier is not read. error.BadArgs has been logged.
+fn ampConfig(init: std.process.Init, args: Args) !?dimna.multiclamp_config.Config {
+    const default: ?dimna.multiclamp_config.Config = if (args.multiclamp) .{} else null;
+    const path = args.config orelse return default;
+    const arena = init.arena.allocator();
+    const text = Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(1 << 20)) catch |e| {
+        log.err("--config: {s} could not be read: {t}", .{ path, e });
+        return error.BadArgs;
+    };
+    const doc = dimna.toml.parse(arena, text, null) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        log.err("--config: {s} cannot be read as a config", .{path});
+        return error.BadArgs;
+    };
+    var diag: dimna.multiclamp_config.Diagnostics = .{};
+    const found = dimna.multiclamp_config.read(doc, &diag) catch {
+        log.err("--config: {s}: {s}", .{ path, diag.message() });
+        return error.BadArgs;
+    };
+    return found orelse default;
+}
+
 /// The `[ced1401]` tables of `--config`, or the defaults with no file. error.BadArgs has
 /// been logged.
 fn cedConfig(init: std.process.Init, args: Args) !dimna.ced_config.Config {
@@ -786,6 +906,7 @@ fn createRecorder(
     start_text: []const u8,
     continues: ?dimna.record.Info.Continues,
     probes: dimna.probe.Probes,
+    amp: ?*dimna.multiclamp_poll.Poller,
 ) !*dimna.record.Recorder {
     var info: dimna.record.Info = .{
         .start_text = start_text,
@@ -809,6 +930,13 @@ fn createRecorder(
             info.board_kind = c.boardKind();
             info.ced1401 = c.recordInfo();
         },
+    }
+    // The amplifier as it was last read: now, when the recording is made.
+    if (amp) |p| {
+        var snap: dimna.multiclamp_poll.Snapshot = .{};
+        var seen: u32 = 0;
+        _ = p.read(&snap, &seen);
+        info.multiclamp = snap;
     }
     return dimna.record.Recorder.create(gpa, io, ring, root, info) catch |e| {
         log.err("could not create the recording under '{s}': {t}", .{ root, e });
@@ -1038,6 +1166,8 @@ const Soak = struct {
     acq: *dimna.acquisition.Acquisition,
     rec: ?*dimna.record.Recorder,
     disk: ?*DiskAlarm = null,
+    /// The amplifier, when it is read.
+    amp: ?*AmpWatch = null,
     probes: dimna.probe.Probes = .{},
     cont: Continuity = .{},
     timing: Timing,
@@ -1137,6 +1267,7 @@ const Soak = struct {
 
     /// The once-a-second status lines.
     fn second(self: *Soak) void {
+        if (self.amp) |a| a.poll();
         const health = self.health;
         const t = &self.timing;
         const s = health.samples.load(.monotonic);
@@ -1286,7 +1417,7 @@ const Soak = struct {
             .path = self.last_path_buf[0..self.last_path_len],
             .end_sample = self.last_end_sample,
             .last_wall_ns = self.last_wall_ns,
-        }, self.probes) catch {
+        }, self.probes, if (self.amp) |a| a.poller else null) catch {
             self.rec_ok = false;
             return;
         };

@@ -40,6 +40,9 @@ pub const Pipeline = struct {
     /// The patch display's state (patch.zig), which outlasts a restart; given to every
     /// display `assemble` makes. Null: there is none.
     patch: ?*@import("patch.zig").Patch = null,
+    /// The amplifier's lines for events.tsv (multiclamp_poll.zig), which every
+    /// acquisition `assemble` makes takes and stamps. Null: no amplifier is read.
+    amp_events: ?*dimna.events.EventQueue = null,
 
     // Made by `assemble`; these change when acquisition is restarted.
     layout: dimna.types.Layout = undefined,
@@ -229,6 +232,7 @@ pub const Pipeline = struct {
         self.bs = bs;
         self.ring = ring;
         self.acq = .{ .io = self.io, .source = self.source, .ring = &self.ring, .health = self.health, .scratch = scratch };
+        self.acq.extra_events = self.amp_events;
         self.blk = blk;
         self.reader = dimna.ring.LossyReader.init(&self.ring);
         self.feed = feed;

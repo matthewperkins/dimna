@@ -156,6 +156,25 @@ pub const Expect = struct {
     }
 };
 
+/// Says each of `Expect.warnings`' lines in the log once, when it comes to hold.
+pub const WarnOnce = struct {
+    said: [2][320]u8 = undefined,
+    said_len: [2]usize = @splat(0),
+
+    pub fn check(self: *WarnOnce, expect: *const Expect, snap: *const Snapshot) void {
+        if (!snap.answering()) return;
+        var bufs: [2][320]u8 = undefined;
+        const lines = expect.warnings(snap, &bufs);
+        for (lines, 0..) |line, i| {
+            const text = line orelse "";
+            if (std.mem.eql(u8, text, self.said[i][0..self.said_len[i]])) continue;
+            @memcpy(self.said[i][0..text.len], text);
+            self.said_len[i] = text.len;
+            if (text.len > 0) log.warn("{s}. Nothing is rescaled: what a recording says a volt of a channel is comes from the config", .{text});
+        }
+    }
+};
+
 /// What is wrong with `[multiclamp] primary`, if it names no channel: for a warning.
 pub fn primaryMistake(buf: []u8, amp: *const mc_config.Config, ced: *const ced_config.Config) ?[]const u8 {
     const want = amp.primary();

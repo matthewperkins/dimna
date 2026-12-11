@@ -158,6 +158,12 @@ pub const FakeAmp = struct {
     /// Garbage in place of the next reply.
     garble_next: bool = false,
 
+    /// For a run with no amplifier to hand (`fromEnv`): it goes away this long after it
+    /// was first opened, for this long.
+    vanish_at_ns: ?i128 = null,
+    vanish_for_ns: i128 = 0,
+    first_open_ns: ?i128 = null,
+
     /// Reports waiting to be read, the oldest first.
     pending: [8][report_len]u8 = undefined,
     n_pending: usize = 0,
@@ -255,6 +261,38 @@ pub const FakeAmp = struct {
         return r;
     }
 
+    fn vanished(self: *const FakeAmp) bool {
+        const at = self.vanish_at_ns orelse return false;
+        const t = self.clock.now() - (self.first_open_ns orelse return false);
+        return t >= at and t < at + self.vanish_for_ns;
+    }
+
+    /// The fake a run asks for with DIMNA_TEST_MULTICLAMP (dimna and dimna-headless,
+    /// for trying the amplifier's side with none connected): "fake", and after it,
+    /// colon by colon, what differs from the captures: "gain10" (primary gain 10),
+    /// "cmd100" (command sensitivity 100 mV/V), "ic" (current clamp), "absent" (no
+    /// amplifier), "vanish=AT,FOR" (gone AT seconds after it was found, for FOR
+    /// seconds). Null: `text` does not begin with "fake".
+    pub fn fromEnv(text: []const u8) ?FakeAmp {
+        var it = std.mem.splitScalar(u8, text, ':');
+        if (!std.mem.eql(u8, it.first(), "fake")) return null;
+        var f: FakeAmp = .{};
+        while (it.next()) |opt| {
+            if (std.mem.eql(u8, opt, "gain10")) f.setInt("<O1P?>", 1);
+            if (std.mem.eql(u8, opt, "cmd100")) f.setInt("<I1G?>", 2);
+            if (std.mem.eql(u8, opt, "ic")) f.setInt("<M1C?>", 1);
+            if (std.mem.eql(u8, opt, "absent")) f.present = false;
+            if (std.mem.startsWith(u8, opt, "vanish=")) {
+                var nums = std.mem.splitScalar(u8, opt["vanish=".len..], ',');
+                const at = std.fmt.parseFloat(f64, nums.first()) catch continue;
+                const dur = std.fmt.parseFloat(f64, nums.next() orelse "5") catch 5;
+                f.vanish_at_ns = @intFromFloat(at * 1e9);
+                f.vanish_for_ns = @intFromFloat(dur * 1e9);
+            }
+        }
+        return f;
+    }
+
     pub fn opener(self: *FakeAmp) mc.Opener {
         return .{ .ctx = self, .openFn = open };
     }
@@ -263,8 +301,9 @@ pub const FakeAmp = struct {
         const self: *FakeAmp = @ptrCast(@alignCast(ctx));
         self.lock();
         defer self.unlock();
-        if (!self.present or index > 0) return error.NotFound;
+        if (!self.present or index > 0 or self.vanished()) return error.NotFound;
         if (self.denied) return error.AccessDenied;
+        if (self.first_open_ns == null) self.first_open_ns = self.clock.now();
         self.opens += 1;
         self.open_now = true;
         self.gone = false;
@@ -275,7 +314,7 @@ pub const FakeAmp = struct {
         const self: *FakeAmp = @ptrCast(@alignCast(ctx));
         self.lock();
         defer self.unlock();
-        if (self.gone or !self.present) return error.NoDevice;
+        if (self.gone or !self.present or self.vanished()) return error.NoDevice;
         const cmd = report[0 .. std.mem.indexOfScalar(u8, report, 0) orelse report.len];
         self.last[self.commands % self.last.len] = report.*;
         self.commands += 1;
