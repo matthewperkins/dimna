@@ -270,6 +270,8 @@ pub const top_keys = [_]report_mod.Key{
     .{ .name = "audio_period", .kind = .number },
     .{ .name = "volume_db", .kind = .number, .min = -60, .max = 12 },
     .{ .name = "record_dir", .kind = .string },
+    // The folder of the protocol files (ced_config.zig reads it; protocol.zig).
+    .{ .name = "protocol_dir", .kind = .string },
     .{ .name = "control", .kind = .boolean },
     .{ .name = "source", .kind = .string },
     .{ .name = "mode", .kind = .any },
@@ -316,7 +318,10 @@ pub fn applyConfig(a: *Args, doc: dimna.toml.Document) void {
                 warned_index = e.index;
                 var hint_buf: [300]u8 = undefined;
                 var w: std.Io.Writer = .fixed(&hint_buf);
-                report_mod.suggest(&w, e.table, &table_names, '\'');
+                if (std.mem.eql(u8, e.table, "ced1401.protocol") or std.mem.eql(u8, e.table, "protocol")) {
+                    // Protocols are not part of the config.
+                    w.writeAll(": protocols are files in the protocols folder (" ++ dimna.protocol.default_dir ++ ", or protocol_dir), one protocol a file, not tables of the config") catch {};
+                } else report_mod.suggest(&w, e.table, &table_names, '\'');
                 report.warn("line {d}: there is no table '{s}' (the table above this line){s}" ++ report_mod.then ++ "Everything in it is ignored: none of it is in force", .{ e.line, e.table, w.buffered() });
             }
             continue;

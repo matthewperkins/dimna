@@ -598,13 +598,19 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     // their contents, and pl.fs, pl.nch and pl.bs, change.
     const display = &pl.display;
     // The patch display, for a 1401 with a test pulse (patch.zig).
+    var protocol_status: dimna.protocol.Status = .{};
+    var protocol_status_seen: u32 = 0;
     var patch: ?patch_mod.Patch = null;
     defer if (patch) |*p| p.deinit();
     if (ced) |*c| if (c.test_pulse_on) {
         const tp = &args.ced.test_pulse.?;
         var title_buf: [96]u8 = undefined;
         var rate_buf: [24]u8 = undefined;
+        // The protocols folder: read, never made or written.
+        var protocol_dir_buf: [600]u8 = undefined;
         patch = try patch_mod.Patch.init(gpa, .{
+            .protocol_dir = args.ced.protocolDir(&protocol_dir_buf, env.home) orelse "",
+            .io = io,
             .sample_rate = pl.fs,
             .channels = pl.nch,
             .current_index = c.current_index,
@@ -857,6 +863,16 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         if (display.patch) |pt| {
             if (ced) |*c| pt.applied(c.pulse_changes.load(.acquire), c.pulse_changed_sample.load(.acquire), c.phase_origin.load(.acquire));
             if (pt.takeRequest()) |cmd| pl.acq.submit(.{ .pulse = cmd }) catch |e| log.err("the test pulse could not be changed: {t}", .{e});
+            // A protocol: its run and its stop go the same way; what comes of them is
+            // told by the 1401's source, here and in the recording.
+            if (ced) |*c| {
+                _ = c.protocol_status.read(&protocol_status, &protocol_status_seen);
+                pt.protocolStatus(&protocol_status);
+            }
+            if (pt.takeProtocol()) |cmd| pl.acq.submit(.{ .protocol = cmd }) catch |e| {
+                log.err("the protocol could not be asked for: {t}", .{e});
+                pt.protocolNotAsked();
+            };
             if (pt.takeNote()) |note_text| notes.stamp(note_stamp, note_text, recording.sessionPath());
             // Its second row: the recording as the control window is told of it, and the
             // button that opens a note as / does.

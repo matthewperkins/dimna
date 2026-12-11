@@ -19,6 +19,9 @@
 //!   kp7, kp8, kp9 (the keypad's)
 //!   stage=bath, stage=seal, stage=whole_cell   the patch display's stage buttons
 //!   pulse=on, pulse=off             its test pulse buttons
+//!   protocol=run, protocol=stop     its Protocol section's Run and Stop
+//!   protocol=next                   the next protocol file of the folder
+//!   show=sealing, show=steps        which screen its panels show
 //!   record=on, record=off           its Record and Stop recording buttons
 //!   note=open                       its button that opens a note to be typed
 //!   or keys such as "]]==" (any of [ ] - = r m f t s a n l / ` 1-9 , . ' q, A for
@@ -96,6 +99,14 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             }
         } else if (std.mem.eql(u8, what, "pulse=on") or std.mem.eql(u8, what, "pulse=off")) {
             if (display.patch) |pt| pt.setOn(what[7] == 'n');
+        } else if (std.mem.eql(u8, what, "protocol=run")) {
+            if (display.patch) |pt| pt.runProtocol();
+        } else if (std.mem.eql(u8, what, "protocol=stop")) {
+            if (display.patch) |pt| pt.stopProtocol();
+        } else if (std.mem.eql(u8, what, "protocol=next")) {
+            if (display.patch) |pt| pt.chooseProtocol(1);
+        } else if (std.mem.eql(u8, what, "show=sealing") or std.mem.eql(u8, what, "show=steps")) {
+            if (display.patch) |pt| pt.setView(if (what[5] == 't') .steps else .sealing);
         } else if (std.mem.eql(u8, what, "record=on") or std.mem.eql(u8, what, "record=off")) {
             if (display.patch) |pt| pt.record_ask = what[8] == 'n';
         } else if (std.mem.eql(u8, what, "note=open")) {

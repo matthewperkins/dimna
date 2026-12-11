@@ -450,6 +450,9 @@ pub const Family = struct {
     /// Sweeps of which a sample has come.
     begun: usize = 0,
     stopped_at: ?i64 = null,
+    /// The least and the greatest count of the current kept so far (0, 0 with none).
+    cur_min: i16 = 0,
+    cur_max: i16 = 0,
 
     pub const Options = struct {
         channels: usize,
@@ -503,7 +506,10 @@ pub const Family = struct {
                 if (off > s.filled) s.broken = true;
                 continue;
             }
-            self.cur[k * len + off] = frames[i * self.channels + self.current_index];
+            const c = frames[i * self.channels + self.current_index];
+            self.cur_min = @min(self.cur_min, c);
+            self.cur_max = @max(self.cur_max, c);
+            self.cur[k * len + off] = c;
             self.cmd[k * len + off] = frames[i * self.channels + self.command_index];
             s.filled += 1;
             if (s.filled == self.t.pre + self.t.step and !s.broken) {

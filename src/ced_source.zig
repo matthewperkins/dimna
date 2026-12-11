@@ -791,8 +791,6 @@ pub const CedSource = struct {
             self.pulse_playing = false;
             errdefer self.killAfterFailedWrite();
             try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
-            _ = self.pulse_changes.fetchAdd(1, .release);
-            self.pulse_changed_sample.store(self.sampleNow(), .release);
         }
         // The first sweep begins two guards from now: its step can be written in time
         // however long the time before the step is.

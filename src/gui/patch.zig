@@ -59,6 +59,7 @@ const i18n = @import("i18n.zig");
 const alarmBarHeight = @import("display.zig").alarmBarHeight;
 const Input = @import("window.zig").Input;
 const testpulse = dimna.testpulse;
+const protocol = dimna.protocol;
 const Colour = font.Colour;
 const log = std.log.scoped(.patch);
 
@@ -122,7 +123,17 @@ pub const Options = struct {
     /// For the top row: the instrument that is acquired from, as it was identified, and
     /// its rate ("Power1401 20 kHz"; `fmtRate`). Others are appended by `addInstrument`.
     title: []const u8 = "",
+    /// The protocols folder (`protocol.zig`), with its `~` already replaced; "": none can
+    /// be found. It is read with `io` and never written; without `io` nothing is read.
+    protocol_dir: []const u8 = "",
+    io: ?std.Io = null,
 };
+
+/// What the panels on the left show: the test pulse (sealing), or a protocol's sweeps.
+pub const Screen = enum { sealing, steps };
+
+/// The most sweeps drawn dim under the highlighted one (of more, every so-manyth).
+pub const dim_sweeps_shown = 32;
 
 /// The instruments the top row can name after the first.
 pub const max_instruments = 4;
@@ -141,7 +152,7 @@ pub fn fmtRate(buf: []u8, hz: f64) []const u8 {
 pub const help_title = "Keys of the patch display";
 /// Each key and what it does, as `?` shows them.
 pub const help_keys = [_][2][]const u8{
-    .{ "F12", "stop the test pulse: DAC 0 to 0 V at once (anywhere, also while typing a note)" },
+    .{ "F12", "stop all output, test pulse or protocol: DAC 0 to 0 V at once (anywhere, also while typing a note)" },
     .{ "keypad 7", "bath: the pipette's resistance large, and a note \"in bath ...\"" },
     .{ "keypad 8", "seal: the seal's resistance large, and a note \"on the cell\"" },
     .{ "keypad 9", "whole cell: Ra, Rm, Cm large, and a note \"whole cell Ra ...\"" },
@@ -150,6 +161,8 @@ pub const help_keys = [_][2][]const u8{
     .{ "[  ]", "amplitude down / up 1 mV (+ and -)   } the Cell column (the blue" },
     .{ "-  =", "the step's duration down / up        } bar along its top)" },
     .{ ",  .", "fewer / more pulses drawn under their mean (0 to 16; display only)" },
+    .{ ",  .", "with a protocol's sweeps shown: the sweep before / after is the bright one (pointer anywhere)" },
+    .{ "", "(a protocol is run and stopped by the buttons of the Protocol section: it has no key but F12)" },
     .{ "wheel", "over the current: its scale" },
     .{ "/", "type a note (Enter or \\ saves, Esc drops it, Tab keeps it as a draft)" },
     .{ "`", "stamp the first draft note" },
@@ -274,6 +287,41 @@ pub const Patch = struct {
     /// Each measurement is written to the log (DIMNA_PATCH_LOG).
     log_windows: bool = false,
 
+    // ---- Protocols (protocol.zig) ----
+    io: ?std.Io = null,
+    dir_buf: [600]u8 = undefined,
+    dir_len: usize = 0,
+    /// The protocol files found in the folder, as last read (`rescan`), and the one chosen.
+    library: *protocol.Library,
+    chosen: usize = 0,
+    view: Screen = .sealing,
+    /// The last run as the 1401's source tells of it (`protocolStatus`).
+    proto: protocol.Status = .{},
+    /// For the acquisition thread; taken by main.zig each turn.
+    proto_ask: ?dimna.types.ProtocolCommand = null,
+    /// Run was pressed, and the source has not yet said what came of it.
+    proto_waiting: bool = false,
+    /// Why the last press of Run played nothing (a level beyond the limit, a file with
+    /// a mistake), until another protocol is chosen or one runs.
+    proto_message: protocol.Message = .{},
+    /// The run was begun while nothing was recorded.
+    not_recording: bool = false,
+    /// The test pulse was on when the run was asked for: it is off now.
+    pulse_was_on: bool = false,
+    /// The sweeps of the last run, and the protocol they are of.
+    family: ?protocol.Family = null,
+    family_run: u32 = 0,
+    family_p: protocol.Protocol = .{},
+    /// The sweep drawn bright, once chosen with , and . ; null: the newest.
+    highlight: ?usize = null,
+    steps_zoom: i32 = 0,
+    /// One sweep in pA or mV, for drawing.
+    scratch: []f32 = &.{},
+    run_box: Box = @splat(0),
+    proto_stop_box: Box = @splat(0),
+    reload_box: Box = @splat(0),
+    view_boxes: [2]Box = @splat(@splat(0)),
+
     pub fn init(gpa: std.mem.Allocator, options: Options) !Patch {
         const o = options;
         const period: usize = @intFromFloat(@round(o.period_ms / 1000 * o.sample_rate));
@@ -291,7 +339,17 @@ pub const Patch = struct {
             .sweeps = &.{},
             .mean = &.{},
             .command = &.{},
+            .library = undefined,
+            .io = o.io,
         };
+        self.dir_len = @min(o.protocol_dir.len, self.dir_buf.len);
+        @memcpy(self.dir_buf[0..self.dir_len], o.protocol_dir[0..self.dir_len]);
+        self.o.protocol_dir = "";
+        self.library = try gpa.create(protocol.Library);
+        errdefer gpa.destroy(self.library);
+        self.library.* = .{};
+        self.library.missing = true;
+        self.rescan();
         for ([_][]const u8{ o.current_name, o.command_name, o.title }, &self.name_buf, &self.name_len) |name, *buf, *len| {
             len.* = @min(name.len, buf.len);
             @memcpy(buf[0..len.*], name[0..len.*]);
@@ -339,6 +397,169 @@ pub const Patch = struct {
     pub fn deinit(self: *Patch) void {
         self.meter.deinit(self.gpa);
         self.freeBuffers();
+        self.dropFamily();
+        self.gpa.destroy(self.library);
+    }
+
+    // ---- Protocols ----
+
+    /// The protocols folder; "" when none can be found (no home folder).
+    pub fn protocolDir(self: *const Patch) []const u8 {
+        return self.dir_buf[0..self.dir_len];
+    }
+
+    /// Reads the protocols folder anew (the Protocol section's stepper and its reload).
+    /// The file that was chosen stays chosen if it is still there. Only reads.
+    pub fn rescan(self: *Patch) void {
+        const io = self.io orelse return;
+        var was_buf: [96]u8 = undefined;
+        var was: []const u8 = "";
+        if (self.chosen < self.library.n) {
+            const f = self.library.entries[self.chosen].file();
+            @memcpy(was_buf[0..f.len], f);
+            was = was_buf[0..f.len];
+        }
+        self.library.scan(self.gpa, io, self.protocolDir());
+        self.chosen = for (self.library.slice(), 0..) |*e, i| {
+            if (std.mem.eql(u8, e.file(), was)) break i;
+        } else @min(self.chosen, self.library.n -| 1);
+    }
+
+    /// The next protocol file down or up the list, which is read anew first.
+    pub fn chooseProtocol(self: *Patch, by: i32) void {
+        self.rescan();
+        self.proto_message = .{};
+        const n: i32 = @intCast(self.library.n);
+        if (n == 0) return;
+        self.chosen = @intCast(@mod(@as(i32, @intCast(self.chosen)) + by, n));
+    }
+
+    fn chosenEntry(self: *const Patch) ?*const protocol.Entry {
+        return if (self.chosen < self.library.n) &self.library.entries[self.chosen] else null;
+    }
+
+    /// What a protocol is played on here, as the 1401's source will see it.
+    fn rig(self: *const Patch) protocol.Rig {
+        return .{
+            .sample_rate = self.o.sample_rate,
+            .region_samples = self.o.region_samples,
+            .dac_limit_mv = self.o.dac_limit_mv,
+            .command_mv_per_v = self.o.command_mv_per_v,
+        };
+    }
+
+    pub fn protocolRunning(self: *const Patch) bool {
+        return self.proto_waiting or self.proto.state == .running;
+    }
+
+    /// Run: the chosen protocol is asked of the 1401, unless its file has a mistake or
+    /// this rig cannot play it (a level beyond the limit): then nothing is asked, and
+    /// the Protocol section says why. The test pulse is off from here on, until it is
+    /// switched on again by hand.
+    pub fn runProtocol(self: *Patch) void {
+        if (self.protocolRunning()) return;
+        const e = self.chosenEntry() orelse return;
+        if (!e.usable) {
+            self.proto_message = e.message;
+            return;
+        }
+        var msg: protocol.Message = .{};
+        if (protocol.check(&e.request.p, self.rig(), &msg) == null) {
+            self.proto_message = msg;
+            return;
+        }
+        self.proto_message = .{};
+        self.pulse_was_on = self.on;
+        self.on = false;
+        self.killed = false;
+        self.request = null;
+        self.proto_ask = .{ .run = e.request };
+        self.family_p = e.request.p;
+        self.proto_waiting = true;
+        self.not_recording = self.rec.state != .recording;
+    }
+
+    /// The Protocol section's Stop: the run ends, and the 1401 goes on playing 0 V.
+    pub fn stopProtocol(self: *Patch) void {
+        if (self.protocolRunning()) self.proto_ask = .stop;
+    }
+
+    pub fn takeProtocol(self: *Patch) ?dimna.types.ProtocolCommand {
+        defer self.proto_ask = null;
+        return self.proto_ask;
+    }
+
+    /// The run was asked for and could not even be handed to the acquisition thread.
+    pub fn protocolNotAsked(self: *Patch) void {
+        self.proto_waiting = false;
+        self.proto_message.set("the run could not be asked for: nothing is played", .{});
+    }
+
+    /// What the 1401's source says of its last run. Called every turn.
+    pub fn protocolStatus(self: *Patch, st: *const protocol.Status) void {
+        if (st.run == self.proto.run and st.state == self.proto.state and st.begun == self.proto.begun) return;
+        const new_run = st.run != self.proto.run;
+        self.proto = st.*;
+        if (new_run) self.proto_waiting = false;
+        switch (st.state) {
+            .idle => {},
+            .refused => if (new_run) {
+                self.proto_message = st.message;
+            },
+            .running, .completed, .stopped => {
+                if (self.family_run != st.run) {
+                    self.dropFamily();
+                    self.family_run = st.run;
+                    self.highlight = null;
+                    self.steps_zoom = 0;
+                    self.view = .steps;
+                    self.makeFamily(st) catch |e| self.proto_message.set("the sweeps cannot be shown ({t}); the run goes on", .{e});
+                }
+                if (st.state == .stopped) {
+                    if (self.family) |*f| f.stopAt(st.ended);
+                }
+            },
+        }
+    }
+
+    fn makeFamily(self: *Patch, st: *const protocol.Status) !void {
+        const scratch = try self.gpa.alloc(f32, st.timing.sweep());
+        errdefer self.gpa.free(scratch);
+        self.family = try protocol.Family.init(self.gpa, &self.family_p, st.timing, st.start, .{
+            .channels = self.o.channels,
+            .current_index = self.o.current_index,
+            .command_index = self.o.command_index,
+            .pa_per_count = self.o.pa_per_count,
+            .mv_per_count = self.o.mv_per_count,
+        });
+        self.scratch = scratch;
+    }
+
+    fn dropFamily(self: *Patch) void {
+        if (self.family) |*f| f.deinit();
+        self.family = null;
+        self.gpa.free(self.scratch);
+        self.scratch = &.{};
+    }
+
+    /// The sweep drawn bright: the one chosen, else the newest begun. Null before any.
+    pub fn shownSweep(self: *const Patch) ?usize {
+        const f = &(self.family orelse return null);
+        if (f.begun == 0) return null;
+        return @min(self.highlight orelse f.begun - 1, f.begun - 1);
+    }
+
+    /// The sweep before or after is the bright one (, and . with the sweeps shown). Of
+    /// the display only. At either end nothing changes.
+    pub fn stepHighlight(self: *Patch, by: i32) void {
+        const now = self.shownSweep() orelse return;
+        const last: i32 = @intCast(self.family.?.begun - 1);
+        self.highlight = @intCast(std.math.clamp(@as(i32, @intCast(now)) + by, 0, last));
+    }
+
+    /// The sealing screen, or the sweeps of the last protocol.
+    pub fn setView(self: *Patch, view: Screen) void {
+        self.view = view;
     }
 
     fn makeMeter(self: *const Patch, period: usize) !testpulse.Meter {
@@ -403,6 +624,10 @@ pub const Patch = struct {
 
     pub fn setOn(self: *Patch, on: bool) void {
         self.on = on;
+        // The pulse is looked at on the sealing screen. (Switched on, it ends a protocol
+        // that is running: the 1401's source sees to that, and says so.)
+        if (on) self.view = .sealing;
+        if (on) self.pulse_was_on = false;
         if (on) self.killed = false;
         self.request = if (on) self.wanted() else .{ .on = false };
     }
@@ -500,6 +725,7 @@ pub const Patch = struct {
     /// of the moment (none when there is none).
     pub fn setStage(self: *Patch, stage: Stage) void {
         self.stage = stage;
+        self.view = .sealing;
         var value_buf: [40]u8 = undefined;
         const r = self.result;
         var w: std.Io.Writer = .fixed(&self.note_buf);
@@ -586,6 +812,14 @@ pub const Patch = struct {
             if (k.isNamed(.kp8)) self.setStage(.seal);
             if (k.isNamed(.kp9)) self.setStage(.whole_cell);
         }
+        // With a protocol's sweeps shown , and . choose the bright one, wherever the
+        // pointer is: of the display only, like the stage keys.
+        if (self.view == .steps) {
+            for (in.keys[0..in.num_keys]) |k| {
+                if (k.is(',')) self.stepHighlight(-1);
+                if (k.is('.')) self.stepHighlight(1);
+            }
+        }
         if (!self.cellFocused()) return;
         for (in.keys[0..in.num_keys]) |k| {
             if (k.is('p')) self.setOn(!self.on);
@@ -593,6 +827,7 @@ pub const Patch = struct {
             if (k.is(']')) self.stepAmplitude(1);
             if (k.is('-')) self.stepDuration(-1);
             if (k.is('=')) self.stepDuration(1);
+            if (self.view == .steps) continue;
             if (k.is(',')) self.stepOverlay(-1);
             if (k.is('.')) self.stepOverlay(1);
         }
@@ -620,6 +855,7 @@ pub const Patch = struct {
             self.meter.reset();
         }
         self.next = first + @as(i64, @intCast(n));
+        if (self.family) |*f| _ = f.feed(first, samples[0 .. n * nch]);
         self.meter.feed(samples[0 .. n * nch], self, windowDone);
         var i: usize = 0;
         while (i < n) {
@@ -808,6 +1044,25 @@ pub const Patch = struct {
         const command: Box = .{ 0, bar_h + cur_h, col_x, cmd_h };
         const strip: Box = .{ 0, bar_h + cur_h + cmd_h, col_x, left_h - cur_h - cmd_h };
         self.current_box = current;
+        if (self.view == .steps) {
+            // A protocol's sweeps: the current over the whole height but the command's.
+            const steps_cmd_h = @round(left_h * 0.26);
+            const cur: Box = .{ 0, bar_h, col_x, left_h - steps_cmd_h };
+            const cmd: Box = .{ 0, bar_h + cur[3], col_x, steps_cmd_h };
+            self.current_box = cur;
+            if (self.wheel != 0 and inBox(cur, self.mouse)) {
+                self.steps_zoom = std.math.clamp(self.steps_zoom + @as(i32, if (self.wheel < 0) -1 else 1), -18, 18);
+            }
+            self.drawSteps(batch, cur, cmd, line_h);
+            batch.rect(0, cmd[1], col_x, 1, divider);
+            batch.rect(col_x, bar_h, 1, h - bar_h, divider);
+            self.cell_box = .{ col_x + 1, bar_h, w - col_x - 1, h - bar_h };
+            if (self.cellFocused()) batch.rect(col_x + 1, bar_h, w - col_x - 1, 3, colourOf(theme.target_bar));
+            self.drawCell(batch, col_x + 1, bar_h, w, line_h, notes);
+            self.click = false;
+            self.wheel = 0;
+            return;
+        }
         // The wheel over the current: its scale, a 1-2-5 step a click.
         if (self.wheel != 0 and inBox(current, self.mouse)) {
             self.zoom = std.math.clamp(self.zoom + @as(i32, if (self.wheel < 0) -1 else 1), -18, 18);
@@ -1075,6 +1330,281 @@ pub const Patch = struct {
         }
     }
 
+    /// The sweeps of the last protocol: the current in `r`, every sweep from its first
+    /// sample, one bright and labelled and the rest dim; the command under it in `c`.
+    fn drawSteps(self: *Patch, batch: *font.Batch, r: Box, c: Box, line_h: f32) void {
+        var buf: [200]u8 = undefined;
+        const fam = if (self.family) |*f| f else {
+            const x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(0), theme.text_bright) + 8;
+            _ = batch.label(x, r[1] + 5, "no protocol has been run: Run, in the Protocol section", theme.text_dim);
+            _ = batch.label(c[0] + 10, c[1] + 5, self.nameOf(1), theme.text_bright);
+            return;
+        };
+        const t = fam.t;
+        const len = t.sweep();
+        const lenf: f32 = @floatFromInt(len);
+        const ms_per_sample = 1000 / self.o.sample_rate;
+        for ([_]Box{ r, c }) |b| {
+            const x_edge = @round(b[0] + b[2] * @as(f32, @floatFromInt(t.pre)) / lenf);
+            const x_end = @round(b[0] + b[2] * @as(f32, @floatFromInt(t.pre + t.step)) / lenf);
+            if (self.proto.state == .running and self.proto.run == self.family_run) batch.rect(x_edge, b[1], x_end - x_edge, b[3], theme.tint_pulse);
+            batch.rect(x_edge, b[1], 1, b[3], theme.trigger_line);
+        }
+        const x_edge = @round(r[0] + r[2] * @as(f32, @floatFromInt(t.pre)) / lenf);
+        const shown = self.shownSweep();
+
+        // The current's scale: all that has come of every sweep fits, on a 1-2-5 step;
+        // the wheel's steps on top of it.
+        const lo = @as(f64, @floatFromInt(fam.cur_min)) * self.o.pa_per_count;
+        const hi = @as(f64, @floatFromInt(fam.cur_max)) * self.o.pa_per_count;
+        const need = @max((hi - lo) / 2 * 1.1, 1);
+        var scale: i32 = 0;
+        while (scale < 18 and stepValue(scale) < need) scale += 1;
+        const half = stepValue(std.math.clamp(scale + self.steps_zoom, 0, 18));
+        const top = r[1] + 2 * line_h + 14;
+        const bottom = r[1] + r[3] - line_h - 6;
+        const view: View = .{ .x = r[0], .w = r[2], .top = top, .bottom = bottom, .centre = (lo + hi) / 2, .half = half };
+        for (0..9) |k| {
+            const y = @round(top + (bottom - top) * @as(f32, @floatFromInt(k)) / 8);
+            batch.rect(r[0], y, 5, 1, theme.text_dim);
+        }
+        dashed(batch, r[0], r[2], view.y(0), theme.rule);
+
+        // The command's: from 0 to the furthest level either way, and a little more.
+        var mv_lo: f64 = 0;
+        var mv_hi: f64 = 0;
+        for ([_]f64{ self.family_p.levelMv(0), self.family_p.levelMv(self.family_p.count - 1) }) |v| {
+            mv_lo = @min(mv_lo, v);
+            mv_hi = @max(mv_hi, v);
+        }
+        const cview: View = .{ .x = c[0], .w = c[2], .top = c[1] + line_h + 10, .bottom = c[1] + c[3] - 8, .centre = (mv_lo + mv_hi) / 2, .half = @max((mv_hi - mv_lo) / 2 * 1.2, 0.1) };
+        dashed(batch, c[0], c[2], cview.y(0), theme.rule);
+
+        // The dim sweeps: all that have begun but the bright one; of more than
+        // `dim_sweeps_shown`, every so-manyth. In no more columns than the batch has
+        // room for, with all the rest of the frame.
+        const begun = fam.begun;
+        const stride = @max(1, (begun + dim_sweeps_shown - 1) / dim_sweeps_shown);
+        const width: usize = @intFromFloat(r[2]);
+        const room = (batch.vertices.len - batch.len) / 6;
+        const rest = 2500 + 4 * width;
+        const dims = @max(1, (begun + stride - 1) / stride);
+        const cols = std.math.clamp((room -| rest) / (2 * dims), 16, @min(1024, width));
+        var dim = traceColour(0);
+        dim[3] = 70;
+        var cdim = traceColour(1);
+        cdim[3] = 70;
+        var k: usize = 0;
+        while (k < begun) : (k += stride) {
+            if (shown != null and k == shown.?) continue;
+            self.sweepTrace(batch, view, fam, k, false, cols, 1, dim);
+            self.sweepTrace(batch, cview, fam, k, true, cols, 1, cdim);
+        }
+        if (shown) |sw| {
+            self.sweepTrace(batch, view, fam, sw, false, width, 1.5, traceColour(0));
+            self.sweepTrace(batch, cview, fam, sw, true, width, 1.5, traceColour(1));
+        }
+
+        // The titles; the bright sweep's label; the time axis, from the step's start.
+        var x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(0), theme.text_bright) + 8;
+        x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "protocol \"{s}\"", .{self.family_p.name()}) catch "", theme.text_dim) + 8;
+        x = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "", theme.text_dim) + 8;
+        if (begun > 0) _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} of {d} sweeps", .{ begun, fam.sweeps.len }) catch "", theme.text_dim);
+        if (shown) |sw| {
+            const sweep = &fam.sweeps[sw];
+            const level = self.family_p.levelMv(sw);
+            const text = if (sweep.measured)
+                std.fmt.bufPrint(&buf, "sweep {d}: {s}{d} mV, {d:.1} pA", .{ sw + 1, plus(level), level, unsigned0(sweep.steady_pa, 0.05) }) catch ""
+            else
+                std.fmt.bufPrint(&buf, "sweep {d}: {s}{d} mV{s}", .{ sw + 1, plus(level), level, if (sweep.broken) ", samples missing" else "" }) catch "";
+            _ = batch.label(r[0] + 10, r[1] + line_h + 9, text, theme.text_bright);
+            _ = batch.label(x_edge + 8, c[1] + 5, std.fmt.bufPrint(&buf, "{s}{d} mV", .{ plus(level), level }) catch "", theme.text_bright);
+        }
+        const y_axis = r[1] + r[3] - line_h - 3;
+        _ = batch.label(r[0] + 10, y_axis, std.fmt.bufPrint(&buf, "-{d:.0} ms", .{@as(f64, @floatFromInt(t.pre)) * ms_per_sample}) catch "", theme.text_dim);
+        _ = batch.label(x_edge + 6, y_axis, "0", theme.text_dim);
+        const last = std.fmt.bufPrint(&buf, "+{d:.0} ms", .{@as(f64, @floatFromInt(t.step + t.post)) * ms_per_sample}) catch "";
+        _ = batch.label(r[0] + r[2] - batch.font.width(last) - 10, y_axis, last, theme.text_dim);
+        const cx = batch.label(c[0] + 10, c[1] + 5, self.nameOf(1), theme.text_bright) + 8;
+        if (cx + 380 < x_edge) _ = batch.label(cx, c[1] + 5, "command at the cell", theme.text_dim);
+        _ = batch.label(c[0] + 10, cview.y(0) - line_h - 2, "0 mV", theme.text_dim);
+    }
+
+    /// What has come of sweep `k` (its current in pA, or its command in mV), across as
+    /// much of the view's width as it fills.
+    fn sweepTrace(self: *Patch, batch: *font.Batch, view: View, fam: *const protocol.Family, k: usize, command: bool, cols: usize, thick: f32, colour: Colour) void {
+        const counts = if (command) fam.command(k) else fam.current(k);
+        if (counts.len < 2) return;
+        const per: f64 = if (command) self.o.mv_per_count else self.o.pa_per_count;
+        const values = self.scratch[0..counts.len];
+        for (values, counts) |*v, n| v.* = @floatCast(@as(f64, @floatFromInt(n)) * per);
+        const part = @as(f32, @floatFromInt(counts.len)) / @as(f32, @floatFromInt(self.scratch.len));
+        var sub = view;
+        sub.w = view.w * part;
+        const most: usize = @max(2, @as(usize, @intFromFloat(@as(f32, @floatFromInt(cols)) * part)));
+        sub.trace(batch, values, most, thick, colour);
+    }
+
+    /// The Protocol section of the column, from `ui`'s row down: the file chosen, what
+    /// it plays, Run and Stop, how far the run is, which screen is shown, and the
+    /// steady currents of the sweeps against their steps.
+    fn drawProtocol(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32) void {
+        var text: [460]u8 = undefined;
+        batch.rect(x0 + 12, ui.y, right - x0 - 24, 1, theme.rule);
+        ui.y += 10;
+        ui.x = ui.left;
+        ui.indent = 0;
+        ui.text("Protocol", theme.text_dim);
+        const lib = self.library;
+        self.run_box = @splat(0);
+        self.proto_stop_box = @splat(0);
+        const entry = self.chosenEntry();
+        if (entry) |e| {
+            const by = ui.stepper("", e.label(), 150);
+            if (by != 0) self.chooseProtocol(by);
+        }
+        self.reload_box = .{ ui.x, ui.y, @round(batch.font.width("reload")) + 18, line_h + 8 };
+        if (ui.button("reload", false)) {
+            self.rescan();
+            self.proto_message = .{};
+        }
+        ui.newline();
+        if (entry) |e| {
+            if (e.usable) {
+                var sum: [160]u8 = undefined;
+                ui.text(protocol.summary(&sum, &e.request.p), theme.text_bright);
+                ui.text(std.fmt.bufPrint(&text, "({d} of {d}: {s})", .{ self.chosen + 1, lib.n, e.file() }) catch "", theme.text_dim);
+            } else {
+                ui.text(std.fmt.bufPrint(&text, "{s} cannot be run: {s}", .{ e.file(), e.message.get() }) catch "", theme.text_warn);
+            }
+        } else if (self.dir_len == 0) {
+            ui.text("No protocols folder: there is no home folder to look in. Name one with protocol_dir in the config.", theme.text_warn);
+        } else {
+            ui.text(std.fmt.bufPrint(&text, "{s} {s}: put a protocol file there (examples/protocols/iv-steps.toml is one), then reload.", .{
+                if (lib.missing) "There is no folder" else "No protocol file (*.toml) in", self.protocolDir(),
+            }) catch "", theme.text_warn);
+        }
+        if (lib.more) ui.text(std.fmt.bufPrint(&text, "(only the first {d} files are listed)", .{lib.n}) catch "", theme.text_dim);
+        ui.newline();
+
+        const running = self.protocolRunning();
+        if (entry != null) {
+            self.run_box = .{ ui.x, ui.y, @round(batch.font.width("Run")) + 18, line_h + 8 };
+            if (ui.button("Run", running)) self.runProtocol();
+            self.proto_stop_box = .{ ui.x, ui.y, @round(batch.font.width("Stop")) + 18, line_h + 8 };
+            if (ui.button("Stop", false)) self.stopProtocol();
+            ui.space(6);
+        }
+        const st = &self.proto;
+        // The run told of is the last one's: named, when another protocol is chosen now.
+        if (st.state != .idle and st.state != .refused) {
+            if (entry) |e| if (!e.usable or !std.mem.eql(u8, e.request.p.name(), self.family_p.name())) {
+                ui.text(std.fmt.bufPrint(&text, "{s}:", .{self.family_p.name()}) catch "", theme.text_dim);
+            };
+        }
+        switch (st.state) {
+            .running => ui.text(if (st.begun == 0)
+                std.fmt.bufPrint(&text, "starting: {d} sweeps", .{st.sweeps}) catch ""
+            else
+                std.fmt.bufPrint(&text, "sweep {d} of {d}", .{ st.begun, st.sweeps }) catch "", theme.text_bright),
+            .completed => ui.text(std.fmt.bufPrint(&text, "completed: {d} sweeps", .{st.sweeps}) catch "", theme.text_bright),
+            .stopped => ui.text(std.fmt.bufPrint(&text, "stopped at sweep {d} of {d}: {s}", .{ st.begun, st.sweeps, st.reason.words() }) catch "", theme.text_warn),
+            .idle, .refused => if (self.proto_waiting) ui.text("starting", theme.text_dim),
+        }
+        ui.newline();
+        if (self.proto_message.len > 0) {
+            ui.text(self.proto_message.get(), theme.text_warn);
+            ui.newline();
+        }
+        if (self.not_recording and (running or st.state == .completed or st.state == .stopped)) {
+            ui.text(if (running) "NOT RECORDING: this run is not kept" else "not recording: that run was not kept", theme.text_warn);
+            ui.newline();
+        }
+        if (self.pulse_was_on and !self.on) {
+            ui.text("the test pulse was on: it is off, until it is switched on above", theme.text_dim);
+            ui.newline();
+        }
+
+        // Which screen: back to the test pulse's, or the sweeps again.
+        ui.text("show", theme.text_dim);
+        for ([_]Screen{ .sealing, .steps }, [_][]const u8{ "test pulse", "sweeps" }, &self.view_boxes) |screen, label, *box| {
+            box.* = .{ ui.x, ui.y, @round(batch.font.width(label)) + 18, line_h + 8 };
+            if (ui.button(label, self.view == screen)) self.setView(screen);
+        }
+        if (self.view == .steps) ui.text(",  .  the sweep before / after", theme.text_dim);
+        ui.newline();
+        if (self.family) |*fam| {
+            ui.y = self.drawIv(batch, fam, ui.left, ui.y + 2, right - x0 - 24, line_h) + 6;
+            ui.x = ui.left;
+        }
+    }
+
+    /// The steady current of every sweep measured against its step, the line fitted
+    /// through them, and that line's slope as a resistance. Returns the y under it.
+    fn drawIv(self: *Patch, batch: *font.Batch, fam: *const protocol.Family, x0: f32, y0: f32, w: f32, line_h: f32) f32 {
+        var buf: [160]u8 = undefined;
+        const shown = self.shownSweep();
+        const fit = fam.fit();
+        var y = y0;
+        if (fit) |f| {
+            var ohm_buf: [40]u8 = undefined;
+            const slope = if (f.mohm) |m| fmtOhms(&ohm_buf, m) else "not a resistance";
+            const end = batch.label(x0, y + 4, std.fmt.bufPrint(&buf, "slope of the family  {s}", .{slope}) catch "", theme.text_bright) + 8;
+            _ = batch.label(end, y + 4, std.fmt.bufPrint(&buf, "({d} sweeps, {d:.3} pA/mV)", .{ f.n, f.slope_ns }) catch "", theme.text_dim);
+        } else _ = batch.label(x0, y + 4, "slope of the family  \u{2014}", theme.text_dim);
+        y += line_h + 10;
+        // The plot: steps across, steady currents up, both from 0.
+        const h: f32 = 5 * line_h;
+        var mv: [2]f64 = .{ 0, 0 };
+        var pa: [2]f64 = .{ 0, 0 };
+        for ([_]f64{ self.family_p.levelMv(0), self.family_p.levelMv(self.family_p.count - 1) }) |v| {
+            mv = .{ @min(mv[0], v), @max(mv[1], v) };
+        }
+        for (fam.sweeps) |sw| {
+            if (sw.measured) pa = .{ @min(pa[0], sw.steady_pa), @max(pa[1], sw.steady_pa) };
+        }
+        const mv_span = @max(mv[1] - mv[0], 0.1) * 1.1;
+        const mv_mid = (mv[0] + mv[1]) / 2;
+        const px = struct {
+            fn of(x: f32, width: f32, v: f64, mid: f64, span: f64) f32 {
+                return x + width / 2 + @as(f32, @floatCast((v - mid) / span)) * width;
+            }
+        }.of;
+        const view: View = .{ .x = x0, .w = w, .top = y + 4, .bottom = y + h - 4, .centre = (pa[0] + pa[1]) / 2, .half = @max((pa[1] - pa[0]) / 2, 0.5) * 1.15 };
+        batch.rect(x0, y, w, h, theme.tint_pulse);
+        batch.rect(x0, @round(view.y(0)), w, 1, theme.rule);
+        batch.rect(@round(px(x0, w, 0, mv_mid, mv_span)), y, 1, h, theme.rule);
+        if (fit) |f| {
+            // The fitted line, as much of it as is inside the plot.
+            var a = mv_mid - mv_span / 2;
+            var b = mv_mid + mv_span / 2;
+            const pa_lo = view.centre - view.half;
+            const pa_hi = view.centre + view.half;
+            if (@abs(f.slope_ns) > 1e-9) {
+                const at_lo = (pa_lo - f.offset_pa) / f.slope_ns;
+                const at_hi = (pa_hi - f.offset_pa) / f.slope_ns;
+                a = @max(a, @min(at_lo, at_hi));
+                b = @min(b, @max(at_lo, at_hi));
+            }
+            if (a < b) batch.line(px(x0, w, a, mv_mid, mv_span), view.y(f.offset_pa + f.slope_ns * a), px(x0, w, b, mv_mid, mv_span), view.y(f.offset_pa + f.slope_ns * b), 1, theme.text_dim);
+        }
+        const colour = traceColour(0);
+        for (fam.sweeps, 0..) |sw, k| {
+            if (!sw.measured) continue;
+            const at: [2]f32 = .{ @round(px(x0, w, sw.step_mv, mv_mid, mv_span)), @round(view.y(sw.steady_pa)) };
+            const bright = shown != null and shown.? == k;
+            const half: f32 = if (bright) 4 else 2;
+            batch.rect(at[0] - half, at[1] - half, 2 * half, 2 * half, if (bright) theme.text_bright else colour);
+        }
+        y += h + 2;
+        _ = batch.label(x0, y, std.fmt.bufPrint(&buf, "{s}{d} mV", .{ plus(mv[0]), mv[0] }) catch "", theme.text_dim);
+        const right_text = std.fmt.bufPrint(&buf, "{s}{d} mV", .{ plus(mv[1]), mv[1] }) catch "";
+        _ = batch.label(x0 + w - batch.font.width(right_text), y, right_text, theme.text_dim);
+        const mid_text = std.fmt.bufPrint(&buf, "steady current, {d:.1} to {d:.1} pA", .{ unsigned0(pa[0], 0.05), unsigned0(pa[1], 0.05) }) catch "";
+        _ = batch.label(x0 + (w - batch.font.width(mid_text)) / 2, y, mid_text, theme.text_dim);
+        return y + line_h;
+    }
+
     fn drawStrip(self: *Patch, batch: *font.Batch, r: Box, line_h: f32, notes: *const notes_mod.Notes, newest: i64) void {
         const span = history_s * self.o.sample_rate;
         const top = r[1] + line_h + 10;
@@ -1221,13 +1751,14 @@ pub const Patch = struct {
             }) catch "", theme.text_dim);
         } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
         ui.newline();
-        if (self.killed) ui.text("Stopped (F12). On starts sampling again: a short gap.", theme.text_warn);
+        if (self.killed) ui.text("Stopped (F12). On or Run starts sampling again: a gap.", theme.text_warn);
+        ui.newline();
+        self.drawProtocol(&ui, batch, x0, right, line_h);
 
         // The notes, while the second row's Notes is open: a button that opens one to be
         // typed, and what the control window's Notes section holds.
         self.note_open_box = @splat(0);
         if (!self.notes_open) return;
-        ui.newline();
         batch.rect(x0 + 12, ui.y, right - x0 - 24, 1, theme.rule);
         ui.y += 10;
         ui.text(i18n.text(.section_notes), theme.text_dim);
@@ -1456,6 +1987,13 @@ pub const TestRig = struct {
     origin: i64 = 0,
     /// Quads in the last frame drawn.
     quads: usize = 0,
+    /// The protocol the imitated 1401 plays, as its source would tell of it; what was
+    /// asked of it last; and the protocols folder of the test (`useProtocols`).
+    run: protocol.Status = .{},
+    run_p: protocol.Protocol = .{},
+    asked: ?dimna.types.ProtocolCommand = null,
+    runs_asked: usize = 0,
+    dir: ?testing.TmpDir = null,
 
     const v_per_count = 5.0 / 32768.0;
 
@@ -1494,7 +2032,58 @@ pub const TestRig = struct {
         return cmd;
     }
 
+    /// A protocols folder of the test's own, holding `files` (name, text), read by the
+    /// display as it reads the real one. The limit and the stretch that plays are those
+    /// of the owner's rig (500 mV, 800 ms).
+    pub fn useProtocols(self: *TestRig, files: []const [2][]const u8) !void {
+        self.dir = testing.tmpDir(.{ .iterate = true });
+        for (files) |f| try self.dir.?.dir.writeFile(testing.io, .{ .sub_path = f[0], .data = f[1] });
+        const n = try self.dir.?.dir.realPath(testing.io, &self.patch.dir_buf);
+        self.patch.dir_len = n;
+        self.patch.io = testing.io;
+        self.patch.o.dac_limit_mv = 500;
+        self.patch.o.region_samples = 16_000;
+        self.patch.rescan();
+    }
+
+    /// The imitated 1401 takes a protocol's run or stop, if one was asked, as its source
+    /// does: the first sweep begins a tenth of a second on.
+    pub fn takeProtocol(self: *TestRig) void {
+        const cmd = self.patch.takeProtocol() orelse return;
+        self.asked = cmd;
+        switch (cmd) {
+            .run => |req| {
+                self.runs_asked += 1;
+                self.step = 0;
+                self.run_p = req.p;
+                var msg: protocol.Message = .{};
+                const t = protocol.check(&req.p, .{ .sample_rate = 20_000, .region_samples = 16_000, .dac_limit_mv = 500, .command_mv_per_v = 20 }, &msg).?;
+                self.run = .{ .run = self.run.run + 1, .state = .running, .start = self.n + 2000, .timing = t, .sweeps = @intCast(req.p.sweeps()) };
+            },
+            .stop => if (self.run.state == .running) {
+                self.run.state = .stopped;
+                self.run.reason = .stop;
+                self.run.ended = self.n;
+            },
+        }
+        self.patch.protocolStatus(&self.run);
+    }
+
+    /// The protocol's level at the cell (mV) that shows in frame `i`, if a step does.
+    fn protocolLevel(self: *const TestRig, i: i64) ?f64 {
+        if (self.run.run == 0) return null;
+        const t = self.run.timing;
+        const d = i - 1 - self.run.start;
+        if (d < 0) return null;
+        if (self.run.state == .stopped and i - 1 >= self.run.ended) return null;
+        const k: usize = @intCast(@divFloor(d, @as(i64, @intCast(t.interval))));
+        const off: usize = @intCast(@mod(d, @as(i64, @intCast(t.interval))));
+        if (k >= self.run.sweeps or off < t.pre or off >= t.pre + t.step) return null;
+        return self.run_p.levelMv(k);
+    }
+
     pub fn deinit(self: *TestRig) void {
+        if (self.dir) |*d| d.cleanup();
         self.patch.deinit();
         testing.allocator.free(self.vertices);
     }
@@ -1502,6 +2091,11 @@ pub const TestRig = struct {
     /// Frame `i`: the current and the command, as the 1401's ADC would give them.
     fn frame(self: *const TestRig, i: i64) [2]i16 {
         const c = self.cell;
+        if (self.protocolLevel(i)) |mv| {
+            // A protocol's step, into the cell as a plain resistance.
+            const pa = mv / (c.ra + c.rm) * 1000 + c.noise * gaussian(@intCast(i));
+            return .{ @intFromFloat(std.math.clamp(@round(pa / 2000 / v_per_count), -32768, 32767)), @intFromFloat(@round(mv / 20 / v_per_count)) };
+        }
         const half = self.period / 2;
         // The step shows from the sample after the period begins, as on the rig.
         const phase: usize = @intCast(@mod(i - self.origin - 1, @as(i64, @intCast(self.period))));
@@ -1532,6 +2126,17 @@ pub const TestRig = struct {
             }
             self.patch.feed(self.n, block[0 .. 2 * k], 2);
             self.n += @intCast(k);
+            if (self.run.state == .running) {
+                const t = self.run.timing;
+                const since = self.n - self.run.start;
+                if (since > 0) self.run.begun = @intCast(@min(self.run.sweeps, @as(u64, @intCast(@divFloor(since - 1, @as(i64, @intCast(t.interval))) + 1))));
+                const run_end = self.run.start + @as(i64, @intCast((self.run.sweeps - 1) * t.interval + t.sweep()));
+                if (self.n >= run_end) {
+                    self.run.state = .completed;
+                    self.run.ended = run_end;
+                }
+                self.patch.protocolStatus(&self.run);
+            }
         }
     }
 
@@ -1851,7 +2456,7 @@ test "stop all stimulation: the button and F12 ask for off every time, and F12 i
     try testing.expectEqual(dimna.types.PulseCommand{ .on = false, .kill = true }, p.takeRequest().?);
     const said = try rig.draw();
     defer testing.allocator.free(said);
-    try TestRig.expectHas(said, "Stopped (F12). On starts sampling again: a short gap.");
+    try TestRig.expectHas(said, "Stopped (F12). On or Run starts sampling again: a gap.");
     // The press was the stop button's alone: no stage changed, no note.
     try testing.expect(p.stage == .bath and p.takeNote() == null);
 
@@ -2703,4 +3308,266 @@ test "the amplitude steps from the limit down through +1 and -1 to minus the lim
     p.o.dac_limit_mv = 0;
     rig.keyAt('[', cx, cy);
     try testing.expect(p.amplitude_mv == 1 and p.takeRequest() == null);
+}
+
+const bad_protocol = "name = \"broken\"\nkind = \"steps\"\nstp_mv = 2\n";
+const far_protocol = "name = \"too far\"\nkind = \"steps\"\nfirst_mv = -9\nstep_mv = 2\ncount = 11\npre_ms = 20\nstep_ms = 100\npost_ms = 80\ninterval_ms = 500\n";
+
+test "the Protocol section: without a folder it says where a protocol file goes; with one it lists the files; one with a mistake is listed, says its mistake, and is never run" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 500 };
+    const p = &rig.patch;
+    // No folder is read without one being given: the tests never look in the real one.
+    try testing.expect(p.io == null and p.library.missing and p.library.n == 0);
+    const some = "/nowhere/dimna-protocols";
+    @memcpy(p.dir_buf[0..some.len], some);
+    p.dir_len = some.len;
+    rig.feed(0.3);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "Protocol");
+    try TestRig.expectSays(text, "There is no folder /nowhere/dimna-protocols: put a");
+    try testing.expect(!TestRig.has(text, "Run"));
+    testing.allocator.free(text);
+    p.runProtocol();
+    try testing.expect(p.takeProtocol() == null);
+
+    // A folder with a protocol, a file with a mistake, and a file that is no protocol
+    // file at all (not .toml: not listed).
+    try rig.useProtocols(&.{ .{ "iv-steps.toml", protocol.example }, .{ "broken.toml", bad_protocol }, .{ "notes.txt", "x" } });
+    try testing.expectEqual(2, p.library.n);
+    // In the order of the files' names: the broken one is first, and chosen.
+    text = try rig.draw();
+    try TestRig.expectHas(text, "broken.toml");
+    try TestRig.expectSays(text, "broken.toml cannot be run: line 3: a protocol file has");
+    try TestRig.expectSays(text, "no key 'stp_mv' (it is given 2) (did you mean");
+    testing.allocator.free(text);
+    try rig.press(&p.run_box);
+    try testing.expect(p.takeProtocol() == null and !p.protocolRunning());
+    try testing.expectEqual(Screen.sealing, p.view);
+
+    // The next: a protocol, by its name, with what it plays.
+    p.chooseProtocol(1);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "IV steps");
+    try TestRig.expectHas(text, "11 sweeps, -10 to +10 mV, 100 ms, every 500 ms");
+    try TestRig.expectHas(text, "(2 of 2: iv-steps.toml)");
+    testing.allocator.free(text);
+
+    // A file put there later is found by reload; the one chosen stays chosen. The
+    // folder holds what was put there and nothing else: it is only read.
+    try rig.dir.?.dir.writeFile(testing.io, .{ .sub_path = "a-first.toml", .data = far_protocol });
+    try rig.press(&p.reload_box);
+    try testing.expectEqual(3, p.library.n);
+    try testing.expectEqualStrings("IV steps", p.chosenEntry().?.label());
+    var it = rig.dir.?.dir.iterate();
+    var files: usize = 0;
+    while (try it.next(testing.io)) |_| files += 1;
+    try testing.expectEqual(4, files);
+}
+
+test "Run: the pulse goes off, the sweeps are drawn from their first samples with the newest bright; when it is over , and . choose the bright one, and the family's slope is said" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 500 };
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    const p = &rig.patch;
+    p.rec.state = .recording;
+    rig.feed(0.5);
+    testing.allocator.free(try rig.draw());
+    try testing.expect(p.on and p.view == .sealing);
+
+    try rig.press(&p.run_box);
+    try testing.expect(p.protocolRunning() and !p.on);
+    // Nothing is asked of the pulse: the 1401's source switches it off for the run.
+    try testing.expect(p.takeRequest() == null);
+    rig.takeProtocol();
+    try testing.expectEqual(1, rig.runs_asked);
+    try testing.expectEqualStrings("IV steps", rig.asked.?.run.p.name());
+    try testing.expectEqual(Screen.steps, p.view);
+    // A second press while it runs asks nothing.
+    try rig.press(&p.run_box);
+    try testing.expect(p.takeProtocol() == null);
+
+    // Into the fourth sweep's step.
+    rig.feed(0.1 + 3 * 0.5 + 0.07);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "sweep 4 of 11");
+    try TestRig.expectHas(text, "4 of 11 sweeps");
+    try TestRig.expectHas(text, "protocol \"IV steps\"");
+    // The fourth is the bright one, not yet measured; the third was.
+    try TestRig.expectHas(text, "sweep 4: -4 mV");
+    try testing.expect(!TestRig.says(text, "NOT RECORDING"));
+    try TestRig.expectSays(text, "the test pulse was on: it is off,");
+    testing.allocator.free(text);
+    try testing.expectEqual(3, p.family.?.measuredCount());
+    // Three dim sweeps under it: quads of the trace's colour at the dim alpha.
+    try testing.expect(rig.dimAlphas()[70] > 0);
+
+    rig.feed(4.5);
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "completed: 11 sweeps");
+    try TestRig.expectHas(text, "sweep 11: +10 mV, 20.1 pA");
+    try TestRig.expectSays(text, "slope of the family  501 M");
+    try TestRig.expectHas(text, "(11 sweeps, 1.998 pA/mV)");
+    testing.allocator.free(text);
+    // The pulse stays off after the run.
+    try testing.expect(!p.on and p.takeRequest() == null);
+
+    // , and . with the pointer over the panels (not the Cell column): the bright sweep.
+    const x = p.current_box[0] + 50;
+    const y = p.current_box[1] + 50;
+    const overlay = p.overlayCount();
+    for (0..7) |_| rig.keyAt(',', x, y);
+    try testing.expectEqual(3, p.shownSweep().?);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "sweep 4: -4 mV, -7.9 pA");
+    try TestRig.expectHas(text, "-4 mV");
+    testing.allocator.free(text);
+    rig.keyAt('.', x, y);
+    try testing.expectEqual(4, p.shownSweep().?);
+    // Over the Cell column the same, and the pulses' overlay is left alone.
+    const cx = p.cell_box[0] + 40;
+    const cy = p.cell_box[1] + 300;
+    rig.keyAt('.', cx, cy);
+    try testing.expectEqual(5, p.shownSweep().?);
+    try testing.expectEqual(overlay, p.overlayCount());
+    // The ends hold.
+    for (0..20) |_| rig.keyAt(',', x, y);
+    try testing.expectEqual(0, p.shownSweep().?);
+    for (0..20) |_| rig.keyAt('.', x, y);
+    try testing.expectEqual(10, p.shownSweep().?);
+    // Nothing of this was asked of the 1401.
+    try testing.expect(p.takeRequest() == null and p.takeProtocol() == null);
+
+    // Back to the test pulse's screen by its button: there , and . are the overlay's
+    // again, with the pointer over the Cell column only, and the bright sweep stays.
+    try rig.press(&p.view_boxes[0]);
+    try testing.expectEqual(Screen.sealing, p.view);
+    rig.keyAt(',', x, y);
+    try testing.expectEqual(overlay, p.overlayCount());
+    rig.keyAt(',', cx, cy);
+    try testing.expect(p.overlayCount() < overlay);
+    try testing.expectEqual(10, p.shownSweep().?);
+    // And to the sweeps again: the family is still there.
+    try rig.press(&p.view_boxes[1]);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "sweep 11: +10 mV, 20.1 pA");
+    testing.allocator.free(text);
+    // Switching the pulse on shows its screen, and asks for the pulse.
+    try rig.press(&p.on_box);
+    try testing.expect(p.view == .sealing and p.on and p.takeRequest().?.on);
+}
+
+test "a protocol with a level beyond the limit is refused in the window: it says which level and what the limit allows, and nothing is asked of the 1401" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try rig.useProtocols(&.{.{ "too-far.toml", far_protocol }});
+    const p = &rig.patch;
+    rig.feed(0.3);
+    try rig.press(&p.run_box);
+    try testing.expect(p.takeProtocol() == null and !p.protocolRunning());
+    // The pulse is left as it was, and the screen.
+    try testing.expect(p.on and p.view == .sealing and p.takeRequest() == null);
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectSays(text, "refused: sweep 11 is +11 mV at the cell (550.0 mV at the");
+    try TestRig.expectSays(text, "dac_limit_mv = 500 at 20 mV/V allows -10");
+    try TestRig.expectSays(text, "Nothing of this protocol");
+}
+
+test "a run while nothing is recorded says so plainly; Stop ends it at its sweep; the pulse switched on in a run shows the pulse's screen; F12 is asked as ever" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 500 };
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    const p = &rig.patch;
+    rig.feed(0.3);
+    try rig.press(&p.run_box);
+    rig.takeProtocol();
+    rig.feed(0.1 + 3 * 0.5 + 0.07);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "NOT RECORDING: this run is not kept");
+    testing.allocator.free(text);
+    try rig.press(&p.proto_stop_box);
+    rig.takeProtocol();
+    try testing.expect(rig.asked.? == .stop);
+    rig.feed(1.0);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "stopped at sweep 4 of 11: Stop was pressed");
+    try TestRig.expectHas(text, "not recording: that run was not kept");
+    testing.allocator.free(text);
+    // The sweep cut short is drawn as far as it went, and not measured.
+    try testing.expectEqual(3, p.family.?.measuredCount());
+    try testing.expectEqual(3, p.shownSweep().?);
+    try testing.expect(!p.on);
+
+    // A second run; F12 in it: the kill is asked of the pulse's path, as ever.
+    try rig.press(&p.run_box);
+    rig.takeProtocol();
+    try testing.expectEqual(2, rig.runs_asked);
+    rig.feed(0.4);
+    var in: Input = .{};
+    in.keys[0] = .{ .named = .f12 };
+    in.num_keys = 1;
+    p.takeStopKey(&in);
+    const cmd = p.takeRequest().?;
+    try testing.expect(!cmd.on and cmd.kill);
+    try testing.expect(p.killed);
+    // And after it Run asks again (the 1401's source starts sampling again for it).
+    rig.run.state = .stopped;
+    rig.run.reason = .kill;
+    rig.run.ended = rig.n;
+    p.protocolStatus(&rig.run);
+    try rig.press(&p.run_box);
+    try testing.expect(p.takeProtocol().? == .run and !p.killed);
+}
+
+fn stepsFrame(w: *std.Io.Writer, rig: *TestRig, name: []const u8) !void {
+    var batch: font.Batch = .{ .font = &rig.face, .vertices = rig.vertices };
+    rig.patch.mouse = .{ 400, 400 };
+    rig.patch.draw(&batch, 1400, 870, &rig.notes, rig.n);
+    rig.patch.drawStop(&batch, 1400);
+    try testing.expect(batch.len + 6 <= rig.vertices.len);
+    try w.print("frame {s} 1400 870\n", .{name});
+    try writeQuadLines(w, rig.vertices[0..batch.len]);
+}
+
+test "frames of the sweeps' screen, written out when DIMNA_PATCH_STEPS_OUT names a file: a run under way, one over with a middle sweep bright, and one refused by the limit" {
+    const path = std.c.getenv("DIMNA_PATCH_STEPS_OUT") orelse return;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    {
+        var rig: TestRig = undefined;
+        try rig.init();
+        defer rig.deinit();
+        rig.cell = .{ .rm = 503, .ra = 10, .noise = 1.2 };
+        // As many quads as the window itself has room for.
+        testing.allocator.free(rig.vertices);
+        rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+        try rig.useProtocols(&.{ .{ "iv-steps.toml", protocol.example }, .{ "too-far.toml", far_protocol } });
+        const p = &rig.patch;
+        p.setStage(.whole_cell);
+        _ = p.takeNote();
+        p.rec.state = .recording;
+        rig.feed(0.5);
+        p.runProtocol();
+        rig.takeProtocol();
+        rig.feed(0.1 + 6 * 0.5 + 0.08);
+        try stepsFrame(&out.writer, &rig, "running");
+        rig.feed(3.0);
+        for (0..5) |_| p.stepHighlight(-1);
+        try stepsFrame(&out.writer, &rig, "finished");
+        p.chooseProtocol(1);
+        p.runProtocol();
+        try stepsFrame(&out.writer, &rig, "refused");
+    }
+    const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, out.written());
 }
