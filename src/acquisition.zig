@@ -39,6 +39,8 @@ pub const Command = union(enum) {
     amp: Board.AmpSettings,
     /// A 1401's test pulse: off without a gap; on with sampling started again.
     pulse: types.PulseCommand,
+    /// A 1401's protocol: run, or stopped. Its lines for events.tsv are the source's.
+    protocol: types.ProtocolCommand,
 };
 
 pub const Change = enum {
@@ -274,6 +276,7 @@ pub const Acquisition = struct {
             next_sample = blk.first_sample + @as(i64, @intCast(blk.len));
             if (slot != null) self.ring.commit() else _ = self.ring_overflow.fetchAdd(1, .monotonic);
             while (self.commands.pop()) |cmd| self.apply(cmd, next_sample);
+            while (self.source.takeEvent()) |ev| _ = self.events.push(ev);
         }
     }
 
@@ -290,7 +293,17 @@ pub const Acquisition = struct {
             }
         }.f;
         var ev: events.Event = undefined;
+        // A protocol's lines are made by the source, with their exact samples.
+        var has_event = true;
         const ok = switch (cmd) {
+            .protocol => |p| blk: {
+                has_event = false;
+                self.source.protocol(p) catch |e| {
+                    self.noteFailure(.output, e);
+                    break :blk false;
+                };
+                break :blk true;
+            },
             .amp => |a| blk: {
                 const actual = self.source.setAmpLive(a, t0.nanoseconds) catch |e| {
                     self.noteFailure(.amplifier, e);
@@ -372,7 +385,7 @@ pub const Acquisition = struct {
             },
         };
         _ = self.max_apply_us.fetchMax(@intCast(t0.untilNow(self.io, .awake).toMicroseconds()), .monotonic);
-        _ = self.events.push(ev);
+        if (has_event) _ = self.events.push(ev);
         // What the source holds now, before the count that lets `takeFailure` read it.
         const now = self.source.settings();
         self.in_use.publish(&now);
@@ -559,7 +572,7 @@ test "every field of Settings is in a class, and a live or amplifier change send
             while (acq.commands.pop()) |cmd| switch (cmd) {
                 .amp => |amp| _ = try acq.source.setAmpLive(amp, 0),
                 .live => |l| try acq.source.live(l),
-                .pulse => unreachable,
+                .pulse, .protocol => unreachable,
             };
             if (!std.meta.eql(sim.settings, b)) {
                 std.debug.print("Settings.{s}: class {t}, but the commands sent ({d}) do not give the source the new value\n", .{ name, class, acq.submitted });

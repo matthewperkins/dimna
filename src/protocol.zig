@@ -3,7 +3,7 @@
 //! of voltage steps, one level a sweep.
 //!
 //! A protocol is a small TOML file of its own, one protocol a file, in the protocols
-//! folder (`~/dimna/protocols/`, or the config's top-level `protocol_dir`). It holds only
+//! folder (`~/dimna-protocols/`, or the config's top-level `protocol_dir`). It holds only
 //! what to play, in mV at the cell and in ms, so that the same file serves another rig:
 //!
 //!   name = "IV steps"       # what the window calls it (optional: the file's name)
@@ -42,7 +42,7 @@ pub const max_sweeps = 400;
 /// The most samples a run's sweeps may come to (what the window keeps to draw them).
 pub const max_family_samples = 16_000_000;
 /// The folder protocols are looked for in when the config does not name one.
-pub const default_dir = "~/dimna/protocols";
+pub const default_dir = "~/dimna-protocols";
 
 /// Between sweeps the step in the 1401's memory is changed while that memory plays. The
 /// write is begun no later than `guard_ms` before the 1401 comes to play what it changes,
@@ -952,7 +952,7 @@ test "the protocols folder: its files in order, one with a mistake unusable besi
 
 test "~ in the protocols folder is the home folder" {
     var buf: [200]u8 = undefined;
-    try testing.expectEqualStrings("/home/someone/dimna/protocols", expandDir(&buf, default_dir, "/home/someone").?);
+    try testing.expectEqualStrings("/home/someone/dimna-protocols", expandDir(&buf, default_dir, "/home/someone").?);
     try testing.expectEqualStrings("/data/protocols", expandDir(&buf, "/data/protocols", null).?);
     try testing.expect(expandDir(&buf, default_dir, null) == null);
 }

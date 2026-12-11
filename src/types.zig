@@ -263,6 +263,13 @@ pub const PulseApplied = struct {
     killed: bool = false,
 };
 
+/// A 1401's protocol, started or stopped while acquiring (`CedSource.runProtocol`).
+pub const ProtocolCommand = union(enum) {
+    run: @import("protocol.zig").Request,
+    /// The step is taken out of the memory that plays; the 1401 goes on playing zeros.
+    stop,
+};
+
 /// Commands that may be applied while acquiring (executed by the acquisition thread).
 pub const LiveCommand = union(enum) {
     set_ttl_out: u16,

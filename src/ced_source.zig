@@ -48,6 +48,9 @@ const ced1401 = @import("ced1401.zig");
 const ced_config = @import("ced_config.zig");
 const record = @import("record.zig");
 const testpulse = @import("testpulse.zig");
+const protocol = @import("protocol.zig");
+const events = @import("events.zig");
+const Published = @import("published.zig").Published;
 const FakeCed = @import("ced1401_fake.zig").FakeCed;
 const Block = types.Block;
 const Health = types.Health;
@@ -74,6 +77,11 @@ pub const Error = ced1401.Error || std.mem.Allocator.Error || error{
     BadTestPulse,
     /// A run with a test pulse ended on a read error: it is not started again by itself.
     OutputNotRestarted,
+    /// The rig cannot play the protocol (`protocol.check`): a level beyond the DAC's limit,
+    /// or times the waveform memory cannot play. Nothing was written to the 1401.
+    ProtocolRefused,
+    /// A protocol is running: it is stopped first, or left to end.
+    ProtocolRunning,
 };
 
 /// Frames in a block at `rate` Hz: about 2 ms of them, a power of two, at least 32.
@@ -98,7 +106,9 @@ pub fn advice(e: anyerror) []const u8 {
         error.Unsupported => "dimna can find a CED 1401 only on Linux so far",
         error.BadTestPulse => "a test pulse needs the config's [ced1401.test_pulse] table, and a period that is an even number of samples (64 to 16384) at the rate the 1401 gives",
         error.OutputNotRestarted => "a run that drives the DAC is not started again by itself after a read error: the outputs were stopped and DAC 0 is at 0 V; start dimna again",
-        error.DacLimit => "the test pulse is more than dac_limit_mv of [ced1401] allows at the DAC",
+        error.DacLimit => "the output asked for is more than dac_limit_mv of [ced1401] allows at the DAC",
+        error.ProtocolRefused => "this rig cannot play the protocol: nothing was written to the 1401",
+        error.ProtocolRunning => "a protocol is running: stop it first",
         else => "",
     };
 }
@@ -193,6 +203,22 @@ pub const CedSource = struct {
     phase_origin: std.atomic.Value(i64) = .init(0),
     /// When frames were last fetched: about when the newest of them was sampled.
     last_fetch_ns: i128 = 0,
+    /// A protocol being played (`runProtocol`), on the thread that reads blocks.
+    proto: ?ProtocolRun = null,
+    /// Runs asked for so far, begun or refused.
+    proto_runs: u32 = 0,
+    /// The last run as it stands: kept here, and published for the display's thread.
+    proto_status: protocol.Status = .{},
+    protocol_status: Published(protocol.Status) = .{},
+    /// A run's lines for events.tsv, until the acquisition thread takes them (`takeEvent`).
+    proto_events: events.Spsc(events.Event, 96) = .{},
+    /// For `dimna-headless`: the sweeps of a run are kept and measured here too
+    /// (`family`), and `on_sweep` is called (on the thread that reads blocks) with each
+    /// as it is measured.
+    keep_family: bool = false,
+    family: ?protocol.Family = null,
+    family_told: usize = 0,
+    on_sweep: ?*const fn (source: *CedSource, k: usize, sweep: *const protocol.Sweep) void = null,
     /// The fake's model cell (megohms, megohms, pF, pA rms), for `--sim ced --test-pulse`.
     fake_cell: [4]f64 = .{ 10, 505, 34, 10 },
     /// What is on the fake's headstage (any thread may set it; `--sim ced` only).
@@ -234,7 +260,14 @@ pub const CedSource = struct {
             if (!(points >= 64 and points <= ced1401.max_wave_samples)) return error.BadTestPulse;
             self.wave_len = @intFromFloat(points);
             if (self.wave_len % 2 != 0) return error.BadTestPulse;
-            self.region_len = if (self.interactive) testpulse.region(self.wave_len, self.divider.rate, ced1401.max_wave_samples) else self.wave_len;
+            self.region_len = self.wave_len;
+            if (self.interactive) {
+                // A multiple of every period that can be changed to, and of those the
+                // longest the waveform memory holds: a protocol's step can be no longer
+                // than this stretch less the time it takes to change it (protocol.zig).
+                const every = testpulse.region(self.wave_len, self.divider.rate, ced1401.max_wave_samples);
+                self.region_len = every * (ced1401.max_wave_samples / every);
+            }
         }
         try self.openBackend();
         errdefer self.closeBackend();
@@ -268,6 +301,8 @@ pub const CedSource = struct {
         self.staging = &.{};
         if (self.meter) |*m| m.deinit(self.gpa);
         self.meter = null;
+        if (self.family) |*f| f.deinit();
+        self.family = null;
     }
 
     fn openBackend(self: *CedSource) Error!void {
@@ -543,6 +578,10 @@ pub const CedSource = struct {
             _ = self.pulse_changes.fetchAdd(1, .release);
         }
         const p = &self.config.test_pulse.?;
+        // DAC 0 has one user at a time: whatever is asked of the pulse ends a protocol.
+        // The kill stops the waveform below; anything else takes the step out of the
+        // memory that plays first.
+        if (self.proto != null) self.endProtocol(if (!cmd.on) (if (cmd.kill) .kill else .stop) else .test_pulse, !(cmd.kill and !cmd.on));
         if (!cmd.on) {
             if (cmd.kill or !self.interactive) {
                 self.pulse_playing = false;
@@ -581,7 +620,25 @@ pub const CedSource = struct {
         }
         if (self.interactive and !self.periodFits(points)) return error.BadTestPulse;
 
-        // From here an error leaves nothing sampling: the next `readBlock` says so.
+        try self.meterFor(points);
+        self.meter.?.settings.negative = v < 0;
+        self.wave_len = points;
+        self.pulse_dac_mv = dac_mv;
+        if (!self.interactive) self.region_len = points;
+        self.fillRegion(v, points);
+        const again = try self.restartTogether();
+        done.gap_samples = again.gap;
+        done.restarted_at = again.first;
+        self.pulse_playing = true;
+        return done;
+    }
+
+    const Restarted = struct { first: i64, gap: i64 };
+
+    /// Starts the sampling and the waveform (`wave[0..region_len]`, as it stands) together
+    /// again, after a kill: the samples not taken meanwhile are passed over in the
+    /// numbering. An error leaves nothing sampling: the next `readBlock` says so.
+    fn restartTogether(self: *CedSource) Error!Restarted {
         errdefer self.stop() catch {};
         const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
         const first = @max(fetched + 1, self.sampleNow());
@@ -590,29 +647,21 @@ pub const CedSource = struct {
         self.pulse_playing = false;
         self.memdac_alive = false;
         try self.ced.stopOutputs();
-        try self.meterFor(points);
-        self.meter.?.settings.negative = v < 0;
-        self.wave_len = points;
-        self.pulse_dac_mv = dac_mv;
-        if (!self.interactive) self.region_len = points;
-        self.fillRegion(v, points);
         self.stream = try ced1401.startTogether(&self.ced, self.inputs[0..self.nch], self.config.sample_rate, self.wave[0..self.region_len], .{
             .buffer_s = self.config.buffer_s,
             .clock = self.config.clock,
         });
         const now = self.clock.now();
         // What was fetched and not yet given out is dropped with what was never fetched.
-        done.gap_samples = first - self.next_sample;
-        done.restarted_at = first;
+        const gap = first - self.next_sample;
         self.next_sample = first;
         self.phase_origin.store(first, .release);
         self.staged_head = 0;
         self.staged_len = 0;
-        self.pulse_playing = true;
         self.memdac_alive = true;
         self.last_poll_ns = now;
         self.last_fetch_ns = now;
-        return done;
+        return .{ .first = first, .gap = gap };
     }
 
     /// The memory that plays may hold part of one waveform and part of another: nothing
@@ -621,6 +670,263 @@ pub const CedSource = struct {
         self.pulse_playing = false;
         self.memdac_alive = false;
         self.ced.stopWaveform() catch |e| log.err("stopping the waveform after a failed write failed: {t}", .{e});
+    }
+
+    // --- protocols ---------------------------------------------------------------------
+
+    /// A protocol as it is being played.
+    const ProtocolRun = struct {
+        req: protocol.Request,
+        t: protocol.Timing,
+        id: u32,
+        /// The first sample of the first sweep.
+        start: i64,
+        /// The DAC's value for each level.
+        levels: [protocol.max_sweeps]i16 = undefined,
+        /// The sweep whose step is in the memory that plays; null: it is all zeros.
+        in_memory: ?usize = null,
+        /// The next sweep whose step is to be written.
+        next_write: usize = 0,
+        /// Sweeps whose first sample has been fetched.
+        begun: usize = 0,
+
+        fn sweeps(self: *const ProtocolRun) usize {
+            return self.req.p.sweeps();
+        }
+        /// The first sample of sweep `k`'s step, and the sample after its last.
+        fn stepStart(self: *const ProtocolRun, k: usize) i64 {
+            return self.start + @as(i64, @intCast(k * self.t.interval + self.t.pre));
+        }
+        fn stepEnd(self: *const ProtocolRun, k: usize) i64 {
+            return self.stepStart(k) + @as(i64, @intCast(self.t.step));
+        }
+    };
+
+    /// What a protocol is played on here.
+    pub fn rig(self: *const CedSource) protocol.Rig {
+        return .{
+            .sample_rate = self.divider.rate,
+            .region_samples = self.region_len,
+            .dac_limit_mv = self.config.dac_limit_mv,
+            .command_mv_per_v = if (self.config.test_pulse) |p| p.command_mv_per_v else 1,
+        };
+    }
+
+    fn publishProtocol(self: *CedSource) void {
+        self.protocol_status.publish(&self.proto_status);
+    }
+
+    fn protocolEvent(self: *CedSource, sample: i64, comptime kind: []const u8, comptime fmt: []const u8, args: anytype) void {
+        _ = self.proto_events.push(.init(sample, kind, fmt, args));
+    }
+
+    /// The next line for events.tsv a protocol's run has made, if there is one. For the
+    /// thread that reads blocks.
+    pub fn takeEvent(self: *CedSource) ?events.Event {
+        return self.proto_events.pop();
+    }
+
+    fn refuseProtocol(self: *CedSource, req: *const protocol.Request, msg: *const protocol.Message) void {
+        self.proto_status = .{ .run = self.proto_runs, .state = .refused, .message = msg.* };
+        self.publishProtocol();
+        self.protocolEvent(self.sampleNow(), "protocol_failed", "name=\"{s}\" {s}", .{ req.p.name(), msg.get() });
+        log.warn("protocol \"{s}\": {s}", .{ req.p.name(), msg.get() });
+    }
+
+    /// Plays a protocol: a family of steps on DAC 0, sweep after sweep, while sampling goes
+    /// on without a gap. Called on the thread that reads blocks; the run then goes on in
+    /// `readBlock`, and is told of in `protocol_status` and in `takeEvent`'s lines.
+    ///
+    /// Before anything is written: the rig must be able to play it (`protocol.check`),
+    /// and every level must pass the driver's own limit (`Ced1401.dacValue`). One level
+    /// beyond it refuses the whole protocol, and nothing is written to the 1401.
+    ///
+    /// How it is played. `MEMDAC` goes on playing the stretch of `region_len` points it
+    /// has played since sampling started, in step with the sampling, all zeros between
+    /// steps. Sweep k begins at sample `start + k * interval`, and its step is the samples
+    /// from `pre` after that: written into the stretch, at the points the 1401 will play
+    /// on exactly those samples, once the 1401 has passed those points for the last time
+    /// before the step, and no later than `protocol.guard_ms` before it comes to them.
+    /// After the step has been played (and `settle_ms` more) it is taken out again, in
+    /// the same write as the next sweep's step when that can go in already, well before
+    /// the 1401 comes round to it. So no write lands on points that are being played, and
+    /// every step is whole and on its samples. A write that could not be begun in time
+    /// is not made: the run is stopped (`late`).
+    ///
+    /// The test pulse and a protocol do not play together: a pulse that is on is switched
+    /// off first, and stays off when the run ends. After a kill (F12) nothing plays in
+    /// step: sampling and the waveform are started together again first, which costs a
+    /// gap (numbered, as for the pulse).
+    pub fn runProtocol(self: *CedSource, req: *const protocol.Request) Error!void {
+        if (!self.test_pulse_on or !self.interactive) return error.Unsupported;
+        if (self.stream == null) return error.NotRunning;
+        if (self.proto != null) return error.ProtocolRunning;
+        self.proto_runs += 1;
+        var msg: protocol.Message = .{};
+        const r = self.rig();
+        const t = protocol.check(&req.p, r, &msg) orelse {
+            self.refuseProtocol(req, &msg);
+            return error.ProtocolRefused;
+        };
+        var run: ProtocolRun = .{ .req = req.*, .t = t, .id = self.proto_runs, .start = 0 };
+        for (0..req.p.count) |k| {
+            run.levels[k] = self.ced.dacValue(protocol.dacMv(&req.p, r, k)) catch {
+                msg.set("refused: the 1401's driver does not allow sweep {d} ({d} mV at the cell, {d:.1} mV at the DAC; dac_limit_mv is {d}). Nothing of this protocol is played", .{ k + 1, req.p.levelMv(k), protocol.dacMv(&req.p, r, k), self.ced.dac_limit_mv });
+                self.refuseProtocol(req, &msg);
+                return error.DacLimit;
+            };
+        }
+        // Zeros in the stretch, whatever was there: the pulse off; or everything started
+        // again, when nothing plays in step any more.
+        var gap: i64 = 0;
+        const pulse_was_on = self.pulse_playing;
+        if (!self.memdac_alive) {
+            self.fillRegion(0, self.wave_len);
+            gap = (try self.restartTogether()).gap;
+        } else if (self.pulse_playing) {
+            self.fillRegion(0, self.wave_len);
+            self.pulse_playing = false;
+            errdefer self.killAfterFailedWrite();
+            try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+            _ = self.pulse_changes.fetchAdd(1, .release);
+            self.pulse_changed_sample.store(self.sampleNow(), .release);
+        }
+        // The first sweep begins two guards from now: its step can be written in time
+        // however long the time before the step is.
+        run.start = self.sampleNow() + @as(i64, @intCast(protocol.samples(2 * protocol.guard_ms, self.divider.rate)));
+        if (self.family) |*f| f.deinit();
+        self.family = null;
+        self.family_told = 0;
+        if (self.keep_family) {
+            const v_per_count = @as(f64, @floatFromInt(self.adc_range_mv)) / 1000.0 / 32768.0;
+            self.family = try protocol.Family.init(self.gpa, &req.p, t, run.start, .{
+                .channels = self.nch,
+                .current_index = self.current_index,
+                .command_index = self.command_index,
+                .pa_per_count = v_per_count * ced_config.paPerVolt(&self.config.channels[self.current_index]).?,
+                .mv_per_count = v_per_count * r.command_mv_per_v,
+            });
+        }
+        self.proto = run;
+        const p = &req.p;
+        self.protocolEvent(run.start, "protocol", "start run={d} name=\"{s}\" kind={t} first_mv={d} step_mv={d} count={d} repeats={d} pre_ms={d} step_ms={d} post_ms={d} interval_ms={d}", .{
+            run.id, p.name(), p.kind, p.first_mv, p.step_mv, p.count, p.repeats, p.pre_ms, p.step_ms, p.post_ms, p.interval_ms,
+        });
+        var gap_buf: [64]u8 = undefined;
+        self.protocolEvent(run.start, "protocol", "as_played run={d} sweeps={d} pre_samples={d} step_samples={d} post_samples={d} interval_samples={d} command_mv_per_v={d} dac_limit_mv={d} test_pulse_was={s}{s}", .{
+            run.id,                                                                                                  p.sweeps(), t.pre, t.step, t.post, t.interval, r.command_mv_per_v, r.dac_limit_mv, if (pulse_was_on) "on" else "off",
+            if (gap > 0) std.fmt.bufPrint(&gap_buf, " sampling_restarted gap_samples={d}", .{gap}) catch "" else "",
+        });
+        self.protocolEvent(run.start, "protocol", "file run={d} sha256={s} path={s}", .{ run.id, &std.fmt.bytesToHex(req.sha256, .lower), req.path() });
+        self.proto_status = .{ .run = run.id, .state = .running, .start = run.start, .timing = t, .sweeps = @intCast(p.sweeps()) };
+        self.publishProtocol();
+        log.info("protocol \"{s}\": {d} sweeps from sample {d}, one every {d} samples", .{ p.name(), p.sweeps(), run.start, t.interval });
+    }
+
+    /// The Protocol section's Stop: the step is taken out of the memory that plays (the
+    /// 1401 goes on playing zeros, in step), and the run is over. Nothing if none runs.
+    pub fn stopProtocol(self: *CedSource) void {
+        self.endProtocol(.stop, true);
+    }
+
+    /// Ends a run before its last sweep. `write`: zeros are written over a step that is
+    /// in the memory that plays (not when the waveform is being stopped outright, or
+    /// sampling has ended).
+    fn endProtocol(self: *CedSource, reason: protocol.StopReason, write: bool) void {
+        const run = &(self.proto orelse return);
+        if (write and self.memdac_alive and run.in_memory != null) {
+            self.fillRegion(0, self.wave_len);
+            self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]) catch |e| {
+                log.err("taking the protocol's step out of the 1401's memory failed ({t}): the waveform is stopped", .{e});
+                self.killAfterFailedWrite();
+            };
+        }
+        const now = self.sampleNow();
+        const n = run.sweeps();
+        var completed: usize = 0;
+        while (completed < run.begun and now >= run.start + @as(i64, @intCast(completed * run.t.interval + run.t.sweep()))) completed += 1;
+        if (run.begun == 0) {
+            self.protocolEvent(now, "protocol", "stopped before sweep 1 of {d} run={d} reason={t} sweeps_completed=0", .{ n, run.id, reason });
+        } else self.protocolEvent(now, "protocol", "stopped at sweep {d} of {d} run={d} reason={t} sweeps_completed={d}", .{ run.begun, n, run.id, reason, completed });
+        log.info("protocol \"{s}\" stopped at sweep {d} of {d}: {s}", .{ run.req.p.name(), run.begun, n, reason.words() });
+        self.proto_status.state = .stopped;
+        self.proto_status.reason = reason;
+        self.proto_status.begun = @intCast(run.begun);
+        self.proto_status.ended = now;
+        self.publishProtocol();
+        self.proto = null;
+    }
+
+    /// The stretch that plays, with sweep `k`'s step in it and zeros elsewhere (`k` null:
+    /// all zeros), written while it plays.
+    fn writeStep(self: *CedSource, k: ?usize) Error!void {
+        const run = &self.proto.?;
+        @memset(self.wave[0..self.region_len], 0);
+        if (k) |sweep| {
+            const len: i64 = @intCast(self.region_len);
+            const at: usize = @intCast(@mod(run.stepStart(sweep) - self.phase_origin.load(.monotonic), len));
+            const v = run.levels[sweep % run.req.p.count];
+            for (0..run.t.step) |i| self.wave[(at + i) % self.region_len] = v;
+        }
+        errdefer self.killAfterFailedWrite();
+        try self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]);
+    }
+
+    /// A run's next move, after a fetch: the sweeps that have begun are told of, the step
+    /// that has been played is taken out, the next is put in, and the run ends after its
+    /// last sweep. See `runProtocol` for when each write may be made.
+    fn protocolTick(self: *CedSource) void {
+        const run = &(self.proto orelse return);
+        const n = run.sweeps();
+        const rate = self.divider.rate;
+        // Every sample before this one has been taken, and fetched.
+        const fetched: i64 = self.next_sample + @as(i64, @intCast(self.staged_len - self.staged_head));
+        const guard: i64 = @intCast(protocol.samples(protocol.guard_ms, rate));
+        const settle: i64 = @intCast(protocol.samples(protocol.settle_ms, rate));
+        const len: i64 = @intCast(self.region_len);
+
+        while (run.begun < n and fetched > run.start + @as(i64, @intCast(run.begun * run.t.interval))) {
+            const k = run.begun;
+            const v = run.levels[k % run.req.p.count];
+            const dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
+            self.protocolEvent(run.start + @as(i64, @intCast(k * run.t.interval)), "protocol", "sweep run={d} sweep={d} of={d} level_mv={d} dac_mv={d:.3} step_sample={d}", .{ run.id, k + 1, n, run.req.p.levelMv(k), dac_mv, run.stepStart(k) });
+            run.begun += 1;
+            self.proto_status.begun = @intCast(run.begun);
+            self.publishProtocol();
+        }
+
+        var write: ?struct { k: ?usize, deadline: i64 } = null;
+        if (run.in_memory) |j| {
+            if (fetched >= run.stepEnd(j) + settle) {
+                // Out with the step that was played, before the 1401 comes round to it
+                // again; and in with the next, if the 1401 has passed where it goes.
+                const k = j + 1;
+                const with_next = k < n and fetched >= run.stepEnd(k) - len + settle;
+                write = .{ .k = if (with_next) k else null, .deadline = if (with_next) @min(run.stepStart(j) + len, run.stepStart(k)) else run.stepStart(j) + len };
+            }
+        } else if (run.next_write < n) {
+            const k = run.next_write;
+            if (fetched >= run.stepEnd(k) - len + settle) write = .{ .k = k, .deadline = run.stepStart(k) };
+        }
+        if (write) |w| {
+            if (self.sampleNow() + guard > w.deadline) return self.endProtocol(.late, true);
+            self.writeStep(w.k) catch |e| {
+                log.err("writing the protocol's step to the 1401 failed: {t}", .{e});
+                return self.endProtocol(.write_failed, false);
+            };
+            run.in_memory = w.k;
+            if (w.k) |k| run.next_write = k + 1;
+        }
+
+        const end = run.start + @as(i64, @intCast((n - 1) * run.t.interval + run.t.sweep()));
+        if (fetched >= end and run.in_memory == null and run.next_write == n) {
+            self.protocolEvent(end, "protocol", "completed run={d} sweeps={d}", .{ run.id, n });
+            log.info("protocol \"{s}\" completed: {d} sweeps", .{ run.req.p.name(), n });
+            self.proto_status.state = .completed;
+            self.proto_status.ended = end;
+            self.publishProtocol();
+            self.proto = null;
+        }
     }
 
     /// Starts sampling. Frames are numbered from 0 again.
@@ -657,6 +963,7 @@ pub const CedSource = struct {
     /// Stops sampling (`ADCMEM,K;`). Nothing if it is not running.
     /// With a test pulse: the pulse too, the events, and DAC 0 back to 0 V.
     pub fn stop(self: *CedSource) Error!void {
+        self.endProtocol(.sampling_ended, false);
         self.pulse_playing = false;
         self.memdac_alive = false;
         if (self.outputs_live) {
@@ -733,6 +1040,8 @@ pub const CedSource = struct {
                 self.last_fetch_ns = self.last_poll_ns;
                 self.fetches += 1;
                 self.largest_fetch = @max(self.largest_fetch, got);
+                self.protocolTick();
+                // A failed write stopped the waveform; sampling goes on.
             } else if (self.clock.now() - waiting_since > patience_ns) {
                 // As any error of `next`: sampling is stopped.
                 self.stop() catch {};
@@ -750,6 +1059,13 @@ pub const CedSource = struct {
         health.add(&health.samples, n);
         health.add(&health.frames, n);
         if (self.meter) |*m| m.feed(blk.data[0 .. n * self.nch], self, windowDone);
+        if (self.family) |*f| {
+            if (f.feed(blk.first_sample, blk.data[0 .. n * self.nch]) > 0) {
+                while (self.family_told < f.sweeps.len and (f.sweeps[self.family_told].measured or f.sweeps[self.family_told].broken)) : (self.family_told += 1) {
+                    if (self.on_sweep) |tell| tell(self, self.family_told, &f.sweeps[self.family_told]);
+                }
+            }
+        }
     }
 
     fn windowDone(self: *CedSource, meter: *const testpulse.Meter, result: *const testpulse.Result) void {
@@ -1200,10 +1516,11 @@ test "the display's pulse: zeros play from the start; on, off and every change a
     const src = &rig.source;
     var blk = try Block.init(testing.allocator, 2, 64);
     defer blk.deinit(testing.allocator);
-    // 400 ms: every period offered at 20 kHz divides it.
-    try testing.expectEqual(8000, src.region_len);
+    // 800 ms: every period offered at 20 kHz divides it, and it is the longest such
+    // stretch the waveform memory holds.
+    try testing.expectEqual(16_000, src.region_len);
     try src.start(&rig.health);
-    try testing.expectEqualStrings("MEMDAC,I,2,0,16000,0,0,CT,2,25", src.fake.lastMemdac());
+    try testing.expectEqualStrings("MEMDAC,I,2,0,32000,0,0,CT,2,25", src.fake.lastMemdac());
     try testing.expect(src.memdac_alive and !src.pulse_playing);
     try testing.expect(!src.recordInfo().test_pulse.?.playing);
 
@@ -1379,4 +1696,393 @@ test "steps of either sign: from +1 down through -1 to the limit on each side, o
     try testing.expectEqual(starts, src.fake.memdac_starts);
     try src.stop();
     try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
+}
+
+/// A display's source on the fake 1401 and its model cell, playing protocols: the command
+/// channel of every sample read, and the lines for events.tsv.
+const ProtocolRig = struct {
+    rig: PulseRig = .{ .interactive = true },
+    blk: Block = undefined,
+    /// The command channel, sample `base + i` at `cmd[i]`; `have[i]`: it was read.
+    cmd: []i16 = &.{},
+    have: []bool = &.{},
+    next: i64 = 0,
+    events: [64]events.Event = undefined,
+    n_events: usize = 0,
+
+    const seconds = 14;
+
+    fn init(self: *ProtocolRig) !void {
+        try self.rig.init(500);
+        self.rig.source.keep_family = true;
+        self.rig.source.on_window = null;
+        self.blk = try Block.init(testing.allocator, 2, 64);
+        self.cmd = try testing.allocator.alloc(i16, seconds * 20_000);
+        self.have = try testing.allocator.alloc(bool, seconds * 20_000);
+        @memset(self.have, false);
+        try self.rig.source.start(&self.rig.health);
+    }
+
+    fn deinit(self: *ProtocolRig) void {
+        self.rig.source.close();
+        self.blk.deinit(testing.allocator);
+        testing.allocator.free(self.cmd);
+        testing.allocator.free(self.have);
+    }
+
+    fn request(text: []const u8) !protocol.Request {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var msg: protocol.Message = .{};
+        var req: protocol.Request = .{ .p = try protocol.parse(arena_state.allocator(), text, "test", &msg) };
+        const path = "/somewhere/protocols/test.toml";
+        @memcpy(req.path_buf[0..path.len], path);
+        req.path_len = path.len;
+        std.crypto.hash.sha2.Sha256.hash(text, &req.sha256, .{});
+        return req;
+    }
+
+    /// One block more, as the acquisition thread reads it.
+    fn readOne(self: *ProtocolRig) !void {
+        const src = &self.rig.source;
+        try src.readBlock(&self.blk);
+        if (self.blk.first_sample != self.next) try testing.expect(self.blk.first_sample > self.next);
+        for (0..self.blk.len) |i| {
+            const at: usize = @intCast(self.blk.first_sample + @as(i64, @intCast(i)));
+            self.cmd[at] = self.blk.data[2 * i + 1];
+            self.have[at] = true;
+        }
+        self.next = self.blk.first_sample + @as(i64, @intCast(self.blk.len));
+        while (src.takeEvent()) |e| {
+            self.events[self.n_events] = e;
+            self.n_events += 1;
+        }
+    }
+
+    fn readTo(self: *ProtocolRig, sample: i64) !void {
+        while (self.next < sample) try self.readOne();
+    }
+
+    /// Reads until the run is no longer running.
+    fn readOut(self: *ProtocolRig) !void {
+        while (self.rig.source.proto != null) try self.readOne();
+    }
+
+    /// The events whose text begins with `word`.
+    fn count(self: *const ProtocolRig, word: []const u8) usize {
+        var n: usize = 0;
+        for (self.events[0..self.n_events]) |*e| n += @intFromBool(std.mem.startsWith(u8, e.text(), word));
+        return n;
+    }
+
+    fn event(self: *const ProtocolRig, word: []const u8, which: usize) ?*const events.Event {
+        var n: usize = 0;
+        for (self.events[0..self.n_events]) |*e| {
+            if (!std.mem.startsWith(u8, e.text(), word)) continue;
+            if (n == which) return e;
+            n += 1;
+        }
+        return null;
+    }
+
+    /// Every sample read from `from` to `to` is what the protocol `p`, begun at `start`,
+    /// plays there for its first `sweeps` sweeps, and 0 everywhere else.
+    fn expectPlayed(self: *const ProtocolRig, p: *const protocol.Protocol, t: protocol.Timing, start: i64, sweeps: usize, from: i64, to: i64) !void {
+        var s = from;
+        while (s < to) : (s += 1) {
+            if (!self.have[@intCast(s)]) continue;
+            var want: i16 = 0;
+            const d = s - start;
+            if (d >= 0) {
+                const k: usize = @intCast(@divFloor(d, @as(i64, @intCast(t.interval))));
+                const off: usize = @intCast(@mod(d, @as(i64, @intCast(t.interval))));
+                if (k < sweeps and off >= t.pre and off < t.pre + t.step) want = try self.rig.source.ced.dacValue(p.levelMv(k) * 50);
+            }
+            if (want != self.cmd[@intCast(s)]) {
+                std.debug.print("sample {d} ({d} after the run's start): {d}, and {d} was to be played\n", .{ s, d, self.cmd[@intCast(s)], want });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+};
+
+test "a protocol on the fake 1401: every sweep begins exactly one interval after the last, every step is whole and on its samples, and each is a line for events.tsv" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(3000);
+    // The test pulse is on when the protocol is asked for.
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
+    try r.readTo(9000);
+    const starts = src.fake.memdac_starts;
+    const kills = src.fake.memdac_kills;
+
+    const req = try ProtocolRig.request(protocol.example);
+    try src.runProtocol(&req);
+    try testing.expect(!src.pulse_playing);
+    var st: protocol.Status = .{};
+    var seen: u32 = 0;
+    try testing.expect(src.protocol_status.read(&st, &seen));
+    try testing.expectEqual(protocol.State.running, st.state);
+    try testing.expectEqual(1, st.run);
+    try testing.expectEqual(11, st.sweeps);
+    const t = st.timing;
+    try testing.expectEqual(protocol.Timing{ .pre = 400, .step = 2000, .post = 1600, .interval = 10_000 }, t);
+    // The first sweep is a tenth of a second ahead, about.
+    try testing.expect(st.start > r.next and st.start < r.next + 4000);
+    // A second while one runs is refused, and changes nothing.
+    try testing.expectError(error.ProtocolRunning, src.runProtocol(&req));
+
+    try r.readOut();
+    try r.readTo(r.next + 6000);
+    try testing.expect(src.protocol_status.read(&st, &seen));
+    try testing.expectEqual(protocol.State.completed, st.state);
+    try testing.expectEqual(11, st.begun);
+    try testing.expectEqual(st.start + 10 * 10_000 + 4000, st.ended);
+
+    // The command channel: from the run's start to the end of what was read, the eleven
+    // steps on exactly their samples, each of its level, and 0 V everywhere else. The
+    // pulse that was on is off, and stays off.
+    try r.expectPlayed(&req.p, t, st.start, 11, st.start, r.next);
+    try testing.expectEqual(0, src.fake.dacAt(r.rig.clock.now_ns));
+    try testing.expect(!src.pulse_playing and src.memdac_alive);
+    // Nothing was started again or stopped, and nothing beyond the limit was written.
+    try testing.expectEqual(starts, src.fake.memdac_starts);
+    try testing.expectEqual(kills, src.fake.memdac_kills);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expect(src.fake.dac_peak == 0);
+
+    // The lines: the start (the protocol as its file has it), as it was played, the file,
+    // a line a sweep at its first sample, and the end.
+    const start = r.event("start", 0).?;
+    try testing.expectEqual(st.start, start.sample);
+    try testing.expectEqualStrings("protocol", start.kind());
+    try testing.expectEqualStrings("start run=1 name=\"IV steps\" kind=steps first_mv=-10 step_mv=2 count=11 repeats=1 pre_ms=20 step_ms=100 post_ms=80 interval_ms=500", start.text());
+    try testing.expectEqualStrings("as_played run=1 sweeps=11 pre_samples=400 step_samples=2000 post_samples=1600 interval_samples=10000 command_mv_per_v=20 dac_limit_mv=500 test_pulse_was=on", r.event("as_played", 0).?.text());
+    const file = r.event("file", 0).?;
+    try testing.expectEqualStrings("/somewhere/protocols/test.toml", protocol.value(file.text(), "path").?);
+    try testing.expectEqualStrings(&std.fmt.bytesToHex(req.sha256, .lower), protocol.value(file.text(), "sha256").?);
+    try testing.expectEqual(11, r.count("sweep "));
+    for (0..11) |k| {
+        const e = r.event("sweep ", k).?;
+        try testing.expectEqual(st.start + @as(i64, @intCast(k * 10_000)), e.sample);
+        var want_buf: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "{d}", .{k + 1}), protocol.value(e.text(), "sweep").?);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "{d}", .{req.p.levelMv(k)}), protocol.value(e.text(), "level_mv").?);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "{d}", .{e.sample + 400}), protocol.value(e.text(), "step_sample").?);
+    }
+    const done = r.event("completed", 0).?;
+    try testing.expectEqualStrings("completed run=1 sweeps=11", done.text());
+    try testing.expectEqual(st.ended, done.sample);
+    try testing.expectEqual(0, r.count("stopped"));
+
+    // The source's own family (for dimna-headless): every sweep measured on the fake's
+    // model cell (10 megohms into 505), and the slope of the line through them.
+    const fam = &src.family.?;
+    try testing.expectEqual(11, fam.measuredCount());
+    try testing.expectEqual(11, src.family_told);
+    for (fam.sweeps, 0..) |sw, k| try testing.expectApproxEqAbs(req.p.levelMv(k), sw.step_mv, 0.01);
+    try testing.expectApproxEqRel(515.0, fam.fit().?.mohm.?, 0.03);
+}
+
+test "a protocol whose sweeps are further apart than the stretch that plays, and one as quick as may be: the steps are on their samples all the same" {
+    for ([_][]const u8{
+        // A second apart: longer than the 800 ms that play, so a step is taken out in one
+        // write and the next put in by another. Its times make the steps fall across
+        // the stretch's end in some sweeps.
+        "kind = \"steps\"\nfirst_mv = 8\nstep_mv = -4\ncount = 5\npre_ms = 330\nstep_ms = 150\npost_ms = 100\ninterval_ms = 1000\n",
+        // The longest step, and the shortest interval for it.
+        "kind = \"steps\"\nfirst_mv = -3\nstep_mv = 3\ncount = 3\npre_ms = 100\nstep_ms = 650\npost_ms = 50\ninterval_ms = 800\n",
+        // The shortest interval for a short step, twice over.
+        "kind = \"steps\"\nfirst_mv = -10\nstep_mv = 5\ncount = 5\npre_ms = 10\nstep_ms = 50\ninterval_ms = 200\nrepeats = 2\n",
+    }) |text| {
+        var r: ProtocolRig = .{};
+        try r.init();
+        defer r.deinit();
+        const src = &r.rig.source;
+        try r.readTo(5000);
+        const req = try ProtocolRig.request(text);
+        try src.runProtocol(&req);
+        const st = src.proto_status;
+        try r.readOut();
+        try r.readTo(r.next + 20_000);
+        try testing.expectEqual(protocol.State.completed, src.proto_status.state);
+        try r.expectPlayed(&req.p, st.timing, st.start, req.p.sweeps(), 0, r.next);
+        try testing.expectEqual(req.p.sweeps(), r.count("sweep "));
+        try testing.expectEqual(1, r.count("completed"));
+        try testing.expectEqual(req.p.sweeps(), src.family.?.measuredCount());
+    }
+}
+
+test "a protocol with a level beyond the limit is refused whole, and nothing is written to the 1401" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(4000);
+    const uploads = src.fake.to1401s;
+    const commands = src.fake.commands;
+
+    // -9 to +11 mV: ten levels are within the 10 mV the limit allows at the cell.
+    const text = try std.mem.replaceOwned(u8, testing.allocator, protocol.example, "first_mv = -10", "first_mv = -9");
+    defer testing.allocator.free(text);
+    const req = try ProtocolRig.request(text);
+    try testing.expectError(error.ProtocolRefused, src.runProtocol(&req));
+    try testing.expectEqual(uploads, src.fake.to1401s);
+    try testing.expectEqual(commands, src.fake.commands);
+    try testing.expect(src.proto == null);
+    var st: protocol.Status = .{};
+    var seen: u32 = 0;
+    try testing.expect(src.protocol_status.read(&st, &seen));
+    try testing.expectEqual(protocol.State.refused, st.state);
+    try testing.expect(std.mem.indexOf(u8, st.message.get(), "refused: sweep 11 is +11 mV at the cell (550.0 mV at the DAC). dac_limit_mv = 500 at 20 mV/V allows -10 to +10 mV at the cell") != null);
+    try r.readOne();
+    const failed = r.event("name=", 0).?;
+    try testing.expectEqualStrings("protocol_failed", failed.kind());
+    try testing.expect(std.mem.indexOf(u8, failed.text(), "sweep 11 is +11 mV") != null);
+
+    // Were the check before the driver ever wrong (here: told of a limit that is not the
+    // driver's), the driver's own limit refuses the level, again before any write.
+    src.config.dac_limit_mv = 600;
+    try testing.expectError(error.DacLimit, src.runProtocol(&req));
+    try testing.expectEqual(uploads, src.fake.to1401s);
+    try testing.expectEqual(commands, src.fake.commands);
+    try testing.expect(std.mem.indexOf(u8, src.proto_status.message.get(), "the 1401's driver does not allow sweep 11") != null);
+    src.config.dac_limit_mv = 500;
+
+    // Sampling went on, and the command stayed at 0 V throughout.
+    try r.readTo(r.next + 20_000);
+    try r.expectPlayed(&req.p, .{ .pre = 400, .step = 2000, .post = 1600, .interval = 10_000 }, 0, 0, 0, r.next);
+    try testing.expectEqual(0, src.fake.dac_peak);
+    // A protocol the rig's memory cannot play is refused the same way.
+    const long = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 1\nstep_mv = 1\ncount = 2\npre_ms = 10\nstep_ms = 700\ninterval_ms = 2000\n");
+    try testing.expectError(error.ProtocolRefused, src.runProtocol(&long));
+    try testing.expectEqual(uploads, src.fake.to1401s);
+}
+
+test "a protocol stopped in mid-family: Stop takes the step out and the 1401 plays on; F12 stops the waveform and zeroes the DAC; each is logged as stopped at its sweep; a run after F12 starts sampling again" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(4000);
+    const req = try ProtocolRig.request(protocol.example);
+    const starts = src.fake.memdac_starts;
+    const kills = src.fake.memdac_kills;
+
+    // Stop, in the middle of the fourth sweep's step.
+    try src.runProtocol(&req);
+    var st = src.proto_status;
+    try r.readTo(st.start + 3 * 10_000 + 400 + 1000);
+    src.stopProtocol();
+    try testing.expect(src.proto == null and src.memdac_alive);
+    try testing.expectEqual(protocol.State.stopped, src.proto_status.state);
+    try testing.expectEqual(protocol.StopReason.stop, src.proto_status.reason);
+    try testing.expectEqual(4, src.proto_status.begun);
+    try testing.expectEqual(kills, src.fake.memdac_kills);
+    const stopped_at = src.proto_status.ended;
+    try r.readTo(r.next + 20_000);
+    const stop = r.event("stopped", 0).?;
+    try testing.expectEqualStrings("stopped at sweep 4 of 11 run=1 reason=stop sweeps_completed=3", stop.text());
+    try testing.expectEqual(stopped_at, stop.sample);
+    try testing.expectEqual(4, r.count("sweep "));
+    try testing.expectEqual(0, r.count("completed"));
+    // Three sweeps whole; of the fourth what was played before the stop; then 0 V.
+    try r.expectPlayed(&req.p, st.timing, st.start, 3, 0, st.start + 30_000);
+    for (@intCast(stopped_at + 400)..@intCast(r.next)) |i| try testing.expectEqual(0, r.cmd[i]);
+    try testing.expectEqual(0, src.fake.dacAt(r.rig.clock.now_ns));
+    // Stop with nothing running is nothing.
+    src.stopProtocol();
+    try testing.expectEqual(1, r.count("stopped"));
+
+    // F12 (the pulse's kill), in the second sweep's step of a second run.
+    try src.runProtocol(&req);
+    st = src.proto_status;
+    try testing.expectEqual(2, st.run);
+    try testing.expectEqual(starts, src.fake.memdac_starts);
+    try r.readTo(st.start + 10_000 + 400 + 600);
+    const killed = try src.setPulse(.{ .on = false, .kill = true });
+    try testing.expect(killed.killed and !src.memdac_alive and src.proto == null);
+    try testing.expectEqual(kills + 1, src.fake.memdac_kills);
+    try testing.expectEqual(0, src.fake.dacAt(r.rig.clock.now_ns));
+    try testing.expectEqual(protocol.StopReason.kill, src.proto_status.reason);
+    const before = r.next;
+    try r.readTo(r.next + 20_000);
+    try testing.expectEqualStrings("stopped at sweep 2 of 11 run=2 reason=kill sweeps_completed=1", r.event("stopped", 1).?.text());
+    // Whatever was sampled before the kill was fetched within 800 frames; then 0 V.
+    for (@intCast(before + 800)..@intCast(r.next)) |i| try testing.expectEqual(0, r.cmd[i]);
+
+    // A run after it: sampling and the waveform started together again (a gap, told of
+    // in the line), and then the whole family on its samples, counted from the new start.
+    r.rig.clock.now_ns += 3 * std.time.ns_per_ms;
+    const at = r.next;
+    try src.runProtocol(&req);
+    try testing.expectEqual(starts + 1, src.fake.memdac_starts);
+    st = src.proto_status;
+    try testing.expect(src.phase_origin.load(.monotonic) > at);
+    try r.readOut();
+    try r.readTo(r.next + 4000);
+    try testing.expectEqual(protocol.State.completed, src.proto_status.state);
+    try r.expectPlayed(&req.p, st.timing, st.start, 11, src.phase_origin.load(.monotonic), r.next);
+    try testing.expect(std.mem.indexOf(u8, r.event("as_played", 2).?.text(), " sampling_restarted gap_samples=") != null);
+    try testing.expectEqual(0, src.fake.forbidden);
+    try testing.expectEqual(0, src.fake.dac_peak);
+}
+
+test "the test pulse and a protocol do not play together: a protocol switches the pulse off, and the pulse switched on ends the protocol" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(4000);
+    const req = try ProtocolRig.request(protocol.example);
+    try testing.expect((try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 })).in_place);
+    try r.readTo(8000);
+    try src.runProtocol(&req);
+    const st = src.proto_status;
+    try testing.expect(!src.pulse_playing);
+    // From the run's start nothing but the protocol's steps is on the command.
+    try r.readTo(st.start + 2 * 10_000 + 400 + 500);
+    try r.expectPlayed(&req.p, st.timing, st.start, 11, st.start, r.next);
+
+    // The pulse switched on in the third sweep's step: the protocol is over, the pulse
+    // plays, in step with the sampling as ever.
+    const on = try src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 });
+    try testing.expect(on.in_place and src.pulse_playing and src.proto == null);
+    try testing.expectEqual(protocol.StopReason.test_pulse, src.proto_status.reason);
+    const from = r.next + 1000;
+    try r.readTo(from + 20_000);
+    try testing.expectEqualStrings("stopped at sweep 3 of 11 run=1 reason=test_pulse sweeps_completed=2", r.event("stopped", 0).?.text());
+    for (@intCast(from)..@intCast(r.next)) |i| try testing.expectEqual(@as(i16, if (i % 400 < 200) 1638 else 0), r.cmd[i]);
+    try testing.expectEqual(3, r.count("sweep "));
+    // Off: no protocol comes back with it.
+    _ = try src.setPulse(.{ .on = false });
+    const quiet = r.next + 1000;
+    try r.readTo(quiet + 20_000);
+    for (@intCast(quiet)..@intCast(r.next)) |i| try testing.expectEqual(0, r.cmd[i]);
+}
+
+test "a computer too late to write a step in time writes none: the run is stopped, and nothing is played out of its place" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(4000);
+    const req = try ProtocolRig.request(protocol.example);
+    try src.runProtocol(&req);
+    const st = src.proto_status;
+    // Into the third sweep's step; then the reader stands still until 20 ms before the
+    // fourth sweep's step: too near it for the write.
+    try r.readTo(st.start + 2 * 10_000 + 400 + 300);
+    const target = st.start + 3 * 10_000 + 400 - 400;
+    r.rig.clock.now_ns += @intCast(@divFloor((target - r.next) * std.time.ns_per_s, 20_000));
+    try r.readOut();
+    try testing.expectEqual(protocol.State.stopped, src.proto_status.state);
+    try testing.expectEqual(protocol.StopReason.late, src.proto_status.reason);
+    try r.readTo(r.next + 30_000);
+    try testing.expectEqualStrings("stopped at sweep 4 of 11 run=1 reason=late sweeps_completed=3", r.event("stopped", 0).?.text());
+    // Three steps, whole and in place, and no fourth: not a sample of one.
+    try r.expectPlayed(&req.p, st.timing, st.start, 3, 0, r.next);
+    try testing.expect(src.memdac_alive);
 }

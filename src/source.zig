@@ -59,6 +59,24 @@ pub const Source = union(enum) {
             else => error.Unsupported,
         };
     }
+    /// A 1401's protocol, run or stopped (see `CedSource.runProtocol`).
+    pub fn protocol(self: Source, cmd: types.ProtocolCommand) !void {
+        switch (self) {
+            .ced => |c| switch (cmd) {
+                .run => |*req| try c.runProtocol(req),
+                .stop => c.stopProtocol(),
+            },
+            else => return error.Unsupported,
+        }
+    }
+    /// A line for events.tsv the source itself has made (a 1401's protocol: its start,
+    /// each sweep, its end), if there is one. For the acquisition thread.
+    pub fn takeEvent(self: Source) ?@import("events.zig").Event {
+        return switch (self) {
+            .ced => |c| c.takeEvent(),
+            else => null,
+        };
+    }
     /// Gap-free amplifier change. The simulator keeps it in its settings, as the board does,
     /// and reports what was asked for.
     pub fn setAmpLive(self: Source, a: Board.AmpSettings, now_ns: i96) !Board.AmpActual {
