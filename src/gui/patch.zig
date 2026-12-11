@@ -125,6 +125,9 @@ pub const Options = struct {
     period_ms: f64,
     average: usize = 25,
     edge_offset: f64 = 0,
+    /// Volts at the ADC for one count: what `pa_per_count` and `mv_per_count` are made
+    /// from when the scales follow the amplifier (`setScales`). 0: they never change.
+    adc_v_per_bit: f64 = 0,
     /// The samples the 1401 plays over and over (`CedSource.region_len`): a period can be
     /// changed to only if it divides them. 0: any that can be played.
     region_samples: usize = 0,
@@ -212,9 +215,9 @@ pub const Fold = enum { auto, open, closed };
 /// the family (its slope stays), then the section the screen shown needs least (the
 /// Cell's numbers and pulse controls under the sweeps, the protocol's values under the
 /// test pulse), then the other. A section opened or closed by its heading stays so.
-const ColumnPart = enum { amp, hints, prepost, amp_line, plot, cell, values, long_warnings };
+const ColumnPart = enum { amp, hints, prepost, amp_line, plot, cell, values, long_warnings, amp_details, amp_open };
 /// The most `auto_level` can be: everything that gives way has.
-const auto_levels = 8;
+const auto_levels = 10;
 const field_count = std.enums.values(protocol.Field).len;
 
 /// A protocol's values as changed in the window: the file they belong to, the values,
@@ -434,6 +437,35 @@ pub const Patch = struct {
     /// The amplifier's settings were drawn in the last frame, and where its heading was.
     amp_shown: bool = false,
     amp_heading_box: Box = @splat(0),
+    /// Through which the amplifier is asked its mode at Run and at pulse on, and a
+    /// setting is set at Apply (main.zig gives it). Null: nothing is asked or set.
+    amp_gate: ?*mc_poll.Poller = null,
+    /// A script may set the amplifier: it is the imitated one, or the run is the rig's
+    /// check (main.zig).
+    amp_script_ok: bool = false,
+    /// The value stepped or typed to, not yet sent. One at a time.
+    amp_pending: ?mc.Setting = null,
+    amp_typing: bool = false,
+    amp_typed_buf: [8]u8 = undefined,
+    amp_typed_len: usize = 0,
+    /// What came of the last Apply, or why a step was refused.
+    amp_message_buf: [300]u8 = undefined,
+    amp_message_len: usize = 0,
+    amp_message_bad: bool = false,
+    /// The - and + of holding, gain, filter and command; the holding's value; Apply
+    /// and discard. Zero where not drawn.
+    amp_boxes: [4][2]Box = @splat(@splat(@splat(0))),
+    amp_value_box: Box = @splat(0),
+    amp_apply_box: Box = @splat(0),
+    amp_discard_box: Box = @splat(0),
+    /// The amplifier does not answer, and the scales are the last it said.
+    scales_stale: bool = false,
+    /// Which scales are the amplifier's word: the current's, the command's.
+    scales_from_amp: [2]bool = .{ false, false },
+    scale_changes: u32 = 0,
+    /// Why the pulse is off though it was asked for, or was stopped.
+    pulse_note_buf: [300]u8 = undefined,
+    pulse_note_len: usize = 0,
     /// What the last frame showed of them, and where their headings and the values'
     /// buttons were (minus, plus; nothing when not drawn).
     cell_shown: bool = true,
@@ -505,6 +537,261 @@ pub const Patch = struct {
         @memcpy(self.instrument_buf[self.num_instruments][0..cut.len], cut);
         self.instrument_len[self.num_instruments] = cut.len;
         self.num_instruments += 1;
+    }
+
+    // ---- The amplifier: what dimna may set, and what it refuses to play ----
+
+    /// The four settings of the amplifier that can be changed here.
+    pub const AmpField = enum { holding, gain, filter, command };
+
+    fn ampSay(self: *Patch, bad: bool, comptime fmt: []const u8, args: anytype) void {
+        var w: std.Io.Writer = .fixed(&self.amp_message_buf);
+        w.print(fmt, args) catch {};
+        self.amp_message_len = w.buffered().len;
+        self.amp_message_bad = bad;
+    }
+
+    /// The setting as the amplifier last said it is.
+    fn ampCurrent(self: *const Patch, which: AmpField) ?mc.Setting {
+        const s = &self.amp.state;
+        if (!self.amp.has_state) return null;
+        return switch (which) {
+            .holding => .{ .holding_mv = @round((s.holding() orelse return null) * 100) / 100 },
+            .gain => .{ .primary_gain = s.primaryGain() orelse return null },
+            .filter => .{ .primary_filter_hz = mc.besselHz(s.code(.primary_filter) orelse return null) orelse return null },
+            .command => blk: {
+                const c = s.code(.command_sensitivity) orelse return null;
+                break :blk if (c >= 0 and c <= 2) .{ .command_index = @intCast(c) } else null;
+            },
+        };
+    }
+
+    fn ampFieldOf(s: mc.Setting) AmpField {
+        return switch (s) {
+            .holding_mv => .holding,
+            .primary_gain => .gain,
+            .primary_filter_hz => .filter,
+            .command_index => .command,
+        };
+    }
+
+    /// Why `which` cannot be set now; null: it can.
+    pub fn ampSetRefusal(self: *const Patch, which: AmpField) ?[]const u8 {
+        if (self.amp_gate == null or self.amp.link == .off) return "no amplifier is read: nothing can be set";
+        if (!self.amp.answering()) return "the amplifier is not answering: nothing can be set";
+        if (self.amp.state.mode != .vc) return "set from here in voltage clamp only";
+        const running = self.protocolRunning();
+        return switch (which) {
+            // Stepped with the pulse running, as at the rig; a family is at one holding.
+            .holding => if (running) "the holding is not changed while a protocol runs" else null,
+            // Its scale changes with it, which would end the family.
+            .gain => if (running) "the gain is not changed while a protocol runs" else null,
+            .filter => null,
+            // A step that is playing would be another size at the cell at once.
+            .command => if (running or self.on) "the command sensitivity is not changed while the DAC plays: switch the test pulse off first" else null,
+        };
+    }
+
+    /// One step of a setting's pending value, from the pending one or else the present.
+    /// Nothing is sent: `ampApply` sends. With Shift held the holding steps by 1 mV instead
+    /// of 5, and the filter by five corners instead of one.
+    pub fn ampStep(self: *Patch, which: AmpField, by: i32, shift: bool) void {
+        if (self.ampSetRefusal(which)) |why| return self.ampSay(true, "{s}", .{why});
+        const now = self.ampCurrent(which) orelse return self.ampSay(true, "the amplifier's value is not known: nothing can be set", .{});
+        const from = if (self.amp_pending) |p| (if (ampFieldOf(p) == which) p else now) else now;
+        const d: f64 = @floatFromInt(by);
+        const next: mc.Setting = switch (from) {
+            .holding_mv => |mv| .{ .holding_mv = std.math.clamp(@round(mv) + d * @as(f64, if (shift) 1 else 5), -mc.holding_limit_mv, mc.holding_limit_mv) },
+            .primary_gain => |g| blk: {
+                var i: i32 = 0;
+                for (mc.gains, 0..) |x, k| if (x == g) {
+                    i = @intCast(k);
+                };
+                break :blk .{ .primary_gain = mc.gains[@intCast(std.math.clamp(i + by, 0, @as(i32, mc.gains.len - 1)))] };
+            },
+            .primary_filter_hz => |hz| blk: {
+                const i = (mc.filterIndex(hz) orelse 47) + by * @as(i32, if (shift) 5 else 1);
+                // Bypass (no filter at all) is not stepped into: it can be typed at Commander.
+                break :blk .{ .primary_filter_hz = mc.besselHz(std.math.clamp(i, 1, mc.filter_index_max)).? };
+            },
+            .command_index => |c| .{ .command_index = @intCast(std.math.clamp(@as(i32, c) + by, 0, 2)) },
+        };
+        self.amp_typing = false;
+        self.ampPend(next);
+    }
+
+    /// The pending value: what Apply would send. One that is what the amplifier has is none.
+    pub fn ampPend(self: *Patch, what: mc.Setting) void {
+        const which = ampFieldOf(what);
+        self.amp_message_len = 0;
+        const now = self.ampCurrent(which);
+        self.amp_pending = if (now != null and std.meta.eql(now.?, what)) null else what;
+    }
+
+    pub fn ampDiscard(self: *Patch) void {
+        self.amp_pending = null;
+        self.amp_typing = false;
+        self.amp_message_len = 0;
+    }
+
+    /// Apply: the pending value is sent to the amplifier and read back, and the section
+    /// says what came of it. This is the one place a setting of the amplifier is asked
+    /// to be changed: a press on Apply, or Enter while a value is pending.
+    pub fn ampApply(self: *Patch) void {
+        const want = self.amp_pending orelse return;
+        const which = ampFieldOf(want);
+        if (self.ampSetRefusal(which)) |why| {
+            self.amp_pending = null;
+            return self.ampSay(true, "{s}", .{why});
+        }
+        switch (want) {
+            .holding_mv => |mv| if (!(@abs(mv) <= mc.holding_limit_mv)) {
+                self.amp_pending = null;
+                return self.ampSay(true, "a holding beyond {d} mV either way is not set from here", .{mc.holding_limit_mv});
+            },
+            else => {},
+        }
+        const gate = self.amp_gate.?;
+        const answer = gate.ask(.{ .set = want }, 1500);
+        self.amp_pending = null;
+        self.amp_typing = false;
+        self.ampSay(!answer.ok, "{s}{s}", .{ if (answer.ok) "set: " else "", answer.text() });
+        // As the amplifier reads now, at once.
+        var seen: u32 = 0;
+        _ = gate.read(&self.amp, &seen);
+    }
+
+    /// A script's step (`amp=holding:-10`): the value pended and applied, as the two
+    /// presses would. Only with the imitated amplifier, unless the run was started for
+    /// the rig's check (DIMNA_RIG_CHECK_MULTICLAMP_SET=1; main.zig).
+    pub fn ampScript(self: *Patch, what: mc.Setting) void {
+        if (!self.amp_script_ok) {
+            log.err("a script may set the amplifier only when it is the imitated one (DIMNA_TEST_MULTICLAMP=fake): nothing was sent", .{});
+            return self.ampSay(true, "a script may not set a real amplifier: nothing was sent", .{});
+        }
+        self.ampPend(what);
+        if (self.amp_pending == null) return;
+        self.ampApply();
+        log.info("script: amplifier: {s}", .{self.amp_message_buf[0..self.amp_message_len]});
+    }
+
+    /// The holding's value is typed: click on it.
+    pub fn ampStartTyping(self: *Patch) void {
+        if (self.ampSetRefusal(.holding)) |why| return self.ampSay(true, "{s}", .{why});
+        self.amp_typing = true;
+        self.amp_typed_len = 0;
+        self.amp_pending = null;
+    }
+
+    /// Enter and Esc while a value of the amplifier is pending or typed, and the digits
+    /// of one being typed. Enter sends; Esc discards. Called before the display's keys.
+    pub fn takeAmpKeys(self: *Patch, in: *Input) void {
+        if (!self.amp_typing and self.amp_pending == null) return;
+        var enter = false;
+        var esc = false;
+        var kept: usize = 0;
+        for (in.keys[0..in.num_keys]) |k| {
+            if (k.isNamed(.enter)) {
+                enter = true;
+            } else if (k.isNamed(.escape)) {
+                esc = true;
+            } else if (self.amp_typing and k.isNamed(.backspace)) {
+                self.amp_typed_len -|= 1;
+            } else if (!self.amp_typing) {
+                in.keys[kept] = k;
+                kept += 1;
+            }
+        }
+        in.num_keys = kept;
+        if (self.amp_typing) {
+            for (in.text[0..in.text_len]) |ch| {
+                const ok = (ch >= '0' and ch <= '9') or ch == '.' or (ch == '-' and self.amp_typed_len == 0);
+                if (ok and self.amp_typed_len < self.amp_typed_buf.len) {
+                    self.amp_typed_buf[self.amp_typed_len] = ch;
+                    self.amp_typed_len += 1;
+                }
+            }
+            in.text_len = 0;
+        }
+        if (esc) return self.ampDiscard();
+        if (!enter) return;
+        if (self.amp_typing) {
+            self.amp_typing = false;
+            if (self.amp_typed_len == 0) return;
+            const mv = std.fmt.parseFloat(f64, self.amp_typed_buf[0..self.amp_typed_len]) catch return self.ampSay(true, "not a number", .{});
+            if (!(@abs(mv) <= mc.holding_limit_mv)) return self.ampSay(true, "a holding beyond {d} mV either way is not set from here", .{mc.holding_limit_mv});
+            self.ampPend(.{ .holding_mv = mv });
+            // Typed and Enter: the value is pending, and one more Enter (or Apply) sends it.
+            return;
+        }
+        self.ampApply();
+    }
+
+    /// Why a command in mV cannot be played now, with a `[multiclamp]` table in the
+    /// config: the amplifier, asked this moment, does not report voltage clamp for the
+    /// channel, or does not answer, or its command input is off
+    /// (multiclamp_poll.zig's `outputRefusal`). Null: it can be played, or the config has
+    /// no such table and dimna knows nothing of the amplifier.
+    pub fn outputRefusal(self: *Patch, buf: []u8) ?[]const u8 {
+        if (self.amp.link == .off) return null;
+        if (self.amp_gate) |g| if (mc_poll.outputRefusal(g, buf)) |why| return why;
+        if (self.amp_gate == null) {
+            if (!self.amp.answering()) return mc_poll.not_answering_refusal;
+            if (self.amp.state.mode != .vc) return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}), not voltage clamp", .{ self.amp.state.mode.words(), self.amp.state.mode.name() }) catch "the amplifier is not in voltage clamp";
+        }
+        if (!(self.o.command_mv_per_v > 0)) return "the amplifier's external command input is off: set it to 20 or 100 mV/V";
+        return null;
+    }
+
+    /// The scales in force, as main.zig follows the amplifier (multiclamp_poll.zig's
+    /// `Scales`), every turn. A change of the current's scale: the samples from here on
+    /// are read with the new one, and the window being measured is let go (its pulses
+    /// were taken at the old scale): no point on the strip from it, and the 25 pulses
+    /// are counted afresh. A change of the command's: the pulse is stopped (a step that
+    /// plays would be another size at the cell), a protocol too, and the amplitude is
+    /// kept within what the limit at the DAC now allows at the cell.
+    pub fn setScales(self: *Patch, s: mc_poll.Scales) void {
+        self.scales_stale = s.stale;
+        self.scales_from_amp = .{ s.pa_from_amp, s.command_from_amp };
+        const vpc = self.o.adc_v_per_bit;
+        if (!(vpc > 0)) return;
+        const pa_now = self.o.pa_per_count / vpc;
+        const pa_changed = s.pa_per_v > 0 and @abs(s.pa_per_v - pa_now) > 1e-9 * @abs(pa_now);
+        const cmd_changed = s.command_mv_per_v != self.o.command_mv_per_v;
+        if (!pa_changed and !cmd_changed) return;
+        if (pa_changed) self.o.pa_per_count = vpc * s.pa_per_v;
+        if (cmd_changed) {
+            const was = self.o.command_mv_per_v;
+            self.o.command_mv_per_v = s.command_mv_per_v;
+            if (s.command_mv_per_v > 0) self.o.mv_per_count = vpc * s.command_mv_per_v;
+            if (self.on) {
+                self.on = false;
+                self.killed = true;
+                self.request = .{ .on = false, .kill = true };
+                self.setPulseNote("the amplifier's command sensitivity changed ({d} to {d} mV/V): the pulse was stopped", .{ was, s.command_mv_per_v });
+            }
+            if (self.protocolRunning()) self.proto_ask = .stop;
+            const most = self.maxAmplitude();
+            if (most >= 1) self.amplitude_mv = std.math.clamp(self.amplitude_mv, -most, most);
+            self.typing = null;
+        }
+        self.meter.settings.pa_per_count = self.o.pa_per_count;
+        self.meter.settings.mv_per_count = self.o.mv_per_count;
+        // What was being averaged was at the old scale: let go, and measured afresh a
+        // little after now (`feed` begins the window again once past `clean_from`;
+        // `windowDone` gives no point while settling).
+        self.meter.reset();
+        self.len = 0;
+        self.buf_first = self.next;
+        self.clean_from = self.next + @as(i64, @intFromFloat(0.05 * self.o.sample_rate));
+        self.settling = true;
+        self.scale_changes += 1;
+    }
+
+    fn setPulseNote(self: *Patch, comptime fmt: []const u8, args: anytype) void {
+        var w: std.Io.Writer = .fixed(&self.pulse_note_buf);
+        w.print(fmt, args) catch {};
+        self.pulse_note_len = w.buffered().len;
     }
 
     /// The amplifier as main.zig last read it from the poller, and what the config
@@ -586,8 +873,13 @@ pub const Patch = struct {
             .plot => 5,
             .cell => if (steps) 6 else 7,
             .values => if (steps) 7 else 6,
-            // Last, the amplifier's warnings are said in a line each instead of in full.
-            .long_warnings => 8,
+            // Then the amplifier's settings opened by hand keep only those that can be
+            // set here (and a change pending).
+            .amp_details => 8,
+            // Last, the amplifier's warnings and a refusal are said in a short line
+            // instead of in full; and at the very last the settings fold again.
+            .long_warnings => 9,
+            .amp_open => 10,
         };
         return self.auto_level < at;
     }
@@ -787,7 +1079,7 @@ pub const Patch = struct {
         if (!entry.usable or !self.amp.answering() or self.amp.state.mode == .vc) return null;
         const w = self.workingProtocol() orelse return null;
         if (w.kind != .steps) return null;
-        return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}): this protocol's steps are in mV, for voltage clamp. Run is not held back.", .{ self.amp.state.mode.words(), self.amp.state.mode.name() }) catch null;
+        return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}): this protocol's steps are in mV, for voltage clamp. Run will be refused.", .{ self.amp.state.mode.words(), self.amp.state.mode.name() }) catch null;
     }
 
     /// Run would be carried out now.
@@ -835,6 +1127,13 @@ pub const Patch = struct {
             // (A file that is not a protocol says so in its own line already.)
             if (e.usable) self.proto_message = msg;
             if (e.usable) log.warn("protocol \"{s}\" ({s}): {s}. Nothing was asked of the 1401", .{ e.request.p.name(), e.request.path(), msg.get() });
+            return;
+        }
+        // With a [multiclamp] table: only while the amplifier, asked now, says voltage clamp.
+        var why_buf: [300]u8 = undefined;
+        if (self.outputRefusal(&why_buf)) |why| {
+            self.proto_message.set("Run refused: {s}", .{why});
+            log.warn("protocol \"{s}\" ({s}): refused: {s}. Nothing was asked of the 1401", .{ e.request.p.name(), e.request.path(), why });
             return;
         }
         self.typing = null;
@@ -1057,8 +1356,8 @@ pub const Patch = struct {
     pub fn stepsScale(self: *const Patch) StepsY {
         if (self.steps_y) |y| return y;
         const fam = &(self.family orelse return .{ .centre = 0, .step = 5 });
-        const lo = @as(f64, @floatFromInt(fam.cur_min)) * self.o.pa_per_count;
-        const hi = @as(f64, @floatFromInt(fam.cur_max)) * self.o.pa_per_count;
+        const lo = @as(f64, @floatFromInt(fam.cur_min)) * fam.pa_per_count;
+        const hi = @as(f64, @floatFromInt(fam.cur_max)) * fam.pa_per_count;
         const need = @max((hi - lo) / 2 * 1.1, 1);
         var step: i32 = 0;
         while (step < y_step_most and stepValue(step) < need) step += 1;
@@ -1113,8 +1412,8 @@ pub const Patch = struct {
             lo = @min(lo, v);
             hi = @max(hi, v);
         }
-        const lo_pa = @as(f64, @floatFromInt(lo)) * self.o.pa_per_count;
-        const hi_pa = @as(f64, @floatFromInt(hi)) * self.o.pa_per_count;
+        const lo_pa = @as(f64, @floatFromInt(lo)) * fam.pa_per_count;
+        const hi_pa = @as(f64, @floatFromInt(hi)) * fam.pa_per_count;
         // The middle on a whole division, so that the labels are round numbers; a step
         // wider if that leaves no room.
         const need = @max((hi_pa - lo_pa) / 2 * 1.15, 1);
@@ -1312,6 +1611,16 @@ pub const Patch = struct {
     }
 
     pub fn setOn(self: *Patch, on: bool) void {
+        self.pulse_note_len = 0;
+        // With a [multiclamp] table: on only while the amplifier says voltage clamp.
+        if (on and !self.on) {
+            var why_buf: [300]u8 = undefined;
+            if (self.outputRefusal(&why_buf)) |why| {
+                self.setPulseNote("pulse not switched on: {s}", .{why});
+                log.warn("test pulse not switched on: {s}", .{why});
+                return;
+            }
+        }
         self.on = on;
         // The pulse is looked at on the sealing screen. (Switched on, it ends a protocol
         // that is running: the 1401's source sees to that, and says so.)
@@ -2279,7 +2588,8 @@ pub const Patch = struct {
         const first: usize = @intFromFloat(@max(0, @floor(span[0])));
         const last: usize = @min(counts.len - 1, @as(usize, @intFromFloat(@ceil(span[1]))));
         if (first >= last) return none;
-        const per: f64 = if (command) self.o.mv_per_count else self.o.pa_per_count;
+        // The family's own scales: those of when it was played.
+        const per: f64 = if (command) fam.mv_per_count else fam.pa_per_count;
         const values = self.scratch[0 .. last - first + 1];
         for (values, counts[first .. last + 1]) |*v, n| v.* = @floatCast(@as(f64, @floatFromInt(n)) * per);
         const px: f64 = view.w / (span[1] - span[0]);
@@ -2346,12 +2656,12 @@ pub const Patch = struct {
         }
         if (lib.more) ui.text(std.fmt.bufPrint(&text, "(only the first {d} files are listed)", .{lib.n}) catch "", theme.text_dim);
         ui.newline();
-        // Steps in mV, and the amplifier says it is not in voltage clamp: said, and
-        // Run is left as it is (a warning, for now).
-        if (self.ampModeWarning(&text)) |line| {
-            ui.text(if (self.autoShown(.long_warnings)) line else "amplifier not in voltage clamp; steps are in mV", theme.text_warn);
+        // Steps in mV, and the amplifier says it is not in voltage clamp: said before
+        // Run is pressed (Run asks the amplifier afresh, and is refused).
+        if (self.proto_message.len == 0) if (self.ampModeWarning(&text)) |line| {
+            ui.text(if (self.autoShown(.long_warnings)) line else "amplifier not in voltage clamp: Run refused", theme.text_warn);
             ui.newline();
-        }
+        };
 
         const running = self.protocolRunning();
         var refusal: protocol.Message = .{};
@@ -2394,7 +2704,8 @@ pub const Patch = struct {
             ui.newline();
         }
         if (self.proto_message.len > 0 and !(refused and std.mem.eql(u8, self.proto_message.get(), refusal.get()))) {
-            ui.text(self.proto_message.get(), theme.text_warn);
+            const msg = self.proto_message.get();
+            ui.text(if (self.autoShown(.long_warnings) or !std.mem.startsWith(u8, msg, "Run refused: ")) msg else "Run refused: see the log", theme.text_warn);
             ui.newline();
         }
         self.drawValues(ui, batch, line_h, working, edited, running);
@@ -2757,6 +3068,11 @@ pub const Patch = struct {
             else
                 "test pulse off: DAC 0 is at 0 V", if (self.on) theme.text_dim else theme.text_warn);
             ui.newline();
+            // Why it is off though it was asked for: said folded too.
+            if (self.pulse_note_len > 0 and !self.on) {
+                ui.text(if (self.autoShown(.long_warnings)) self.pulse_note_buf[0..self.pulse_note_len] else "pulse not switched on: see the log", theme.text_warn);
+                ui.newline();
+            }
             self.drawAmplifier(&ui, batch, x0, right, line_h);
             self.drawProtocol(&ui, batch, x0, right, line_h);
             self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
@@ -2824,6 +3140,10 @@ pub const Patch = struct {
                 plus(self.amplitude_mv), self.amplitude_mv / self.o.command_mv_per_v * 1000, self.o.dac_limit_mv, self.maxAmplitude(),
             }) catch "", theme.text_dim);
         } else ui.text("off: DAC 0 is at 0 V", theme.text_warn);
+        if (self.pulse_note_len > 0 and !self.on) {
+            ui.newline();
+            ui.text(self.pulse_note_buf[0..self.pulse_note_len], theme.text_warn);
+        }
         ui.newline();
         if (self.killed) {
             ui.text("Stopped (F12). On or Run starts sampling again: a gap.", theme.text_warn);
@@ -2868,11 +3188,19 @@ pub const Patch = struct {
             ui.x = ui.left;
             return;
         }
-        self.amp_shown = can_open and self.foldShown(self.amp_fold, .amp);
+        self.amp_shown = can_open and switch (self.amp_fold) {
+            .auto => self.autoShown(.amp),
+            .open => self.autoShown(.amp_open),
+            .closed => false,
+        };
+        const no_room = can_open and self.amp_fold == .open and !self.amp_shown;
         self.amp_heading_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} Amplifier")) + 18, line_h + 8 };
         if (ui.heading("Amplifier", self.amp_shown) and can_open) self.amp_fold = if (self.amp_shown) .closed else .open;
         ui.indent = self.amp_heading_box[2] + 6;
-        ui.text(a.statusLine(&text, .screen), switch (a.link) {
+        // Open in a window too low for all of it: what can be set here only, and the
+        // summary (which those rows show) gives its line to saying so.
+        const compact = self.amp_shown and !self.autoShown(.amp_details);
+        if (compact and a.link == .answering) ui.text("the rest folded: no room", theme.text_dim) else ui.text(a.statusLine(&text, .screen), switch (a.link) {
             .off, .absent => theme.text_dim,
             .lost => theme.text_warn,
             .answering => theme.text_bright,
@@ -2880,8 +3208,30 @@ pub const Patch = struct {
         ui.newline();
         ui.indent = 0;
         // The config against the amplifier: said whether the section is open or not.
+        if (no_room) {
+            ui.text("no room for its settings in a window this low", theme.text_dim);
+            ui.newline();
+        }
+        if (self.scales_stale) {
+            ui.text(std.fmt.bufPrint(&text, "scales kept as it last said: {d} pA/V, {d} mV/V", .{ @round(self.o.pa_per_count / @max(self.o.adc_v_per_bit, 1e-30) * 1000) / 1000, self.o.command_mv_per_v }) catch "", theme.text_warn);
+            ui.newline();
+        }
+        if (self.amp_message_len > 0) {
+            ui.text(self.amp_message_buf[0..self.amp_message_len], if (self.amp_message_bad) theme.text_warn else theme.text_bright);
+            ui.newline();
+        }
+        // What dimna uses against what the amplifier is set to: where it follows the
+        // amplifier they are the same, and nothing is said.
         var warn_bufs: [2][320]u8 = undefined;
-        const warnings = self.amp_expect.warnings(a, &warn_bufs);
+        // (Followed: the amplifier's own, from this turn or the next.)
+        var in_force = self.amp_expect;
+        if (in_force.primary) |*pr| if (pr.units == .pA and self.scales_from_amp[0]) if (a.state.primaryScale()) |k| if (k.units == .pA) {
+            pr.per_volt = k.per_volt;
+        };
+        if (in_force.command_mv_per_v != null and self.scales_from_amp[1]) if (a.state.commandScale()) |k| if (k.units == .mV) {
+            in_force.command_mv_per_v = k.per_volt;
+        };
+        const warnings = in_force.warnings(a, &warn_bufs);
         if (self.autoShown(.long_warnings)) {
             for (warnings) |line| if (line) |l| {
                 ui.text(l, theme.text_warn);
@@ -2921,22 +3271,119 @@ pub const Patch = struct {
             }
         }.f;
         if (a.link == .lost) row.put("", "as last read:");
-        row.put("mode", std.fmt.bufPrint(&text, "{s}   {s}", .{ s.mode.name(), s.mode.words() }) catch "");
-        // In voltage clamp the holding and the pipette offset are one DAC: one number.
-        row.put("holding", if (s.mode == .vc)
-            std.fmt.bufPrint(&text, "{s}   (with pipette offset)", .{val(&v[0], s, .holding)}) catch ""
-        else
-            val(&v[0], s, .holding));
-        row.put("Rf", val(&v[0], s, .feedback_resistor));
-        {
+        if (!compact or a.link != .answering or a.state.mode != .vc) row.put("mode", std.fmt.bufPrint(&text, "{s}   {s}{s}Rf {s}", .{ s.mode.name(), s.mode.words(), dot, val(&v[0], s, .feedback_resistor) }) catch "");
+        // The four that can be set here, each with its steps; a value that is pending
+        // is shown in its place, and under it what it was, with Apply and discard.
+        const settable = [_]struct { which: AmpField, label: []const u8, field: mc.Field }{
+            .{ .which = .holding, .label = "holding", .field = .holding },
+            .{ .which = .gain, .label = "gain", .field = .primary_gain },
+            .{ .which = .filter, .label = "filter", .field = .primary_filter },
+            .{ .which = .command, .label = "command", .field = .command_sensitivity },
+        };
+        const can_set = a.link == .answering and s.mode == .vc and self.amp_gate != null;
+        const value_w = @round(batch.font.width("-200.00 mV_")) + 8;
+        const btn = @round(batch.font.width("+")) + 18;
+        self.amp_boxes = @splat(@splat(@splat(0)));
+        self.amp_value_box = @splat(0);
+        self.amp_apply_box = @splat(0);
+        self.amp_discard_box = @splat(0);
+        for (settable, 0..) |st, k| {
+            if (!can_set) {
+                // Shown only: current clamp, or the amplifier is not answering.
+                row.put(st.label, switch (st.which) {
+                    .filter => std.fmt.bufPrint(&text, "{s} {s}{s}{s}", .{ val(&v[0], s, .primary_filter_type), val(&v[1], s, .primary_filter), dot, val(&v[2], s, .primary_ac_coupling) }) catch "",
+                    else => val(&v[0], s, st.field),
+                });
+                continue;
+            }
+            const pending: ?mc.Setting = if (self.amp_pending) |p| (if (ampFieldOf(p) == st.which) p else null) else null;
+            ui.x = ui.left;
+            _ = ui.textAt(ui.x, ui.y + 4, st.label, theme.text_dim);
+            ui.x = ui.left + label_w;
+            self.amp_boxes[k][0] = .{ ui.x, ui.y, btn, line_h + 8 };
+            var by: i32 = 0;
+            if (ui.button("-", false)) by = -1;
+            const typing = st.which == .holding and self.amp_typing;
+            if (st.which == .holding) self.amp_value_box = .{ ui.x, ui.y, value_w, line_h + 8 };
+            var shown: []const u8 = val(&v[0], s, st.field);
+            if (pending) |p| {
+                var ps = s.*;
+                switch (p) {
+                    .holding_mv => |mv| shown = std.fmt.bufPrint(&v[0], "{d} mV", .{mv}) catch "",
+                    .primary_gain => |g| shown = std.fmt.bufPrint(&v[0], "{d}", .{g}) catch "",
+                    .primary_filter_hz => |hz| {
+                        ps.codes[@backingInt(mc.Field.primary_filter)] = mc.filterIndex(hz) orelse 0;
+                        shown = mc.valueText(&v[0], &ps, .primary_filter, .screen);
+                    },
+                    .command_index => |c| {
+                        ps.codes[@backingInt(mc.Field.command_sensitivity)] = c;
+                        shown = mc.valueText(&v[0], &ps, .command_sensitivity, .screen);
+                    },
+                }
+            }
+            if (typing) {
+                ui.fill(ui.x, ui.y, value_w, line_h + 8, theme.button_on);
+                ui.value_colour = theme.text_bright;
+                ui.value(std.fmt.bufPrint(&v[1], "{s}_", .{self.amp_typed_buf[0..self.amp_typed_len]}) catch "", value_w);
+            } else {
+                if (st.which == .holding and ui.clicked and inBox(self.amp_value_box, .{ ui.mouse_x, ui.mouse_y })) self.ampStartTyping();
+                ui.value_colour = if (pending != null) theme.text_warn else null;
+                ui.value(shown, value_w);
+            }
+            ui.value_colour = null;
+            self.amp_boxes[k][1] = .{ ui.x, ui.y, btn, line_h + 8 };
+            if (ui.button("+", false)) by = 1;
+            if (by != 0) self.ampStep(st.which, by, self.shift_held);
+            ui.x += 8;
+            // Beside it, what there is room for: in full, short, or nothing.
+            const room = ui.width - 8 - ui.x;
+            const side: [2][]const u8, const side_colour = switch (st.which) {
+                .holding => .{ .{ "with pipette offset", "+ offset" }, theme.text_dim },
+                .gain => blk: {
+                    var w: std.Io.Writer = .fixed(&text);
+                    w.print("{s}", .{val(&v[1], s, .primary_signal)}) catch {};
+                    const at = w.buffered().len;
+                    if (s.primaryScale()) |sc| w.print("{s}{d} {t}/V", .{ dot, @round(sc.per_volt * 1000) / 1000, sc.units }) catch {};
+                    break :blk .{ .{ w.buffered(), if (w.buffered().len > at) w.buffered()[at + dot.len ..] else "" }, colour };
+                },
+                .filter => .{ .{ std.fmt.bufPrint(&v[3], "{s}{s}{s}", .{ val(&v[1], s, .primary_filter_type), dot, val(&v[2], s, .primary_ac_coupling) }) catch "", val(&v[4], s, .primary_filter_type) }, colour },
+                .command => .{ .{ "", "" }, colour },
+            };
+            for (side) |t| if (t.len > 0 and batch.font.width(t) <= room) {
+                _ = ui.textAt(ui.x, ui.y + 4, t, side_colour);
+                break;
+            };
+            ui.x = ui.left;
+            ui.y += line_h + 10;
+            if (pending != null) {
+                ui.x = ui.left + label_w;
+                const line = std.fmt.bufPrint(&text, "was {s}, will be {s}", .{ val(&v[1], s, st.field), shown }) catch "";
+                ui.x = ui.textAt(ui.x, ui.y + 4, line, theme.text_warn) + 12;
+                ui.indent = label_w;
+                ui.fit(ui.buttonWidth("Apply   Enter"));
+                self.amp_apply_box = .{ ui.x, ui.y, ui.buttonWidth("Apply   Enter"), line_h + 8 };
+                if (ui.button("Apply   Enter", true)) self.ampApply();
+                ui.fit(ui.buttonWidth("discard   Esc"));
+                self.amp_discard_box = .{ ui.x, ui.y, ui.buttonWidth("discard   Esc"), line_h + 8 };
+                if (ui.button("discard   Esc", false)) self.ampDiscard();
+                ui.indent = 0;
+                ui.x = ui.left;
+                ui.y += line_h + 10;
+            }
+        }
+        // In a low window, what cannot be set here gives way before the section folds.
+        if (compact) {
+            ui.indent = 0;
+            ui.y += 4;
+            return;
+        }
+        if (!can_set) {
             var w: std.Io.Writer = .fixed(&text);
-            w.print("{s}{s}gain {s}", .{ val(&v[0], s, .primary_signal), dot, val(&v[1], s, .primary_gain) }) catch {};
-            if (s.primaryScale()) |k| w.print("{s}{d} {t}/V", .{ dot, @round(k.per_volt * 1000) / 1000, k.units }) catch {};
+            w.print("{s}", .{val(&v[0], s, .primary_signal)}) catch {};
+            if (s.primaryScale()) |sc| w.print("{s}{d} {t}/V", .{ dot, @round(sc.per_volt * 1000) / 1000, sc.units }) catch {};
             row.put("primary", w.buffered());
         }
-        row.put("filter", std.fmt.bufPrint(&text, "{s} {s}{s}{s}", .{ val(&v[0], s, .primary_filter_type), val(&v[1], s, .primary_filter), dot, val(&v[2], s, .primary_ac_coupling) }) catch "");
         row.put("secondary", std.fmt.bufPrint(&text, "gain {s}{s}lowpass {s}", .{ val(&v[0], s, .secondary_gain), dot, val(&v[1], s, .secondary_lowpass) }) catch "");
-        row.put("command", val(&v[0], s, .command_sensitivity));
         if (s.mode == .vc) {
             row.put("whole cell", std.fmt.bufPrint(&text, "{s}{s}{s}{s}{s}", .{ val(&v[0], s, .whole_cell), dot, val(&v[1], s, .whole_cell_cm), dot, val(&v[2], s, .whole_cell_rs) }) catch "");
             row.put("Rs comp", std.fmt.bufPrint(&text, "{s}{s}corr {s}{s}pred {s}", .{ val(&v[0], s, .rs_bandwidth), dot, val(&v[1], s, .rs_correction), dot, val(&v[2], s, .rs_prediction) }) catch "");
@@ -2953,7 +3400,7 @@ pub const Patch = struct {
         else
             "\u{2013}");
         const dim: Row = .{ .ui = ui, .label_w = 0, .line_h = line_h, .colour = theme.text_dim };
-        dim.put("", std.fmt.bufPrint(&text, "s/n {s}{s}firmware {s}{s}read only", .{ a.ident.serialNumber(), dot, a.ident.firmwareVersion(), dot }) catch "");
+        dim.put("", std.fmt.bufPrint(&text, "s/n {s}{s}firmware {s}", .{ a.ident.serialNumber(), dot, a.ident.firmwareVersion() }) catch "");
         ui.indent = 0;
         ui.y += 4;
     }
@@ -3243,6 +3690,10 @@ pub const TestRig = struct {
     asked: ?dimna.types.ProtocolCommand = null,
     runs_asked: usize = 0,
     dir: ?testing.TmpDir = null,
+    /// What the imitated amplifier makes of a volt: pA of its primary output, and mV at
+    /// the cell of its command input (a gain or a sensitivity changed: `setScales`).
+    pa_per_v: f64 = 2000,
+    cmd_mv_per_v: f64 = 20,
 
     const v_per_count = 5.0 / 32768.0;
 
@@ -3255,6 +3706,7 @@ pub const TestRig = struct {
                 .command_index = 1,
                 .pa_per_count = v_per_count * 2000,
                 .mv_per_count = v_per_count * 20,
+                .adc_v_per_bit = v_per_count,
                 .command_mv_per_v = 20,
                 .dac_limit_mv = 300,
                 .amplitude_mv = 5,
@@ -3274,7 +3726,7 @@ pub const TestRig = struct {
     fn take(self: *TestRig) ?dimna.types.PulseCommand {
         const cmd = self.patch.takeRequest() orelse return null;
         if (!cmd.on) self.step = 0 else {
-            self.step = @intFromFloat(@round(cmd.amplitude_mv / 20 / v_per_count));
+            self.step = @intFromFloat(@round(cmd.amplitude_mv / self.cmd_mv_per_v / v_per_count));
             self.period = @intFromFloat(cmd.period_ms * 20);
         }
         self.patch.applied(self.patch.sent, self.n, self.origin);
@@ -3366,18 +3818,18 @@ pub const TestRig = struct {
             // behind an access resistance, the charging current on top of it.
             var pa = mv / (c.ra + c.rm) * 1000 + c.noise * gaussian(@intCast(i));
             if (self.protocolEdge(i)) |e| pa += e.jump_pa;
-            return .{ @intFromFloat(std.math.clamp(@round(pa / 2000 / v_per_count), -32768, 32767)), @intFromFloat(@round(mv / 20 / v_per_count)) };
+            return .{ @intFromFloat(std.math.clamp(@round(pa / self.pa_per_v / v_per_count), -32768, 32767)), @intFromFloat(@round(mv / self.cmd_mv_per_v / v_per_count)) };
         }
         if (self.protocolEdge(i)) |e| {
             // After a protocol's step: the capacitance discharging (the tail).
             const pa = e.jump_pa + c.noise * gaussian(@intCast(i));
-            return .{ @intFromFloat(std.math.clamp(@round(pa / 2000 / v_per_count), -32768, 32767)), 0 };
+            return .{ @intFromFloat(std.math.clamp(@round(pa / self.pa_per_v / v_per_count), -32768, 32767)), 0 };
         }
         const half = self.period / 2;
         // The step shows from the sample after the period begins, as on the rig.
         const phase: usize = @intCast(@mod(i - self.origin - 1, @as(i64, @intCast(self.period))));
         const up = phase < half and self.step != 0;
-        const step_mv = @as(f64, @floatFromInt(self.step)) * v_per_count * 20;
+        const step_mv = @as(f64, @floatFromInt(self.step)) * v_per_count * self.cmd_mv_per_v;
         var pa: f64 = 0;
         if (c.cm <= 0 or c.ra <= 0) {
             if (up) pa = step_mv / c.rm * 1000;
@@ -3388,7 +3840,7 @@ pub const TestRig = struct {
             pa = if (phase < half) step_mv / (c.ra + c.rm) * 1000 + jump else -jump;
         }
         pa += c.noise * gaussian(@intCast(i));
-        return .{ @intFromFloat(std.math.clamp(@round(pa / 2000 / v_per_count), -32768, 32767)), if (up) self.step else 0 };
+        return .{ @intFromFloat(std.math.clamp(@round(pa / self.pa_per_v / v_per_count), -32768, 32767)), if (up) self.step else 0 };
     }
 
     pub fn feed(self: *TestRig, seconds: f64) void {
@@ -6267,7 +6719,10 @@ const AmpRig = struct {
     clock: dimna.ced1401_fake.ManualClock = .{},
     poller: mc_poll.Poller = undefined,
     /// As the tests' config: Im1 at 2000 pA/V, the command at 20 mV/V.
-    expect: mc_poll.Expect = .{ .primary = .{ .units = .pA, .per_volt = 2000 }, .command_mv_per_v = 20 },
+    expect: mc_poll.Expect = .{ .primary = .{ .units = .pA, .per_volt = 2000 }, .command_mv_per_v = 20, .channel = 0 },
+    /// The scales follow the amplifier (main.zig), or stay the config's.
+    follow: bool = false,
+    scales: ?mc_poll.Scales = null,
 
     fn init(self: *AmpRig) void {
         self.fake.clock = self.clock.clock();
@@ -6285,14 +6740,26 @@ const AmpRig = struct {
 
     fn step(self: *AmpRig, p: *Patch) void {
         self.clock.now_ns += self.poller.step();
+        self.show(p);
+    }
+
+    /// What main.zig does with the snapshot every turn: given to the patch display, and
+    /// the scales followed (`follow`: as with a 1401's source).
+    fn show(self: *AmpRig, p: *Patch) void {
         var snap: mc_poll.Snapshot = .{};
         var seen: u32 = 0;
         _ = self.poller.read(&snap, &seen);
+        p.amp_gate = &self.poller;
         p.setAmplifier(&snap, &self.expect);
+        if (self.follow) {
+            if (self.scales == null) self.scales = .fromConfig(&self.expect);
+            self.scales = self.scales.?.follow(&self.expect, &snap);
+            p.setScales(self.scales.?);
+        }
     }
 };
 
-test "the Amplifier section: no amplifier is one line; answering, a line of its settings, the amplifier in the first row, and open every setting read and the meters; nothing in it but its heading takes a press" {
+test "the Amplifier section: no amplifier is one line; answering, a line of its settings, the amplifier in the first row, and open every setting read and the meters; a press in it sends nothing to the amplifier but by Apply" {
     var z: ZoomRig = .{};
     try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
     defer z.rig.deinit();
@@ -6330,17 +6797,18 @@ test "the Amplifier section: no amplifier is one line; answering, a line of its 
     text = try z.rig.draw();
     try testing.expect(p.amp_shown);
     for ([_][]const u8{
-        "VC   voltage clamp",                                      "0 mV   (with pipette offset)",
-        "500 M?",                                                  "Membrane Current \u{B7} gain 1 \u{B7} 2000 pA/V",
-        "Bessel 10 kHz \u{B7} DC",                                 "gain 1 \u{B7} lowpass bypass",
-        "20 mV/V",                                                 "off \u{B7} 32.9 pF \u{B7} 10.01 M?",
-        "1.02 kHz \u{B7} corr code 0 \u{B7} pred code 0",          "0 pF \u{B7} 0.5 \u{B5}s",
-        "0 pF \u{B7} 10 \u{B5}s",                                  "Vm -0.2 mV     Im 1.7 pA",
-        "s/n 00123456 \u{B7} firmware 2.0.00.25 \u{B7} read only", "off \u{B7} 40.95 G?",
+        "VC   voltage clamp \u{B7} Rf 500 M?", "0 mV",
+        "with pipette offset",                 "2000 pA/V",
+        "Bessel \u{B7} DC",                    "10 kHz",
+        "gain 1 \u{B7} lowpass bypass",        "20 mV/V",
+        "off \u{B7} 32.9 pF \u{B7} 10.01 M?",  "1.02 kHz \u{B7} corr code 0 \u{B7} pred code 0",
+        "0 pF \u{B7} 0.5 \u{B5}s",             "0 pF \u{B7} 10 \u{B5}s",
+        "Vm -0.2 mV     Im 1.7 pA",            "s/n 00123456 \u{B7} firmware 2.0.00.25",
+        "off \u{B7} 40.95 G?",
     }) |string| try TestRig.expectSays(text, string);
     testing.allocator.free(text);
-    // A press anywhere in the open section but on its heading asks for nothing and
-    // changes nothing: there is no control in it.
+    // A press anywhere in the open section but on Apply sends nothing to the amplifier:
+    // a step only makes a value pending (here let go again at once, as Esc does).
     const commands = amp.fake.commands;
     var y = p.amp_heading_box[1] + p.amp_heading_box[3] + 6;
     while (y < p.amp_heading_box[1] + 250) : (y += 9) {
@@ -6356,6 +6824,7 @@ test "the Amplifier section: no amplifier is one line; answering, a line of its 
             try z.frame();
             try testing.expectEqual(fold, p.amp_fold);
             try testing.expect(p.takeEdit() == null and p.takeRequest() == null);
+            p.ampDiscard();
         }
     }
     try testing.expectEqual(commands, amp.fake.commands);
@@ -6422,7 +6891,7 @@ test "the config against the amplifier: a line where a volt of the current chann
     testing.allocator.free(text);
 }
 
-test "steps in mV chosen while the amplifier reports current clamp: the Protocol section says so, and Run is not held back; in voltage clamp, or with the amplifier silent, nothing is said" {
+test "steps in mV chosen while the amplifier reports current clamp: the Protocol section says Run will be refused; in voltage clamp, or with the amplifier silent, nothing is said" {
     var z: ZoomRig = .{};
     try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
     defer z.rig.deinit();
@@ -6437,13 +6906,331 @@ test "steps in mV chosen while the amplifier reports current clamp: the Protocol
     const text = try z.rig.draw();
     defer testing.allocator.free(text);
     try TestRig.expectSays(text, "the amplifier is in current clamp (IC): this protocol's");
-    try testing.expect(p.canRun());
+    try TestRig.expectSays(text, "Run will be refused");
     amp.fake.setInt("<M1C?>", 2);
     amp.step(p);
     try testing.expect(std.mem.indexOf(u8, p.ampModeWarning(&buf).?, "(I=0)") != null);
     amp.fake.present = false;
     amp.step(p);
     try testing.expectEqual(null, p.ampModeWarning(&buf));
+}
+
+/// A named key, as the window's loop gives it to the Amplifier section first.
+fn ampKey(p: *Patch, key: @import("window.zig").Key.Named) void {
+    var in: Input = .{};
+    in.keys[0] = .{ .named = key };
+    in.num_keys = 1;
+    p.takeAmpKeys(&in);
+}
+
+test "the Amplifier section sets: a step is pending as 'was, will be', Apply or Enter sends Commander's command and reads it back, Esc lets it go; the holding with the pulse on but not in a protocol; the command sensitivity not while the DAC plays" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setView(.sealing);
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    p.amp_fold = .open;
+    // The pulse plays: the holding is stepped all the same.
+    p.setOn(true);
+    _ = z.rig.take();
+    try testing.expect(p.on);
+    try z.rig.press(&p.amp_boxes[0][0]);
+    var text = try z.rig.draw();
+    try TestRig.expectSays(text, "was 0 mV, will be -5 mV");
+    try TestRig.expectSays(text, "Apply   Enter");
+    testing.allocator.free(text);
+    try testing.expectEqual(0, amp.fake.sets);
+    // Esc: let go, nothing sent.
+    ampKey(p, .escape);
+    text = try z.rig.draw();
+    try testing.expect(!TestRig.says(text, "will be") and p.amp_pending == null);
+    testing.allocator.free(text);
+    // Two up, and Apply: one command, Commander's for +10 mV, and read back.
+    try z.rig.press(&p.amp_boxes[0][1]);
+    try z.rig.press(&p.amp_boxes[0][1]);
+    try z.rig.press(&p.amp_apply_box);
+    try testing.expectEqual(1, amp.fake.sets);
+    try testing.expectEqualStrings("<I1A316>", amp.fake.setCommand(0));
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "set: holding 0 mV -> 10 mV");
+    testing.allocator.free(text);
+    // The holding typed: click on its value, the digits, Enter (pending), Enter (sent).
+    try z.rig.press(&p.amp_value_box);
+    try testing.expect(p.amp_typing);
+    {
+        var in: Input = .{};
+        @memcpy(in.text[0..3], "-60");
+        in.text_len = 3;
+        in.keys[0] = .{ .named = .enter };
+        in.num_keys = 1;
+        p.takeAmpKeys(&in);
+    }
+    try testing.expectEqual(1, amp.fake.sets);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "was 10 mV, will be -60 mV");
+    testing.allocator.free(text);
+    ampKey(p, .enter);
+    try testing.expectEqualStrings("<I1A-1792>", amp.fake.setCommand(1));
+    // The gain, by Enter.
+    amp.step(p);
+    try z.rig.press(&p.amp_boxes[1][1]);
+    ampKey(p, .enter);
+    try testing.expectEqualStrings("<O1G1>", amp.fake.setCommand(2));
+    // The command sensitivity while the pulse plays: refused, nothing pending or sent.
+    try z.rig.press(&p.amp_boxes[3][1]);
+    try testing.expect(p.amp_pending == null);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "the command sensitivity is not changed while the DAC");
+    testing.allocator.free(text);
+    try testing.expectEqual(3, amp.fake.sets);
+    // Off, then 100 mV/V: followed, the limit at the cell is five times, and 5 mV is
+    // 50 mV at the DAC.
+    p.setOn(false);
+    try testing.expect(z.rig.take().?.on == false);
+    try z.rig.press(&p.amp_boxes[3][1]);
+    try z.rig.press(&p.amp_apply_box);
+    try testing.expectEqualStrings("<I1G2>", amp.fake.setCommand(3));
+    amp.show(p);
+    try testing.expectEqual(100.0, p.o.command_mv_per_v);
+    // dac_limit_mv = 500 stays: 5 mV at the cell a volt more of it.
+    try testing.expectEqual(500, p.o.dac_limit_mv);
+    try testing.expectEqual(50.0, p.maxAmplitude());
+    p.setOn(true);
+    try testing.expect(p.on);
+    // (The imitated 1401's DAC: 50 mV is 328 counts at 5 V full scale.)
+    z.rig.cmd_mv_per_v = 100;
+    try testing.expectEqual(dimna.types.PulseCommand{ .on = true, .amplitude_mv = 5, .period_ms = 20 }, z.rig.take().?);
+    try testing.expectEqual(328, z.rig.step);
+    p.amp_fold = .closed;
+    p.cell_fold = .open;
+    text = try z.rig.draw();
+    try TestRig.expectHas(text, "+50 mV on DAC 0; limit \u{B1}500 mV (\u{B1}50 mV at the cell)");
+    testing.allocator.free(text);
+    p.amp_fold = .open;
+    p.cell_fold = .auto;
+    p.setOn(false);
+    _ = z.rig.take();
+    // Off: the pulse is refused, and so is Run.
+    try z.rig.press(&p.amp_boxes[3][0]);
+    try z.rig.press(&p.amp_boxes[3][0]);
+    try z.rig.press(&p.amp_apply_box);
+    try testing.expectEqualStrings("<I1G0>", amp.fake.setCommand(4));
+    amp.show(p);
+    p.setOn(true);
+    try testing.expect(!p.on);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "pulse not switched on: the amplifier's");
+    try testing.expect(std.mem.startsWith(u8, p.pulse_note_buf[0..p.pulse_note_len], "pulse not switched on: the amplifier's external command input is off"));
+    testing.allocator.free(text);
+    const runs = z.rig.runs_asked;
+    p.runProtocol();
+    z.rig.takeProtocol();
+    try testing.expectEqual(runs, z.rig.runs_asked);
+    // Back to 20 mV/V.
+    try z.rig.press(&p.amp_boxes[3][1]);
+    try z.rig.press(&p.amp_apply_box);
+    try testing.expectEqualStrings("<I1G1>", amp.fake.setCommand(5));
+    amp.show(p);
+    try testing.expectEqual(20.0, p.o.command_mv_per_v);
+    // A protocol running: the holding is not stepped, nor the command sensitivity.
+    p.runProtocol();
+    z.rig.takeProtocol();
+    try testing.expectEqual(runs + 1, z.rig.runs_asked);
+    z.rig.feed(0.2);
+    try testing.expect(p.protocolRunning());
+    p.setView(.sealing);
+    try z.rig.press(&p.amp_boxes[0][0]);
+    try testing.expect(p.amp_pending == null);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "the holding is not changed while a protocol runs");
+    testing.allocator.free(text);
+    try testing.expectEqual(6, amp.fake.sets);
+    // Every command that was not a question was one of those pressed for.
+    try testing.expectEqual(6, amp.fake.not_questions);
+}
+
+test "the Amplifier section's sets: none in current clamp or with the amplifier silent; a read-back that differs is said, and nothing more is sent" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setView(.sealing);
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    p.amp_fold = .open;
+    testing.allocator.free(try z.rig.draw());
+    try testing.expect(p.amp_boxes[1][1][2] > 0);
+    // The amplifier sets another value than asked (here none): said once, not retried.
+    amp.fake.ignore_sets = true;
+    try z.rig.press(&p.amp_boxes[1][1]);
+    try z.rig.press(&p.amp_apply_box);
+    try testing.expectEqual(1, amp.fake.sets);
+    var text = try z.rig.draw();
+    try TestRig.expectSays(text, "primary_gain: asked for 2, and the amplifier reads back");
+    try testing.expectEqualStrings("primary_gain: asked for 2, and the amplifier reads back 1 (sent <O1G1>). Nothing more is sent", p.amp_message_buf[0..p.amp_message_len]);
+    testing.allocator.free(text);
+    amp.fake.ignore_sets = false;
+    // Current clamp: shown, with nothing to press.
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    amp.step(p);
+    text = try z.rig.draw();
+    defer testing.allocator.free(text);
+    try testing.expectEqual(0, p.amp_boxes[1][1][2]);
+    try testing.expect(!TestRig.says(text, "Apply"));
+    p.ampStep(.gain, 1, false);
+    try testing.expect(p.amp_pending == null);
+    try testing.expectEqualStrings("set from here in voltage clamp only", p.amp_message_buf[0..p.amp_message_len]);
+    // Not answering: nothing either.
+    amp.fake.setInt("<M1C?>", 0);
+    amp.fake.present = false;
+    amp.step(p);
+    amp.step(p);
+    try testing.expectEqual(0, p.amp_boxes[1][1][2]);
+    p.ampStep(.holding, -1, false);
+    try testing.expect(p.amp_pending == null);
+    try testing.expectEqualStrings("the amplifier is not answering: nothing can be set", p.amp_message_buf[0..p.amp_message_len]);
+    try testing.expectEqual(1, amp.fake.not_questions);
+}
+
+test "a command in mV is refused unless the amplifier, asked at the press, says voltage clamp: the pulse's on and Run, in current clamp, I=0, or with the amplifier silent; with no [multiclamp] table nothing is asked" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setOn(false);
+    _ = z.rig.take();
+    // No table: as before.
+    p.setOn(true);
+    try testing.expect(p.on);
+    p.setOn(false);
+    _ = z.rig.take();
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.step(p);
+    const runs = z.rig.runs_asked;
+    // The snapshot says voltage clamp, the amplifier has just been switched: the mode
+    // is asked afresh at the press.
+    amp.fake.setInt("<M1C?>", 1);
+    const asked = amp.fake.commands;
+    p.setOn(true);
+    try testing.expect(!p.on and p.takeRequest() == null);
+    try testing.expect(amp.fake.commands > asked);
+    var text = try z.rig.draw();
+    try TestRig.expectSays(text, "pulse not switched on: the amplifier is in");
+    try testing.expect(std.mem.startsWith(u8, p.pulse_note_buf[0..p.pulse_note_len], "pulse not switched on: the amplifier is in current clamp (IC), not voltage clamp"));
+    testing.allocator.free(text);
+    p.runProtocol();
+    z.rig.takeProtocol();
+    try testing.expectEqual(runs, z.rig.runs_asked);
+    try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "refused: the amplifier is in current clamp (IC)") != null);
+    amp.fake.setInt("<M1C?>", 2);
+    p.setOn(true);
+    try testing.expect(!p.on);
+    // Silent: refused, and said how to go on.
+    amp.fake.setInt("<M1C?>", 0);
+    amp.fake.present = false;
+    amp.step(p);
+    p.setOn(true);
+    try testing.expect(!p.on);
+    text = try z.rig.draw();
+    try TestRig.expectSays(text, "the amplifier is not answering");
+    testing.allocator.free(text);
+    p.runProtocol();
+    z.rig.takeProtocol();
+    try testing.expectEqual(runs, z.rig.runs_asked);
+    try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "take the [multiclamp] table out of the config") != null);
+    // Back, in voltage clamp: both go.
+    amp.fake.present = true;
+    amp.clock.now_ns += 3 * std.time.ns_per_s;
+    amp.step(p);
+    amp.step(p);
+    try testing.expect(p.amp.answering());
+    p.setOn(true);
+    try testing.expect(p.on);
+    p.runProtocol();
+    z.rig.takeProtocol();
+    try testing.expectEqual(runs + 1, z.rig.runs_asked);
+    try testing.expectEqual(0, amp.fake.not_questions);
+}
+
+test "scales that follow the amplifier: a gain of 5 lets go of the window being measured, the strip has no point of mixed pulses, and the resistance is the same after; the amplifier silent keeps the last and says so" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    const p = &rig.patch;
+    _ = rig.take();
+    rig.feed(1.6);
+    try testing.expect(p.history_len >= 2);
+    const r_before = p.result.?.resistance_mohm;
+    try testing.expectApproxEqRel(513.0, r_before, 0.05);
+    // Half way through a window, the gain goes to 5.
+    rig.feed(0.25);
+    try testing.expect(p.meter.len > 0 or p.meter.edges > 0);
+    const points = p.history_len;
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    amp.fake.setInt("<O1G?>", 2);
+    amp.step(p);
+    rig.pa_per_v = 400;
+    try testing.expectApproxEqRel(5.0 / 32768.0 * 400.0, p.o.pa_per_count, 1e-12);
+    try testing.expectEqual(p.o.pa_per_count, p.meter.settings.pa_per_count);
+    try testing.expectEqual(0, p.meter.windows);
+    try testing.expect(p.settling);
+    // The next point is of 25 pulses all at the new scale: the same resistance.
+    rig.feed(0.7);
+    try testing.expectEqual(points + 1, p.history_len);
+    const newest = p.history[(p.history_head + p.history_len - 1) % p.history.len];
+    try testing.expectApproxEqRel(r_before, newest.mohm, 0.05);
+    for (0..p.history_len) |k| {
+        const pt = p.history[(p.history_head + k) % p.history.len];
+        try testing.expect(std.math.isNan(pt.mohm) or @abs(pt.mohm - r_before) < 0.05 * r_before);
+    }
+    // Silent: the last scales kept, and said.
+    amp.fake.present = false;
+    amp.step(p);
+    try testing.expect(p.scales_stale);
+    p.amp_fold = .closed;
+    const text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectSays(text, "scales kept as it last said: 400 pA/V, 20 mV/V");
+}
+
+test "the Amplifier section opened with a change pending: whole at 1400 x 870; at 1000 x 700 what cannot be set gives way and the change, its Apply and the Protocol's Run stay in the window, on both screens" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    p.amp_fold = .open;
+    p.ampStep(.gain, 1, false);
+    for ([_]Screen{ .sealing, .steps }) |screen| {
+        p.setView(screen);
+        for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+            const text = try z.rig.drawAt(size[0], size[1]);
+            defer testing.allocator.free(text);
+            try testing.expect(p.amp_shown);
+            try TestRig.expectSays(text, "was 1, will be 2");
+            try TestRig.expectSays(text, "Run");
+            try testing.expect(p.amp_apply_box[2] > 0 and p.amp_apply_box[1] + p.amp_apply_box[3] <= @as(f32, @floatFromInt(size[1])));
+            if (size[0] == 1400 and screen == .sealing) {
+                try testing.expect(p.autoShown(.amp_details));
+                try TestRig.expectSays(text, "whole cell");
+            }
+            for (0..z.rig.quads) |q| {
+                for (z.rig.vertices[q * 6 ..][0..6]) |v| try testing.expect(v.pos[1] <= @as(f32, @floatFromInt(size[1])) + 0.5 and v.pos[0] <= @as(f32, @floatFromInt(size[0])) + 0.5);
+            }
+        }
+    }
+    try testing.expectEqual(0, amp.fake.not_questions);
 }
 
 test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is under the window's edge, answering, warned of, in current clamp or silent, folded, open or left to itself; its settings give way first and its line stays" {
@@ -6492,7 +7279,9 @@ test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is 
                     // (In the narrow column the line wraps beside the heading.)
                     if (state == 3) {
                         try testing.expect(TestRig.says(text, "amplifier not answering since 14:16:08") or (TestRig.says(text, "amplifier not") and TestRig.says(text, "14:16:08")));
-                    } else try TestRig.expectSays(text, if (state == 2) "IC \u{B7} 500 M?" else "VC \u{B7} 500 M?");
+                    } else if (state == 2) {
+                        try testing.expect(TestRig.says(text, "IC \u{B7} 500 M?") or TestRig.says(text, "IC   current clamp"));
+                    } else try testing.expect(TestRig.says(text, "VC \u{B7} 500 M?") or TestRig.says(text, "the rest folded: no room"));
                     // Said in full, or where there is no room at all, that they differ.
                     if (state == 1 or state == 2) try testing.expect(TestRig.says(text, "config says") or TestRig.says(text, "config, amplifier scales"));
                     if (state == 2 and screen == .steps) try testing.expect(TestRig.says(text, "the amplifier is in current clamp (IC)") or TestRig.says(text, "amplifier not in voltage"));
@@ -6549,6 +7338,38 @@ test "frames of the Amplifier section, written out when DIMNA_PATCH_AMP_OUT name
     amp.step(p);
     p.setView(.sealing);
     try frameSized(&out.writer, &z.rig, "7-not-answering", 1400, 870);
+    // Answering again, in voltage clamp, the scales followed: a change pending, at both
+    // sizes and on both screens.
+    amp.fake.present = true;
+    amp.fake.setInt("<M1C?>", 0);
+    amp.clock.now_ns += 3 * std.time.ns_per_s;
+    amp.follow = true;
+    amp.step(p);
+    amp.step(p);
+    p.amp_fold = .open;
+    p.ampStep(.filter, -1, false);
+    p.ampStep(.filter, -1, false);
+    try frameSized(&out.writer, &z.rig, "8-pending", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "8-pending-small", 1000, 700);
+    p.setView(.steps);
+    try frameSized(&out.writer, &z.rig, "8-pending-steps", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "8-pending-steps-small", 1000, 700);
+    p.setView(.sealing);
+    p.ampApply();
+    amp.show(p);
+    try frameSized(&out.writer, &z.rig, "9-set", 1400, 870);
+    // Refused: the pulse in current clamp, and Run.
+    amp.fake.setInt("<M1C?>", 1);
+    p.setOn(true);
+    p.runProtocol();
+    z.rig.takeProtocol();
+    amp.step(p);
+    amp.step(p);
+    try frameSized(&out.writer, &z.rig, "10-refused", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "10-refused-small", 1000, 700);
+    p.setView(.steps);
+    try frameSized(&out.writer, &z.rig, "10-refused-steps", 1400, 870);
+    try frameSized(&out.writer, &z.rig, "10-refused-steps-small", 1000, 700);
     const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
     defer file.close(testing.io);
     try file.writeStreamingAll(testing.io, out.written());

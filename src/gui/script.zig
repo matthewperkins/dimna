@@ -20,6 +20,9 @@
 //!   kp7, kp8, kp9 (the keypad's)
 //!   stage=bath, stage=seal, stage=whole_cell   the patch display's stage buttons
 //!   pulse=on, pulse=off             its test pulse buttons
+//!   amp=holding:-10, amp=gain:5, amp=filter:2000, amp=command:100
+//!                                   one of the amplifier's settings, as Apply in the
+//!                                   Amplifier section (the imitated amplifier only)
 //!   protocol=run, protocol=stop     its Protocol section's Run and Stop
 //!   protocol=next                   the next protocol file of the folder
 //!   protocol=revert                 the chosen protocol's values as its file has them
@@ -104,6 +107,28 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
             }
         } else if (std.mem.eql(u8, what, "pulse=on") or std.mem.eql(u8, what, "pulse=off")) {
             if (display.patch) |pt| pt.setOn(what[7] == 'n');
+        } else if (std.mem.startsWith(u8, what, "amp=")) {
+            // One of the amplifier's four settings, pended and applied as the Amplifier
+            // section's buttons do: amp=holding:-10 (mV), amp=gain:5, amp=filter:2000
+            // (Hz), amp=command:100 (mV/V; 0 is off). Only with the imitated amplifier,
+            // or in a run for the rig's check (Patch.ampScript).
+            const mc = @import("dimna").multiclamp;
+            if (display.patch) |pt| {
+                var parts = std.mem.splitScalar(u8, what[4..], ':');
+                const name = parts.first();
+                const v = std.fmt.parseFloat(f64, parts.rest()) catch std.math.nan(f64);
+                const setting: ?mc.Setting = if (std.mem.eql(u8, name, "holding"))
+                    .{ .holding_mv = v }
+                else if (std.mem.eql(u8, name, "gain"))
+                    .{ .primary_gain = v }
+                else if (std.mem.eql(u8, name, "filter"))
+                    .{ .primary_filter_hz = v }
+                else if (std.mem.eql(u8, name, "command"))
+                    (if (v == 0) mc.Setting{ .command_index = 0 } else if (v == 20) mc.Setting{ .command_index = 1 } else if (v == 100) mc.Setting{ .command_index = 2 } else null)
+                else
+                    null;
+                if (setting) |st| pt.ampScript(st) else std.log.scoped(.script).err("script: '{s}' is not a setting of the amplifier that can be set", .{what});
+            }
         } else if (std.mem.eql(u8, what, "protocol=run")) {
             if (display.patch) |pt| pt.runProtocol();
         } else if (std.mem.eql(u8, what, "protocol=stop")) {

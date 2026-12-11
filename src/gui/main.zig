@@ -586,6 +586,13 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
     var amp_seen: u32 = 0;
     var amp_warned: dimna.multiclamp_poll.WarnOnce = .{};
     const amp_expect: dimna.multiclamp_poll.Expect = if (args.multiclamp) |*cfg| .from(cfg, &args.ced) else .{};
+    // The two scales taken from the amplifier while it answers (the current channel's
+    // pA per volt, the command's mV per volt): the config's until it first answers,
+    // and the last it said whenever it does not.
+    var amp_scales: dimna.multiclamp_poll.Scales = .fromConfig(&amp_expect);
+    // A script may press the Amplifier section's Apply only with the imitated amplifier,
+    // or in a run started for the rig's check.
+    const amp_script_ok = amp_fake != null or std.mem.eql(u8, init.environ_map.get("DIMNA_RIG_CHECK_MULTICLAMP_SET") orelse "", "1");
     if (amp_poller) |*p| {
         if (amp_fake) |*f| {
             p.opener = f.opener();
@@ -638,6 +645,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             .command_index = c.command_index,
             .pa_per_count = pl.layout.adc_v_per_bit * dimna.ced_config.paPerVolt(&args.ced.channels[c.current_index]).?,
             .mv_per_count = pl.layout.adc_v_per_bit * tp.command_mv_per_v,
+            .adc_v_per_bit = pl.layout.adc_v_per_bit,
             .command_mv_per_v = tp.command_mv_per_v,
             .dac_limit_mv = args.ced.dac_limit_mv,
             .amplitude_mv = tp.amplitude_mv,
@@ -870,8 +878,28 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         // The amplifier as last read: for the patch display, and the log where the
         // config's scales are not its.
         if (amp_poller) |*p| {
-            if (p.read(&amp_snap, &amp_seen)) amp_warned.check(&amp_expect, &amp_snap);
-            if (display.patch) |pt| pt.setAmplifier(&amp_snap, &amp_expect);
+            const fresh = p.read(&amp_snap, &amp_seen);
+            const followed = amp_scales.follow(&amp_expect, &amp_snap);
+            if (!followed.eql(amp_scales) and ced != null) {
+                // The acquisition thread takes them between two blocks, and its lines
+                // for events.tsv say from which sample each holds. Not taken (the queue
+                // is full): asked again next turn, and nothing here moves before it is.
+                if (pl.acq.submit(.{ .scales = followed.command(&amp_expect) })) |_| {
+                    amp_scales = followed;
+                } else |e| log.err("the amplifier's scales could not be given to the 1401's source: {t}; tried again", .{e});
+            } else amp_scales = followed;
+            if (fresh) amp_warned.checkInForce(&amp_expect, amp_scales, &amp_snap);
+            if (display.patch) |pt| {
+                pt.amp_gate = p;
+                pt.amp_script_ok = amp_script_ok;
+                pt.setAmplifier(&amp_snap, &amp_expect);
+                // The current's scale is the patch display's only where the primary
+                // output is the test pulse's current channel.
+                var for_patch = amp_scales;
+                if (amp_expect.channel != pt.o.current_index) for_patch.pa_per_v = 0;
+                pt.setScales(for_patch);
+                pt.takeAmpKeys(&input);
+            }
         }
         if (display.patch) |pt| pt.clock_ms = @intCast(@divTrunc(nowNs(), std.time.ns_per_ms));
         // A protocol's value being typed takes every other key, as a note does.
@@ -943,7 +971,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                         // Review of an earlier recording ends where a new one begins.
                         review.active = false;
                         alarms.seen.gaps = 0;
-                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null), &acq.events, nowNs())) alarms.recording_failed = true;
+                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null, amp_scales), &acq.events, nowNs())) alarms.recording_failed = true;
                     } else if (!on) recording.requestStop();
                 },
                 .note_preset => |n| notes.stampPreset(n, note_stamp, recording.sessionPath()),
@@ -1191,7 +1219,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                     const prev = prev_buf[0..resume_at.continues.path.len];
                     @memcpy(prev, resume_at.continues.path);
                     var text_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-                    var info = recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null);
+                    var info = recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null, amp_scales);
                     info.continue_in = std.fs.path.dirname(prev) orelse prev;
                     info.continues = .{ .path = prev, .end_sample = resume_at.continues.end_sample, .last_wall_ns = resume_at.continues.last_wall_ns };
                     info.start_text = std.fmt.bufPrint(&text_buf, "after a read error ({t}); continues {s}", .{ reopen.read_error.?, prev }) catch "after a read error";
@@ -1410,8 +1438,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
 }
 
 /// What a recording of the source as it is now says about itself (meta.toml).
-fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes, amp: ?*const dimna.multiclamp_poll.Snapshot) dimna.record.Info {
+fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes, amp: ?*const dimna.multiclamp_poll.Snapshot, scales: dimna.multiclamp_poll.Scales) dimna.record.Info {
     return .{
+        .multiclamp_scales = if (amp != null) scales else null,
         // The amplifier as it was last read (this turn): with a [multiclamp] table.
         .multiclamp = if (amp) |a| a.* else null,
         .probes = probes.*,

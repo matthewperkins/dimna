@@ -276,6 +276,79 @@ test "a recording whose amplifier was not there, or not answering, says so; one 
     try testing.expect(std.mem.indexOf(u8, text, "# As last read, before it stopped answering:\nchannel = 1\nmode = \"VC\"\n") != null);
 }
 
+/// A file's code without its tests.
+fn codeOf(comptime text: []const u8) []const u8 {
+    @setEvalBranchQuota(10_000_000);
+    const at = std.mem.indexOf(u8, text, "\ntest \"") orelse text.len;
+    return text[0..at];
+}
+
+const scanned_files = .{
+    .{ "multiclamp.zig", codeOf(@embedFile("multiclamp.zig")) },
+    .{ "multiclamp_poll.zig", codeOf(@embedFile("multiclamp_poll.zig")) },
+    .{ "multiclamp_config.zig", codeOf(@embedFile("multiclamp_config.zig")) },
+    .{ "multiclamp_linux.zig", codeOf(@embedFile("multiclamp_linux.zig")) },
+    .{ "headless.zig", codeOf(@embedFile("headless.zig")) },
+    .{ "ced_source.zig", codeOf(@embedFile("ced_source.zig")) },
+    .{ "acquisition.zig", codeOf(@embedFile("acquisition.zig")) },
+    .{ "record.zig", codeOf(@embedFile("record.zig")) },
+    .{ "protocol.zig", codeOf(@embedFile("protocol.zig")) },
+    .{ "gui/main.zig", codeOf(@embedFile("gui/main.zig")) },
+    .{ "gui/patch.zig", codeOf(@embedFile("gui/patch.zig")) },
+    .{ "gui/script.zig", codeOf(@embedFile("gui/script.zig")) },
+};
+
+test "one way to a set of the amplifier: a press in the Amplifier section; none from dimna-headless, the config, the start, a reconnect, or a protocol" {
+    const Count = struct {
+        fn of(comptime what: []const u8, comptime name: []const u8) usize {
+            inline for (scanned_files) |f| if (comptime std.mem.eql(u8, f[0], name)) return std.mem.count(u8, f[1], what);
+            unreachable;
+        }
+    };
+    // The set goes out through `setSetting` (multiclamp.zig), called by the poller's
+    // `serve` only, which runs what `ask` was given.
+    inline for (scanned_files) |f| {
+        const set_calls = std.mem.count(u8, f[1], "setSetting(");
+        const want: usize = if (comptime std.mem.eql(u8, f[0], "multiclamp.zig") or std.mem.eql(u8, f[0], "multiclamp_poll.zig")) 1 else 0;
+        testing.expectEqual(want, set_calls) catch |e| {
+            std.debug.print("{s}: setSetting( {d} times\n", .{ f[0], set_calls });
+            return e;
+        };
+        // One `ask` with a set in all of dimna: the Amplifier section's Apply.
+        const asks = std.mem.count(u8, f[1], "ask(.{ .set");
+        testing.expectEqual(@as(usize, if (comptime std.mem.eql(u8, f[0], "gui/patch.zig")) 1 else 0), asks) catch |e| {
+            std.debug.print("{s}: a set asked {d} times\n", .{ f[0], asks });
+            return e;
+        };
+    }
+    try testing.expectEqual(1, Count.of("pub fn setSetting(", "multiclamp.zig"));
+    try testing.expectEqual(1, Count.of("mc.setSetting(amp, ch, what)", "multiclamp_poll.zig"));
+    // `serve` runs only for an `ask`: when no thread runs, and on the thread when asked.
+    try testing.expectEqual(2, Count.of("self.serve(", "multiclamp_poll.zig"));
+    // The `ask` with a set is in `ampApply`, which a press calls: Apply, Enter while a
+    // value is pending, and a script's step (only with the imitated amplifier, or in a
+    // run for the rig's check).
+    const patch = scanned_files[10][1];
+    const apply_at = std.mem.indexOf(u8, patch, "pub fn ampApply(self: *Patch) void {").?;
+    const next_fn = std.mem.indexOfPos(u8, patch, apply_at + 10, "\n    pub fn ").?;
+    const ask_at = std.mem.indexOf(u8, patch, "ask(.{ .set").?;
+    try testing.expect(ask_at > apply_at and ask_at < next_fn);
+    try testing.expectEqual(3, Count.of("ampApply()", "gui/patch.zig"));
+    try testing.expectEqual(1, Count.of("if (ui.button(\"Apply   Enter\", true)) self.ampApply();", "gui/patch.zig"));
+    try testing.expect(std.mem.indexOf(u8, patch, "if (!self.amp_script_ok) {") != null);
+    // Nothing else reaches it: not dimna-headless (which has no set at all), not the
+    // window's main loop, not the config.
+    inline for (.{ "headless.zig", "gui/main.zig", "multiclamp_config.zig", "ced_source.zig", "acquisition.zig", "record.zig", "protocol.zig" }) |name| {
+        try testing.expectEqual(0, Count.of("ampApply", name));
+        try testing.expectEqual(0, Count.of("ampPend", name));
+        try testing.expectEqual(0, Count.of("ampScript", name));
+        try testing.expectEqual(0, Count.of("ask(.{ .set", name));
+        try testing.expectEqual(0, Count.of("Ask{ .set", name));
+    }
+    try testing.expectEqual(1, Count.of("pt.ampScript(st)", "gui/script.zig"));
+    try testing.expectEqual(0, Count.of("Poller", "multiclamp_config.zig"));
+}
+
 test "a gain set from dimna during a recording: its line, a scale line at its sample, meta.toml with the scale it began with and that it follows the amplifier; the reader scales piecewise" {
     const gpa = testing.allocator;
     const io = testing.io;

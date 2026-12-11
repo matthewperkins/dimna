@@ -84,7 +84,7 @@ pub const Ui = struct {
         }
     }
 
-    fn buttonWidth(self: *const Ui, label: []const u8) f32 {
+    pub fn buttonWidth(self: *const Ui, label: []const u8) f32 {
         return @round(self.batch.font.width(label)) + 18;
     }
 
