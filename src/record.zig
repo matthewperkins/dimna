@@ -17,6 +17,7 @@
 //! the ring, and on a write error it reports the failure and detaches from the ring.
 
 const std = @import("std");
+const protocol = @import("protocol.zig");
 const builtin = @import("builtin");
 const c = @import("c");
 const build_info = @import("build_info");
@@ -228,6 +229,8 @@ pub const Recorder = struct {
     notes_in: ?*events.EventQueue = null,
     /// events.tsv lines written that change a value of [settings] (for [final]).
     settings_events: SettingsEvents = .{},
+    /// The protocols run during the recording, from their events.tsv lines (for meta.toml).
+    protocol_runs: ProtocolRuns = .{},
     /// What the two queues had refused (full) when this recording started: `[final]
     /// events_dropped` is what they refused since.
     refused_at_start: u64 = 0,
@@ -671,6 +674,7 @@ pub const Recorder = struct {
         try w.writeByte('\n');
         try self.events_file.writeStreamingAll(self.io, w.buffered());
         self.settings_events.count(kind, text);
+        self.protocol_runs.note(sample, kind, text);
     }
 
     fn writeMeta(self: *Recorder, final_end: ?i64) !void {
@@ -917,8 +921,115 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
             try tomlStr(w, r.stopReason());
             try w.writeAll("\n");
         }
+        try r.protocol_runs.write(w);
     }
 }
+
+/// The protocols a 1401 played during a recording (`protocol.zig`), kept from their lines
+/// of events.tsv as they are written, for `[[ced1401.protocol_run]]` in the final
+/// meta.toml: each as it was played, with the file it came from, so that the recording
+/// does not need the file.
+pub const ProtocolRuns = struct {
+    runs: [max]Run = undefined,
+    n: usize = 0,
+    /// Runs begun in the recording, of which the first `max` are kept.
+    total: u64 = 0,
+
+    pub const max = 64;
+    const Text = struct {
+        buf: [240]u8 = undefined,
+        len: usize = 0,
+        fn set(self: *Text, text: []const u8) void {
+            self.len = @min(text.len, self.buf.len);
+            @memcpy(self.buf[0..self.len], text[0..self.len]);
+        }
+        fn get(self: *const Text) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+    const Run = struct {
+        start_sample: i64,
+        /// The run's `start`, `as_played` and `file` lines, and the line that ended it.
+        start: Text = .{},
+        played: Text = .{},
+        file: Text = .{},
+        end: Text = .{},
+        end_sample: i64 = 0,
+        sweeps_begun: u32 = 0,
+    };
+
+    pub fn note(self: *ProtocolRuns, sample: i64, kind: []const u8, text: []const u8) void {
+        if (!std.mem.eql(u8, kind, "protocol")) return;
+        const word = text[0 .. std.mem.indexOfScalar(u8, text, ' ') orelse text.len];
+        if (std.mem.eql(u8, word, "start")) {
+            self.total += 1;
+            if (self.n == max) return;
+            self.runs[self.n] = .{ .start_sample = sample };
+            self.runs[self.n].start.set(text);
+            self.n += 1;
+            return;
+        }
+        // A line of the run kept last (a run begun before the recording has no start
+        // line in it, and is not kept).
+        if (self.n == 0 or self.total > max) return;
+        const run = &self.runs[self.n - 1];
+        const of = protocol.value(text, "run") orelse return;
+        if (!std.mem.eql(u8, of, protocol.value(run.start.get(), "run") orelse "")) return;
+        if (std.mem.eql(u8, word, "as_played")) {
+            run.played.set(text);
+        } else if (std.mem.eql(u8, word, "file")) {
+            run.file.set(text);
+        } else if (std.mem.eql(u8, word, "sweep")) {
+            run.sweeps_begun += 1;
+        } else if (std.mem.eql(u8, word, "completed") or std.mem.eql(u8, word, "stopped")) {
+            run.end.set(text);
+            run.end_sample = sample;
+        }
+    }
+
+    pub fn write(self: *const ProtocolRuns, w: *Io.Writer) !void {
+        if (self.total == 0) return;
+        try w.print(
+            \\
+            \\# The protocols played on DAC 0 during the recording ({d}), each as it was played: the
+            \\# protocol as its file had it (mV at the cell, ms), its times in samples, the first
+            \\# sample of its first sweep (sweep k, from 0, begins at start_sample + k *
+            \\# interval_samples, and its step pre_samples after that), the file it was read from and
+            \\# that file's SHA-256. events.tsv has the same in its `protocol` lines, and a line for
+            \\# every sweep.
+            \\
+        , .{self.total});
+        for (self.runs[0..self.n]) |*run| {
+            try w.print("[[ced1401.protocol_run]]\nstart_sample = {d}\n", .{run.start_sample});
+            for ([_][]const u8{ "run", "name", "kind", "first_mv", "step_mv", "count", "repeats", "pre_ms", "step_ms", "post_ms", "interval_ms" }) |key| try writeValue(w, run.start.get(), key);
+            for ([_][]const u8{ "sweeps", "pre_samples", "step_samples", "post_samples", "interval_samples", "command_mv_per_v", "dac_limit_mv", "test_pulse_was", "gap_samples" }) |key| try writeValue(w, run.played.get(), key);
+            try writeValue(w, run.file.get(), "sha256");
+            // The path is the rest of its line: it may hold spaces.
+            if (std.mem.indexOf(u8, run.file.get(), " path=")) |at| {
+                try w.writeAll("file = ");
+                try tomlStr(w, run.file.get()[at + 6 ..]);
+                try w.writeAll("\n");
+            }
+            try w.print("sweeps_begun = {d}\nended = ", .{run.sweeps_begun});
+            if (run.end.len > 0) {
+                try tomlStr(w, run.end.get());
+                try w.print("\nend_sample = {d}\n", .{run.end_sample});
+            } else try w.writeAll("\"not in this recording\"\n");
+        }
+    }
+
+    /// `key = value` for the word `key=value` of an event's text: a number as it is
+    /// written there, anything else as a string. Nothing if the text has no such word.
+    fn writeValue(w: *Io.Writer, text: []const u8, key: []const u8) !void {
+        const v = protocol.value(text, key) orelse return;
+        try w.print("{s} = ", .{key});
+        const text_key = for ([_][]const u8{ "name", "kind", "sha256", "test_pulse_was" }) |k| {
+            if (std.mem.eql(u8, k, key)) break true;
+        } else false;
+        if (!text_key and std.fmt.parseFloat(f64, v) != error.InvalidCharacter) try w.writeAll(v) else try tomlStr(w, v);
+        try w.writeAll("\n");
+    }
+};
 
 /// The rest of `[board]` and the `[settings]` table: the Open Ephys board's.
 fn writeBoard(w: *Io.Writer, r: *const Recorder) !void {
@@ -1055,4 +1166,35 @@ test "index record encodes to 48 little-endian bytes" {
     try std.testing.expectEqual(@as(i64, -2), std.mem.readInt(i64, out[0..8], .little));
     try std.testing.expectEqual(@as(u8, 0x08), out[16]);
     try std.testing.expectEqual(@as(u32, 0xdeadbeef), std.mem.readInt(u32, out[40..44], .little));
+}
+
+test "the protocols run in a recording, from their events.tsv lines, as tables of meta.toml" {
+    var runs: ProtocolRuns = .{};
+    var buf: [4000]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try runs.write(&w);
+    try std.testing.expectEqual(0, w.end);
+    // The end of a run begun before the recording: not a run of this recording.
+    runs.note(40, "protocol", "completed run=1 sweeps=11");
+    runs.note(100, "test_pulse", "off");
+    runs.note(2433, "protocol", "start run=2 name=\"IV steps\" kind=steps first_mv=-10 step_mv=2 count=11 repeats=1 pre_ms=20 step_ms=100 post_ms=80 interval_ms=500");
+    runs.note(2433, "protocol", "as_played run=2 sweeps=11 pre_samples=400 step_samples=2000 post_samples=1600 interval_samples=10000 command_mv_per_v=20 dac_limit_mv=500 test_pulse_was=on");
+    runs.note(2433, "protocol", "file run=2 sha256=43b4 path=/home/some one/dimna-protocols/iv steps.toml");
+    for (0..4) |k| runs.note(@intCast(2433 + k * 10_000), "protocol", "sweep run=2 sweep=1 of=11 level_mv=-10 dac_mv=-499.878 step_sample=2833");
+    runs.note(34_271, "protocol", "stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3");
+    runs.note(50_000, "protocol", "start run=3 name=\"1\" kind=steps first_mv=1");
+    try runs.write(&w);
+    const text = w.buffered();
+    for ([_][]const u8{
+        "during the recording (2)",
+        "[[ced1401.protocol_run]]\nstart_sample = 2433\nrun = 2\nname = \"IV steps\"\nkind = \"steps\"\nfirst_mv = -10\nstep_mv = 2\ncount = 11\n",
+        "interval_samples = 10000\ncommand_mv_per_v = 20\ndac_limit_mv = 500\ntest_pulse_was = \"on\"\nsha256 = \"43b4\"\nfile = \"/home/some one/dimna-protocols/iv steps.toml\"\nsweeps_begun = 4\nended = \"stopped at sweep 4 of 11 run=2 reason=kill sweeps_completed=3\"\nend_sample = 34271\n",
+        // A name that reads as a number is a text all the same; a run not over is said.
+        "start_sample = 50000\nrun = 3\nname = \"1\"\nkind = \"steps\"\nfirst_mv = 1\nsweeps_begun = 0\nended = \"not in this recording\"\n",
+    }) |want| {
+        if (std.mem.indexOf(u8, text, want) == null) {
+            std.debug.print("not in:\n{s}\nis:\n{s}\n", .{ text, want });
+            return error.TestUnexpectedResult;
+        }
+    }
 }

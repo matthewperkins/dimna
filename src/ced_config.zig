@@ -48,6 +48,7 @@ const std = @import("std");
 const toml = @import("toml.zig");
 const config_report = @import("config_report.zig");
 const ced1401 = @import("ced1401.zig");
+const protocol = @import("protocol.zig");
 
 pub const table = "ced1401";
 pub const channel_table = "ced1401.channel";
@@ -62,7 +63,7 @@ pub const Diagnostics = struct {
     buf: [480]u8 = undefined,
     len: usize = 0,
     /// Which part of the config the mistake is in (`readLenient` falls back by it).
-    part: enum { source, acquisition, pulse } = .acquisition,
+    part: enum { source, protocol_dir, acquisition, pulse } = .acquisition,
 
     /// After `error.BadCedConfig`, what was wrong.
     pub fn message(self: *const Diagnostics) []const u8 {
@@ -136,6 +137,9 @@ pub const Config = struct {
     /// The config's top-level `source = "ced1401"` (true) or `"board"` (false): what is
     /// acquired from when the command line does not say. Null: the key is absent.
     source_is_1401: ?bool = null,
+    /// The config's top-level `protocol_dir`: the folder protocol files are looked for in
+    /// (`protocol.zig`; `protocolDir`). Read only: dimna never makes it or writes in it.
+    protocol_dir: Text(512) = default_protocol_dir,
     /// The most DAC 0 may give, either sign, mV at the DAC. 0: no output at all.
     dac_limit_mv: u32 = 0,
     /// Null: the config has no `[ced1401.test_pulse]` table.
@@ -154,6 +158,17 @@ pub const Config = struct {
         std.debug.assert(t.set("~/.local/share/ced1401/cmds"));
         break :dir t;
     };
+
+    const default_protocol_dir: Text(512) = dir: {
+        var t: Text(512) = .{};
+        std.debug.assert(t.set(protocol.default_dir));
+        break :dir t;
+    };
+
+    /// The protocols folder, with a leading `~` replaced by `home`.
+    pub fn protocolDir(self: *const Config, buf: []u8, home: ?[]const u8) ?[]const u8 {
+        return protocol.expandDir(buf, self.protocol_dir.get(), home);
+    }
 
     pub fn channelSlice(self: *const Config) []const Channel {
         return self.channels[0..self.num_channels];
@@ -193,7 +208,7 @@ pub fn read(doc: toml.Document, diag: *Diagnostics) error{BadCedConfig}!Config {
 /// What `readParts` reads: the top-level `source`, and what enables an output (the test
 /// pulse's table and `dac_limit_mv`). Without `output` the limit stays 0 and there is no
 /// pulse, whatever the tables say.
-pub const Parts = struct { source: bool = true, output: bool = true };
+pub const Parts = struct { source: bool = true, output: bool = true, protocol_dir: bool = true };
 
 pub const source_names = [_][]const u8{ "board", "ced1401" };
 
@@ -249,6 +264,12 @@ pub fn readLenient(doc: toml.Document, report: *config_report.Report) Config {
         diag = .{};
         if (readParts(doc, &diag, parts)) |c| return c else |_| {}
     }
+    if (diag.part == .protocol_dir) {
+        report.warn("{s}" ++ config_report.then ++ "The line is ignored: protocols are looked for in {s}", .{ diag.message(), protocol.default_dir });
+        parts.protocol_dir = false;
+        diag = .{};
+        if (readParts(doc, &diag, parts)) |c| return c else |_| {}
+    }
     if (diag.part == .pulse) {
         report.warn("{s}" ++ config_report.then ++ "With a 1401: {s}; nothing in this table is guessed. The channels and the rate are as the config has them", .{ diag.message(), no_output });
         parts.output = false;
@@ -286,6 +307,13 @@ pub fn readParts(doc: toml.Document, diag: *Diagnostics, parts: Parts) error{Bad
                 config_report.suggest(&w, name, &source_names, '"');
                 return diag.fail("line {d}: source = {s} is not a source{s}", .{ e.line, config_report.valueText(&value_buf, e.value), w.buffered() });
             };
+        }
+        if (e.table.len == 0 and is(e.key, "protocol_dir") and parts.protocol_dir) {
+            if (e.value != .string or e.value.string.len == 0 or !c.protocol_dir.set(e.value.string)) {
+                diag.part = .protocol_dir;
+                var value_buf: [80]u8 = undefined;
+                return diag.fail("line {d}: protocol_dir = {s} is not a folder's path in quotes (of at most 512 bytes)", .{ e.line, config_report.valueText(&value_buf, e.value) });
+            }
         }
         if (!is(e.table, table)) continue;
         const k = e.key;
@@ -618,6 +646,27 @@ test "the test pulse's table: read, and refused when it cannot be right" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "protocol_dir at the top level: the folder of the protocol files; ~/dimna-protocols without it; a mistake in it is said and the default kept" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag: Diagnostics = .{};
+    var buf: [600]u8 = undefined;
+    var c = try parsed(arena, "source = \"ced1401\"\n", &diag);
+    try testing.expectEqualStrings("/home/someone/dimna-protocols", c.protocolDir(&buf, "/home/someone").?);
+    c = try parsed(arena, "protocol_dir = \"~/lab/protocols\"\n[ced1401]\nsample_rate = 1000\n", &diag);
+    try testing.expectEqualStrings("/home/someone/lab/protocols", c.protocolDir(&buf, "/home/someone").?);
+    try testing.expectEqual(1000.0, c.sample_rate);
+    try testing.expectError(error.BadCedConfig, parsed(arena, "protocol_dir = 3\n", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.message(), "line 1: protocol_dir = 3 is not a folder's path in quotes") != null);
+    // Lenient: said, the default kept, and nothing else of the config lost by it.
+    var report: config_report.Report = .{};
+    c = readLenient(try toml.parse(arena, "protocol_dir = 3\n[ced1401]\nsample_rate = 1000\ndac_limit_mv = 300\n", null), &report);
+    try testing.expectEqual(1, report.count);
+    try testing.expectEqualStrings(protocol.default_dir, c.protocol_dir.get());
+    try testing.expect(c.sample_rate == 1000 and c.dac_limit_mv == 300);
 }
 
 test "source at the top level: the 1401, the board, or absent; anything else is refused" {

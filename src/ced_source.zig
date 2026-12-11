@@ -113,6 +113,16 @@ pub fn advice(e: anyerror) []const u8 {
     };
 }
 
+/// The points `MEMDAC` plays over and over when the pulse is switched and protocols are
+/// played while sampling (`CedSource.interactive`), for a pulse of `period` points: a
+/// multiple of every period that can be changed to (`testpulse.region`), and of those
+/// the longest the waveform memory holds. A protocol's step can be no longer than this
+/// stretch less the time it takes to change it (protocol.zig).
+pub fn interactiveRegion(period: usize, rate: f64) usize {
+    const every = testpulse.region(period, rate, ced1401.max_wave_samples);
+    return every * (ced1401.max_wave_samples / every);
+}
+
 pub const Backend = enum {
     /// The 1401 on USB.
     device,
@@ -260,14 +270,7 @@ pub const CedSource = struct {
             if (!(points >= 64 and points <= ced1401.max_wave_samples)) return error.BadTestPulse;
             self.wave_len = @intFromFloat(points);
             if (self.wave_len % 2 != 0) return error.BadTestPulse;
-            self.region_len = self.wave_len;
-            if (self.interactive) {
-                // A multiple of every period that can be changed to, and of those the
-                // longest the waveform memory holds: a protocol's step can be no longer
-                // than this stretch less the time it takes to change it (protocol.zig).
-                const every = testpulse.region(self.wave_len, self.divider.rate, ced1401.max_wave_samples);
-                self.region_len = every * (ced1401.max_wave_samples / every);
-            }
+            self.region_len = if (self.interactive) interactiveRegion(self.wave_len, self.divider.rate) else self.wave_len;
         }
         try self.openBackend();
         errdefer self.closeBackend();
@@ -834,6 +837,8 @@ pub const CedSource = struct {
     /// sampling has ended).
     fn endProtocol(self: *CedSource, reason: protocol.StopReason, write: bool) void {
         const run = &(self.proto orelse return);
+        // Before the write: no later than the step's last sample as it was played.
+        const now = self.sampleNow();
         if (write and self.memdac_alive and run.in_memory != null) {
             self.fillRegion(0, self.wave_len);
             self.ced.uploadWaveform(ced1401.wave_at, self.wave[0..self.region_len]) catch |e| {
@@ -841,7 +846,6 @@ pub const CedSource = struct {
                 self.killAfterFailedWrite();
             };
         }
-        const now = self.sampleNow();
         const n = run.sweeps();
         var completed: usize = 0;
         while (completed < run.begun and now >= run.start + @as(i64, @intCast(completed * run.t.interval + run.t.sweep()))) completed += 1;
@@ -854,6 +858,7 @@ pub const CedSource = struct {
         self.proto_status.begun = @intCast(run.begun);
         self.proto_status.ended = now;
         self.publishProtocol();
+        if (self.family) |*f| f.stopAt(now);
         self.proto = null;
     }
 

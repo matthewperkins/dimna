@@ -449,6 +449,7 @@ pub const Family = struct {
     sweeps: []Sweep,
     /// Sweeps of which a sample has come.
     begun: usize = 0,
+    stopped_at: ?i64 = null,
 
     pub const Options = struct {
         channels: usize,
@@ -477,6 +478,12 @@ pub const Family = struct {
 
     /// Frames as acquisition gave them, the first being sample `first`. Returns how many
     /// sweeps were measured by them.
+    /// The run was stopped at this sample: nothing from it on is a sweep's, and a sweep
+    /// cut short by it is not measured.
+    pub fn stopAt(self: *Family, sample: i64) void {
+        self.stopped_at = sample;
+    }
+
     pub fn feed(self: *Family, first: i64, frames: []const i16) usize {
         const n = frames.len / self.channels;
         const len = self.t.sweep();
@@ -484,6 +491,7 @@ pub const Family = struct {
         for (0..n) |i| {
             const d = first + @as(i64, @intCast(i)) - self.start;
             if (d < 0) continue;
+            if (self.stopped_at) |end| if (first + @as(i64, @intCast(i)) >= end) break;
             const k: usize = @intCast(@divFloor(d, @as(i64, @intCast(self.t.interval))));
             if (k >= self.sweeps.len) break;
             const off: usize = @intCast(@mod(d, @as(i64, @intCast(self.t.interval))));

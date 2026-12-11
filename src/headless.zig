@@ -4,6 +4,7 @@
 //!                  [--record ROOT] [--live-test] [--driver d3xx|usb] [--usb-block BYTES]
 //!                  [--sim 32,16] [--band LOW,HIGH] [--no-dsp] [--probe A1=each,B1=4]
 //!                  [--source board|ced1401] [--config FILE] [--sim ced[:N]] [--test-pulse]
+//!                  [--protocol FILE|NAME] [--stop-at-sweep K]
 //!
 //! --source ced1401 acquires from a CED 1401 instead of the Open Ephys board: its ADC inputs
 //! as the `[ced1401]` and `[[ced1401.channel]]` tables of --config FILE say (ced_config.zig;
@@ -25,6 +26,20 @@
 //! exactly one period after the last, and where the DAC was left. The run is recorded as
 //! any other; the pulse's parameters are in meta.toml. The simulated 1401 has a model cell
 //! on it: 10 megohms into 505 megohms and 34 pF, with 10 pA rms of noise.
+//!
+//! --protocol FILE|NAME (with a 1401, real or simulated) plays one protocol once
+//! (protocol.zig: a family of voltage steps on DAC 0) and ends the run a moment after it:
+//! FILE is a protocol file's path; a NAME without a "/" is looked up in the protocols
+//! folder (the config's top-level `protocol_dir`, else ~/dimna-protocols) by the protocol's
+//! name or its file's. It needs the config's `[ced1401.test_pulse]` table, which says what
+//! the DAC drives and which channels carry the current and the command; the test pulse
+//! itself is not played. One line is printed for each sweep (its level, the step as the
+//! command channel shows it, and the steady current: the mean of the step's second half
+//! less the current before the step), then the slope of the line through them as a
+//! resistance, and where the DAC was left. A file with a mistake, or a protocol this rig
+//! refuses (a level beyond `dac_limit_mv`), is said and nothing is run: the 1401 is not
+//! even opened. --stop-at-sweep K stops all output (as F12 does) in the middle of sweep
+//! K's step, for testing that. Without --seconds the run lasts as long as the protocol.
 //!
 //! --sim runs from simulated headstages (channels each) instead of the board: no hardware is
 //! touched, and the acquisition thread does not ask for real-time priority.
@@ -116,6 +131,11 @@ const Args = struct {
     source_given: bool = false,
     /// `--test-pulse`: the config's test pulse on the 1401's DAC 0 for the whole run.
     test_pulse: bool = false,
+    /// `--protocol`: a protocol file's path, or a name looked up in the protocols folder.
+    protocol: ?[]const u8 = null,
+    /// `--stop-at-sweep`: stop all output in the middle of this sweep's step (from 1).
+    stop_at_sweep: ?u32 = null,
+    seconds_given: bool = false,
 
     /// No hardware is used.
     fn simulated(self: *const Args) bool {
@@ -140,6 +160,7 @@ fn parseArgs(args: []const [:0]const u8) !Args {
         }.f;
         if (std.mem.eql(u8, arg, "--seconds")) {
             a.seconds = try std.fmt.parseFloat(f64, try next(args, &i, arg));
+            a.seconds_given = true;
         } else if (std.mem.eql(u8, arg, "--rate")) {
             a.settings.sample_rate = try std.fmt.parseInt(u32, try next(args, &i, arg), 10);
             a.rate_given = true;
@@ -152,6 +173,10 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             a.source_given = true;
         } else if (std.mem.eql(u8, arg, "--test-pulse")) {
             a.test_pulse = true;
+        } else if (std.mem.eql(u8, arg, "--protocol")) {
+            a.protocol = try next(args, &i, arg);
+        } else if (std.mem.eql(u8, arg, "--stop-at-sweep")) {
+            a.stop_at_sweep = try std.fmt.parseInt(u32, try next(args, &i, arg), 10);
         } else if (std.mem.eql(u8, arg, "--config")) {
             a.config = try next(args, &i, arg);
         } else if (std.mem.eql(u8, arg, "--usb-block")) {
@@ -248,6 +273,11 @@ pub fn main(init: std.process.Init) !u8 {
         if (config.source_is_1401 orelse false) args.source = .ced1401;
     }
 
+    // A protocol is read, and refused if it cannot be played, before any hardware is opened.
+    if (args.protocol != null) {
+        if (!protocol_run.prepare(init, &args)) return 2;
+    }
+
     var board: ?Board = null;
     defer if (board) |*b| b.close();
     var sim: ?dimna.sim.Sim = null;
@@ -335,6 +365,10 @@ pub fn main(init: std.process.Init) !u8 {
         .reopen = .init(.{}, Io.Clock.awake.now(io).nanoseconds),
     };
     try acq.start();
+    if (args.protocol != null) {
+        protocol_run.source = &ced.?;
+        acq.submit(.{ .protocol = .{ .run = protocol_run.request } }) catch |e| log.err("the protocol could not be asked for: {t}", .{e});
+    }
     const run_ms = soak.run(args, &live);
     if (args.live_test) live.finish(&acq, io);
     const failed = acq.done.load(.acquire);
@@ -348,7 +382,8 @@ pub fn main(init: std.process.Init) !u8 {
             // Stopped already unless the run ended oddly; then where the DAC was left, by
             // the input that reads it.
             c.stop() catch |e| log.err("stopping the 1401's outputs failed: {t}", .{e});
-            if (!pulse_stats.report(c)) soak.rec_ok = false;
+            if (args.test_pulse and !pulse_stats.report(c)) soak.rec_ok = false;
+            if (args.protocol != null and !protocol_run.report(c)) soak.rec_ok = false;
         }
         std.debug.print("1401: {d} fetches in the last run, the largest of {d} frames\n", .{ c.fetches, c.largest_fetch });
         // Left idle: its status and its error codes, read after sampling was stopped.
@@ -383,7 +418,12 @@ fn openSource(
             .config = config,
             .backend = if (args.sim_ced != null) .fake else .device,
             .command_dir = config.commandDir(command_dir_buf, init.environ_map.get("HOME")),
-            .test_pulse_on = args.test_pulse,
+            // A protocol is played as the display plays it: zeros from the start, in
+            // step with the sampling, and the steps written into them.
+            .test_pulse_on = args.test_pulse or args.protocol != null,
+            .interactive = args.protocol != null,
+            .keep_family = args.protocol != null,
+            .on_sweep = if (args.protocol != null) ProtocolRun.sweep else null,
             .on_window = if (args.test_pulse) PulseStats.window else null,
         };
         const c = &ced.*.?;
@@ -396,7 +436,9 @@ fn openSource(
             if (args.sim_ced != null) "simulated " else "", c.modelName(), c.nch,         c.sampleRate(),
             config.sample_rate,                             config.clock,  c.divider.pre, c.divider.cnt,
         });
-        if (c.test_pulse_on) {
+        if (args.protocol != null) {
+            log.info("protocol: zeros play on DAC 0 from the start, in a stretch of {d} samples; limit {d} mV at the DAC", .{ c.region_len, config.dac_limit_mv });
+        } else if (c.test_pulse_on) {
             const p = &config.test_pulse.?;
             log.info("test pulse: {d:.3} mV at the cell ({d:.1} mV on DAC 0, limit {d} mV), {d} samples a period, current on \"{s}\", command on \"{s}\", {d} pulses a line", .{
                 c.pulse_dac_mv / 1000 * p.command_mv_per_v, c.pulse_dac_mv, config.dac_limit_mv, c.wave_len, p.current.get(), p.command.get(), p.average,
@@ -407,8 +449,8 @@ fn openSource(
         }
         return .{ .ced = c };
     }
-    if (args.test_pulse) {
-        log.err("--test-pulse needs a 1401: --source ced1401, or --sim ced", .{});
+    if (args.test_pulse or args.protocol != null) {
+        log.err("--test-pulse and --protocol need a 1401: --source ced1401, or --sim ced", .{});
         return error.BadArgs;
     }
     if (args.num_sim > 0) {
@@ -521,6 +563,172 @@ const PulseStats = struct {
 };
 
 var pulse_stats: PulseStats = .{};
+
+/// `--protocol`: the protocol to play, read and checked before anything is opened; then
+/// the run as the 1401's source tells of it, each sweep printed as it is measured, and
+/// what is said at the end.
+const ProtocolRun = struct {
+    request: dimna.protocol.Request = .{},
+    source: ?*dimna.ced_source.CedSource = null,
+    status: dimna.protocol.Status = .{},
+    seen: u32 = 0,
+    stop_at: ?u32 = null,
+    /// When (ms into the run) all output is to be stopped, once the sweep has begun.
+    stop_due_ms: ?i64 = null,
+    stop_sent: bool = false,
+    /// When the protocol was seen to be over.
+    over_ms: ?i64 = null,
+
+    /// Reads the protocol named by `--protocol` and checks it against the rig the config
+    /// describes. False: said, and nothing is to be run.
+    fn prepare(self: *ProtocolRun, init: std.process.Init, args: *Args) bool {
+        const what = args.protocol.?;
+        if (args.test_pulse) {
+            log.err("--protocol and --test-pulse are two users of DAC 0: one of them", .{});
+            return false;
+        }
+        if (args.source != .ced1401) {
+            log.err("--protocol needs a 1401: --source ced1401, or --sim ced", .{});
+            return false;
+        }
+        var config = cedConfig(init, args.*) catch return false;
+        if (args.rate_given) config.sample_rate = @floatFromInt(args.settings.sample_rate);
+        if (args.sim_ced) |n| if (n > 0) config.setPlainChannels(n);
+        const pulse = config.test_pulse orelse {
+            log.err("--protocol needs the config's [ced1401.test_pulse] table: it says how many mV at the cell a volt at the DAC is, and which channels carry the current and the command", .{});
+            return false;
+        };
+        const gpa = init.gpa;
+        const entry = gpa.create(dimna.protocol.Entry) catch return false;
+        defer gpa.destroy(entry);
+        entry.* = .{};
+        const is_path = std.mem.indexOfAny(u8, what, "/\\") != null;
+        if (is_path) {
+            dimna.protocol.load(gpa, init.io, what, entry);
+        } else {
+            var dir_buf: [600]u8 = undefined;
+            const dir = config.protocolDir(&dir_buf, init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME")) orelse {
+                log.err("--protocol {s}: the protocols folder {s} cannot be found (no home folder)", .{ what, config.protocol_dir.get() });
+                return false;
+            };
+            const lib = gpa.create(dimna.protocol.Library) catch return false;
+            defer gpa.destroy(lib);
+            lib.* = .{};
+            lib.scan(gpa, init.io, dir);
+            if (lib.missing) {
+                log.err("--protocol {s}: there is no protocols folder {s}. Put the protocol file there, name another folder with protocol_dir in the config, or give the file's path", .{ what, dir });
+                return false;
+            }
+            entry.* = (lib.find(what) orelse {
+                log.err("--protocol {s}: no protocol of that name, and no file {s}.toml, in {s} ({d} protocol file(s) there)", .{ what, what, dir, lib.n });
+                return false;
+            }).*;
+        }
+        if (!entry.usable) {
+            log.err("{s} is not a protocol that can be run: {s}", .{ entry.request.path(), entry.message.get() });
+            return false;
+        }
+        // The rig as the 1401 will be run: the rate its clock gives, and the stretch
+        // it will play.
+        const div = dimna.ced1401.clockDivider(config.sample_rate, config.num_channels, config.clock) catch |e| {
+            log.err("the 1401's clock cannot give this rate: {t}", .{e});
+            return false;
+        };
+        const period: usize = @intFromFloat(@round(pulse.period_ms / 1000 * div.rate));
+        const rig: dimna.protocol.Rig = .{
+            .sample_rate = div.rate,
+            .region_samples = dimna.ced_source.interactiveRegion(period, div.rate),
+            .dac_limit_mv = config.dac_limit_mv,
+            .command_mv_per_v = pulse.command_mv_per_v,
+        };
+        var msg: dimna.protocol.Message = .{};
+        const p = &entry.request.p;
+        const t = dimna.protocol.check(p, rig, &msg) orelse {
+            log.err("protocol \"{s}\" ({s}): {s}. Nothing was sent to the 1401: it was not opened", .{ p.name(), entry.request.path(), msg.get() });
+            return false;
+        };
+        self.request = entry.request;
+        self.stop_at = args.stop_at_sweep;
+        var buf: [160]u8 = undefined;
+        log.info("protocol \"{s}\" from {s}: {s}", .{ p.name(), entry.request.path(), dimna.protocol.summary(&buf, p) });
+        if (!args.seconds_given) args.seconds = @as(f64, @floatFromInt((p.sweeps() - 1) * t.interval + t.sweep())) / div.rate + 5;
+        return true;
+    }
+
+    /// Each sweep as it is measured (on the thread that reads blocks).
+    fn sweep(source: *dimna.ced_source.CedSource, k: usize, s: *const dimna.protocol.Sweep) void {
+        const n = source.family.?.sweeps.len;
+        if (!s.measured) {
+            std.debug.print("sweep {d:3} of {d}  level {d:7.2} mV  not measured: samples of it are missing\n", .{ k + 1, n, s.level_mv });
+            return;
+        }
+        std.debug.print("sweep {d:3} of {d}  level {d:7.2} mV  command {d:8.3} mV  steady {d:8.2} pA  (before the step {d:7.2} pA)\n", .{ k + 1, n, s.level_mv, s.step_mv, s.steady_pa, s.baseline_pa });
+    }
+
+    /// Called through the run. True when the run should end: the protocol is over (or
+    /// was refused) and 0.3 s more have been read.
+    fn poll(self: *ProtocolRun, acq: *dimna.acquisition.Acquisition, elapsed_ms: i64) bool {
+        const c = self.source orelse return false;
+        _ = c.protocol_status.read(&self.status, &self.seen);
+        const st = &self.status;
+        if (self.stop_at) |k| if (!self.stop_sent and st.state == .running and st.begun >= k) {
+            // The sweep's first sample has been fetched: half its step later, about.
+            const ms_per_sample = 1000 / c.sampleRate();
+            if (self.stop_due_ms == null) self.stop_due_ms = elapsed_ms + @as(i64, @intFromFloat(@as(f64, @floatFromInt(st.timing.pre + st.timing.step / 2)) * ms_per_sample));
+            if (elapsed_ms >= self.stop_due_ms.?) {
+                self.stop_sent = true;
+                acq.submit(.{ .pulse = .{ .on = false, .kill = true } }) catch |e| log.err("the stop could not be asked for: {t}", .{e});
+            }
+        };
+        if (st.state == .completed or st.state == .stopped or st.state == .refused) {
+            if (self.over_ms == null) self.over_ms = elapsed_ms;
+            return elapsed_ms - self.over_ms.? >= 300;
+        }
+        return false;
+    }
+
+    /// The run summed up. False if it did not go as it was asked to.
+    fn report(self: *ProtocolRun, c: *dimna.ced_source.CedSource) bool {
+        _ = c.protocol_status.read(&self.status, &self.seen);
+        const st = &self.status;
+        const p = &self.request.p;
+        var ok = true;
+        switch (st.state) {
+            .completed => std.debug.print("\nprotocol \"{s}\": completed, {d} sweeps, the first at sample {d}, one every {d} samples\n", .{ p.name(), st.sweeps, st.start, st.timing.interval }),
+            .stopped => {
+                std.debug.print("\nprotocol \"{s}\": stopped at sweep {d} of {d}: {s}\n", .{ p.name(), st.begun, st.sweeps, st.reason.words() });
+                ok = self.stop_at != null and st.reason == .kill and st.begun == self.stop_at.?;
+            },
+            .refused => {
+                std.debug.print("\nprotocol \"{s}\": not run: {s}\n", .{ p.name(), st.message.get() });
+                ok = false;
+            },
+            .idle, .running => {
+                std.debug.print("\nprotocol \"{s}\": the run ended before it did\n", .{p.name()});
+                ok = false;
+            },
+        }
+        if (c.family) |*f| {
+            if (f.fit()) |fit| {
+                if (fit.mohm) |mohm| {
+                    std.debug.print("slope of the family: {d:.1} MOhm ({d:.4} pA/mV through {d} sweeps; {d:.2} pA at a step of 0)\n", .{ mohm, fit.slope_ns, fit.n, fit.offset_pa });
+                } else std.debug.print("slope of the family: {d:.4} pA/mV through {d} sweeps: not a resistance\n", .{ fit.slope_ns, fit.n });
+            } else std.debug.print("slope of the family: none ({d} sweeps measured)\n", .{f.measuredCount()});
+        }
+        // Where the DAC was left, by the input that reads it; and what MEMDAC says.
+        const input = c.inputs[c.command_index];
+        if (c.readInputMv(input)) |mv| {
+            std.debug.print("DAC 0 after the run, as ADC input {d} reads it: {d:.2} mV\n", .{ input, mv });
+            if (@abs(mv) >= 10) {
+                log.err("DAC 0 was not left at 0 V", .{});
+                ok = false;
+            }
+        } else |e| log.err("ADC input {d} could not be read after the run: {t}", .{ input, e });
+        return ok;
+    }
+};
+
+var protocol_run: ProtocolRun = .{};
 
 /// The `[ced1401]` tables of `--config`, or the defaults with no file. error.BadArgs has
 /// been logged.
@@ -868,6 +1076,10 @@ const Soak = struct {
             self.watchQuiet();
             const elapsed_ms = t_start.untilNow(io, .awake).toMilliseconds();
             if (args.live_test) live.poll(self.acq, elapsed_ms, self.rec != null);
+            if (args.protocol != null and protocol_run.poll(self.acq, elapsed_ms)) {
+                run_ms = elapsed_ms;
+                break;
+            }
             if (elapsed_ms >= self.next_tick * 1000) self.second();
             if (self.disk) |d| if (self.rec) |r| d.poll(@as(f64, @floatFromInt(elapsed_ms)) / 1000, r);
             if (@as(f64, @floatFromInt(elapsed_ms)) >= args.seconds * 1000.0) {

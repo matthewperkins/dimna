@@ -1,0 +1,12 @@
+# A family of voltage steps: -10 to +10 mV in steps of 2 mV, 100 ms each, one every 500 ms.
+# Copy into the protocols folder (~/dimna-protocols, or the config's protocol_dir).
+name = "IV steps"
+kind = "steps"
+first_mv = -10
+step_mv = 2
+count = 11
+pre_ms = 20
+step_ms = 100
+post_ms = 80
+interval_ms = 500
+repeats = 1
