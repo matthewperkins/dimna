@@ -47,6 +47,9 @@ pub const independence_test = @import("independence_test.zig");
 pub const published = @import("published.zig");
 pub const clock = @import("clock.zig");
 pub const os = @import("os.zig");
+pub const multiclamp = @import("multiclamp.zig");
+pub const multiclamp_fake = @import("multiclamp_fake.zig");
+pub const multiclamp_config = @import("multiclamp_config.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

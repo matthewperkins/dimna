@@ -1,0 +1,517 @@
+//! A stand-in for the MultiClamp 700B behind `multiclamp.Transport`, at the level of the
+//! 16-byte reports: it takes the text commands, and answers a question with the reply the
+//! owner's amplifier gave Commander for it (the captures of the Spike2v7_linux repository,
+//! 2026-12-08 and 2026-12-11: model cell on headstage 1, both channels in voltage clamp,
+//! 500 megohms, gain 1, Bessel 10 kHz).
+//!
+//! What is the amplifier's own behaviour here and what is guessed:
+//!
+//! - Seen: every reply in `recorded` but those marked; one report for each command, a
+//!   bare `:\r` for a command that sets something; the meter record's layout and its
+//!   status word for each combination of modes; nothing sent unasked.
+//! - Guessed: `<E1S?>`, `<E3S?>` and `<E4S?>` (only `<E2S?>` was captured; the prototype
+//!   asks all four of the amplifier and gets an index), `<C2FT?>` and `<C2SR?>`; that a
+//!   question it does not know gets no reply.
+//!
+//! It counts every command that is not a question (`not_questions`): dimna must never
+//! send one, and the tests look.
+//!
+//! It never sleeps on its own: where the amplifier would keep the host waiting (nothing
+//! to read), it calls `clock.sleep` for the time the host said it would wait.
+
+const std = @import("std");
+const mc = @import("multiclamp.zig");
+
+const report_len = mc.report_len;
+
+const Recorded = struct { cmd: []const u8, reply: []const u8 };
+/// Question and reply, as captured (guessed ones marked).
+const recorded = [_]Recorded{
+    .{ .cmd = "<S>", .reply = "MultiClamp 700B\r" },
+    .{ .cmd = "<SN>", .reply = "00123456:\r" },
+    .{ .cmd = "<SR1>", .reply = "2.0.00.25\r" },
+    .{ .cmd = "<SD?>", .reply = "2.0.0.16:\r" },
+    // Channel 1, voltage clamp (slot 1).
+    .{ .cmd = "<M1C?>", .reply = "0:\r" },
+    .{ .cmd = "<E1S?>", .reply = "1:\r" }, // guessed
+    .{ .cmd = "<I1A?>", .reply = "+00015:\r" },
+    .{ .cmd = "<I1AK?>", .reply = "03011E+00:\r" },
+    .{ .cmd = "<I1AN?>", .reply = "+00015:\r" },
+    .{ .cmd = "<I1G?>", .reply = "1:\r" },
+    .{ .cmd = "<O1M?>", .reply = "03:\r" },
+    .{ .cmd = "<O1P?>", .reply = "0:\r" },
+    .{ .cmd = "<O1G?>", .reply = "0:\r" },
+    .{ .cmd = "<O1F?>", .reply = "47:\r" },
+    .{ .cmd = "<O1T?>", .reply = "0:\r" },
+    .{ .cmd = "<O1C?>", .reply = "0:\r" },
+    .{ .cmd = "<O1S?>", .reply = "0:\r" },
+    .{ .cmd = "<O1A?>", .reply = "+00000:\r" },
+    .{ .cmd = "<O1I?>", .reply = "0:\r" },
+    .{ .cmd = "<O1B?>", .reply = "1:\r" },
+    .{ .cmd = "<O1X?>", .reply = "0:\r" },
+    .{ .cmd = "<O1L?>", .reply = "+00001:\r" },
+    .{ .cmd = "<R1E?>", .reply = "0:\r" },
+    .{ .cmd = "<R1C?>", .reply = "00224:\r" },
+    .{ .cmd = "<R1R?>", .reply = "+02210:\r" },
+    .{ .cmd = "<R1O?>", .reply = "00000:\r" },
+    .{ .cmd = "<R1P?>", .reply = "00000:\r" },
+    .{ .cmd = "<R1T?>", .reply = "+00016:\r" },
+    .{ .cmd = "<C1FA?>", .reply = "01529:\r" },
+    .{ .cmd = "<C1FAK?>", .reply = "01529E+01:\r" },
+    .{ .cmd = "<C1FT?>", .reply = "00127:\r" },
+    .{ .cmd = "<C1SA?>", .reply = "00000:\r" },
+    .{ .cmd = "<C1ST?>", .reply = "00063:\r" },
+    .{ .cmd = "<C1SR?>", .reply = "0:\r" },
+    // Channel 2, voltage clamp (slot 2).
+    .{ .cmd = "<M2C?>", .reply = "0:\r" },
+    .{ .cmd = "<E2S?>", .reply = "1:\r" },
+    .{ .cmd = "<I2A?>", .reply = "+00000:\r" },
+    .{ .cmd = "<I2AK?>", .reply = "02988E+00:\r" },
+    .{ .cmd = "<I2AN?>", .reply = "+00000:\r" },
+    .{ .cmd = "<I2G?>", .reply = "1:\r" },
+    .{ .cmd = "<O2M?>", .reply = "03:\r" },
+    .{ .cmd = "<O2P?>", .reply = "0:\r" },
+    .{ .cmd = "<O2G?>", .reply = "0:\r" },
+    .{ .cmd = "<O2F?>", .reply = "47:\r" },
+    .{ .cmd = "<O2T?>", .reply = "0:\r" },
+    .{ .cmd = "<O2C?>", .reply = "0:\r" },
+    .{ .cmd = "<O2S?>", .reply = "0:\r" },
+    .{ .cmd = "<O2A?>", .reply = "+00000:\r" },
+    .{ .cmd = "<O2I?>", .reply = "0:\r" },
+    .{ .cmd = "<O2B?>", .reply = "1:\r" },
+    .{ .cmd = "<O2X?>", .reply = "0:\r" },
+    .{ .cmd = "<O2L?>", .reply = "+00001:\r" },
+    .{ .cmd = "<R2E?>", .reply = "0:\r" },
+    .{ .cmd = "<R2C?>", .reply = "00256:\r" },
+    .{ .cmd = "<R2R?>", .reply = "+02200:\r" },
+    .{ .cmd = "<R2O?>", .reply = "00000:\r" },
+    .{ .cmd = "<R2P?>", .reply = "00000:\r" },
+    .{ .cmd = "<R2T?>", .reply = "+00016:\r" },
+    .{ .cmd = "<C2FA?>", .reply = "01517:\r" },
+    .{ .cmd = "<C2FAK?>", .reply = "01517E+01:\r" },
+    .{ .cmd = "<C2FT?>", .reply = "00127:\r" }, // guessed
+    .{ .cmd = "<C2SA?>", .reply = "00000:\r" },
+    .{ .cmd = "<C2ST?>", .reply = "00063:\r" },
+    .{ .cmd = "<C2SR?>", .reply = "0:\r" }, // guessed
+    // Channel 1, current clamp (slot 3).
+    .{ .cmd = "<E3S?>", .reply = "1:\r" }, // guessed
+    .{ .cmd = "<I3A?>", .reply = "-00031:\r" },
+    .{ .cmd = "<I3AK?>", .reply = "03154E+01:\r" },
+    .{ .cmd = "<I3AN?>", .reply = "-00031:\r" },
+    .{ .cmd = "<I3G?>", .reply = "1:\r" },
+    .{ .cmd = "<I3O?>", .reply = "-00291:\r" },
+    .{ .cmd = "<O3M?>", .reply = "04:\r" },
+    .{ .cmd = "<O3P?>", .reply = "0:\r" },
+    .{ .cmd = "<O3G?>", .reply = "0:\r" },
+    .{ .cmd = "<O3F?>", .reply = "47:\r" },
+    .{ .cmd = "<O3T?>", .reply = "0:\r" },
+    .{ .cmd = "<O3C?>", .reply = "0:\r" },
+    .{ .cmd = "<O3S?>", .reply = "0:\r" },
+    .{ .cmd = "<O3A?>", .reply = "+00000:\r" },
+    .{ .cmd = "<O3I?>", .reply = "0:\r" },
+    .{ .cmd = "<O3B?>", .reply = "1:\r" },
+    .{ .cmd = "<O3X?>", .reply = "0:\r" },
+    .{ .cmd = "<O3L?>", .reply = "+00268:\r" },
+    .{ .cmd = "<C3FA?>", .reply = "07455:\r" },
+    .{ .cmd = "<C3FAK?>", .reply = "07455E+00:\r" },
+    // Channel 2, current clamp (slot 4).
+    .{ .cmd = "<E4S?>", .reply = "1:\r" }, // guessed
+    .{ .cmd = "<I4A?>", .reply = "+00018:\r" },
+    .{ .cmd = "<I4AK?>", .reply = "03151E+01:\r" },
+    .{ .cmd = "<I4AN?>", .reply = "+00018:\r" },
+    .{ .cmd = "<I4G?>", .reply = "1:\r" },
+    .{ .cmd = "<I4O?>", .reply = "+00205:\r" },
+    .{ .cmd = "<O4M?>", .reply = "04:\r" },
+    .{ .cmd = "<O4P?>", .reply = "0:\r" },
+    .{ .cmd = "<O4G?>", .reply = "0:\r" },
+    .{ .cmd = "<O4F?>", .reply = "47:\r" },
+    .{ .cmd = "<O4T?>", .reply = "0:\r" },
+    .{ .cmd = "<O4C?>", .reply = "0:\r" },
+    .{ .cmd = "<O4S?>", .reply = "0:\r" },
+    .{ .cmd = "<O4A?>", .reply = "+00000:\r" },
+    .{ .cmd = "<O4I?>", .reply = "0:\r" },
+    .{ .cmd = "<O4B?>", .reply = "1:\r" },
+    .{ .cmd = "<O4X?>", .reply = "0:\r" },
+    .{ .cmd = "<O4L?>", .reply = "+00000:\r" },
+    .{ .cmd = "<C4FA?>", .reply = "07268:\r" },
+    .{ .cmd = "<C4FAK?>", .reply = "07268E+00:\r" },
+};
+
+pub const FakeAmp = struct {
+    clock: mc.Clock = .system,
+    /// The replies, as they stand now (`set`, `setInt`).
+    replies: [recorded.len][report_len]u8 = initial,
+    /// The meters' raw values (V1, I1, V2, I2).
+    meter: [4]i16 = .{ -2, 11, 1, -3 },
+
+    /// There is a hidraw node for it. False: `open` finds nothing.
+    present: bool = true,
+    /// The node cannot be opened.
+    denied: bool = false,
+    /// It takes commands and answers nothing (switched off at the mains with the node
+    /// still there; or a reply lost).
+    silent: bool = false,
+    /// It went away: a send or a read fails.
+    gone: bool = false,
+    /// The next reply comes only after the host has given up waiting for it.
+    late_next: bool = false,
+    /// Garbage in place of the next reply.
+    garble_next: bool = false,
+
+    /// Reports waiting to be read, the oldest first.
+    pending: [8][report_len]u8 = undefined,
+    n_pending: usize = 0,
+    late: ?[report_len]u8 = null,
+
+    /// What it was sent: how many commands, how many of them were not questions (dimna
+    /// must send none), and the last few as text.
+    commands: usize = 0,
+    not_questions: usize = 0,
+    last: [64][report_len]u8 = undefined,
+    opens: usize = 0,
+    open_now: bool = false,
+    /// For a test with the poller on its own thread: every access is under this.
+    lock_flag: std.atomic.Value(bool) = .init(false),
+
+    const initial: [recorded.len][report_len]u8 = blk: {
+        var out: [recorded.len][report_len]u8 = undefined;
+        for (recorded, &out) |r, *o| {
+            o.* = @splat(0);
+            @memcpy(o[0..r.reply.len], r.reply);
+        }
+        break :blk out;
+    };
+
+    pub fn lock(self: *FakeAmp) void {
+        while (self.lock_flag.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+    pub fn unlock(self: *FakeAmp) void {
+        self.lock_flag.store(false, .release);
+    }
+
+    fn indexOf(cmd: []const u8) ?usize {
+        for (recorded, 0..) |r, i| if (std.mem.eql(u8, r.cmd, cmd)) return i;
+        return null;
+    }
+
+    /// Makes the reply to `cmd` (a question of `recorded`) `text` (with its `:\r`).
+    pub fn set(self: *FakeAmp, cmd: []const u8, text: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        const i = indexOf(cmd).?;
+        self.replies[i] = @splat(0);
+        @memcpy(self.replies[i][0..text.len], text);
+    }
+
+    /// Makes the reply to `cmd` the number `v`, written as the amplifier writes that
+    /// reply (its sign and its digits).
+    pub fn setInt(self: *FakeAmp, cmd: []const u8, v: i32) void {
+        const i = indexOf(cmd).?;
+        const was = mc.replyText(&self.replies[i]);
+        const signed = was.len > 0 and (was[0] == '+' or was[0] == '-');
+        const digits = was.len - @intFromBool(signed);
+        var buf: [report_len]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        if (signed) w.writeByte(if (v < 0) '-' else '+') catch unreachable;
+        var num: [12]u8 = undefined;
+        const text = std.fmt.bufPrint(&num, "{d}", .{@abs(v)}) catch unreachable;
+        for (text.len..@max(digits, text.len)) |_| w.writeByte('0') catch unreachable;
+        w.print("{s}:\r", .{text}) catch unreachable;
+        self.set(cmd, w.buffered());
+    }
+
+    /// A report nobody asked for, waiting to be read: what another program's last
+    /// command left behind.
+    pub fn leaveStale(self: *FakeAmp, text: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        var r: [report_len]u8 = @splat(0);
+        @memcpy(r[0..text.len], text);
+        self.push(r);
+    }
+
+    fn push(self: *FakeAmp, r: [report_len]u8) void {
+        if (self.n_pending == self.pending.len) return;
+        self.pending[self.n_pending] = r;
+        self.n_pending += 1;
+    }
+
+    /// The `k`-th command from the last (0: the last), as text.
+    pub fn lastCommand(self: *const FakeAmp, k: usize) []const u8 {
+        if (k >= self.commands or k >= self.last.len) return "";
+        const r = &self.last[(self.commands - 1 - k) % self.last.len];
+        return r[0 .. std.mem.indexOfScalar(u8, r, 0) orelse r.len];
+    }
+
+    fn meterRecord(self: *const FakeAmp) [report_len]u8 {
+        var r: [report_len]u8 = @splat(0);
+        for ([_]usize{ 0, 3, 6, 9 }, self.meter) |at, v| std.mem.writeInt(i16, r[at..][0..2], v, .little);
+        // 0x0300 always; bit 12, 13: channel 1, 2 in voltage clamp.
+        var status: u16 = 0x0300;
+        if (self.replies[indexOf("<M1C?>").?][0] == '0') status |= 0x1000;
+        if (self.replies[indexOf("<M2C?>").?][0] == '0') status |= 0x2000;
+        std.mem.writeInt(u16, r[12..14], status, .little);
+        r[14] = '\r';
+        return r;
+    }
+
+    pub fn opener(self: *FakeAmp) mc.Opener {
+        return .{ .ctx = self, .openFn = open };
+    }
+
+    fn open(ctx: *anyopaque, index: usize) mc.Error!mc.Transport {
+        const self: *FakeAmp = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        if (!self.present or index > 0) return error.NotFound;
+        if (self.denied) return error.AccessDenied;
+        self.opens += 1;
+        self.open_now = true;
+        self.gone = false;
+        return .{ .ctx = self, .sendFn = send, .readFn = read, .closeFn = close };
+    }
+
+    fn send(ctx: *anyopaque, report: *const [report_len]u8) mc.Error!void {
+        const self: *FakeAmp = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        if (self.gone or !self.present) return error.NoDevice;
+        const cmd = report[0 .. std.mem.indexOfScalar(u8, report, 0) orelse report.len];
+        self.last[self.commands % self.last.len] = report.*;
+        self.commands += 1;
+        const question = std.mem.endsWith(u8, cmd, "?>") or std.mem.eql(u8, cmd, "<S>") or std.mem.eql(u8, cmd, "<SN>") or std.mem.eql(u8, cmd, "<SR1>") or std.mem.eql(u8, cmd, "<D>");
+        if (!question) self.not_questions += 1;
+        if (self.silent) return;
+        var reply: [report_len]u8 = @splat(0);
+        if (std.mem.eql(u8, cmd, "<D>")) {
+            reply = self.meterRecord();
+        } else if (indexOf(cmd)) |i| {
+            reply = self.replies[i];
+        } else if (!question) {
+            reply[0] = ':';
+            reply[1] = '\r';
+        } else return; // a question it does not know: nothing
+        if (self.garble_next) {
+            self.garble_next = false;
+            reply = .{ 0xfe, 0xff, 0x07, 'x', 0x01, 0x02, 0x80, 0x81, 0, 0, 0, 0, 0, 0, 0, 0 };
+        }
+        if (self.late_next) {
+            self.late_next = false;
+            self.late = reply;
+        } else self.push(reply);
+    }
+
+    fn read(ctx: *anyopaque, out: *[report_len]u8, timeout_ms: u32) mc.Error!bool {
+        const self: *FakeAmp = @ptrCast(@alignCast(ctx));
+        self.lock();
+        if (self.gone or !self.present) {
+            self.unlock();
+            return error.NoDevice;
+        }
+        if (self.n_pending > 0) {
+            out.* = self.pending[0];
+            std.mem.copyForwards([report_len]u8, self.pending[0 .. self.n_pending - 1], self.pending[1..self.n_pending]);
+            self.n_pending -= 1;
+            self.unlock();
+            return true;
+        }
+        // Nothing: the host waits its time out, and a late reply arrives after it.
+        const late = self.late;
+        self.late = null;
+        if (late) |r| if (timeout_ms > 0) self.push(r) else {
+            self.late = r;
+        };
+        self.unlock();
+        if (timeout_ms > 0) self.clock.sleep(@as(u64, timeout_ms) * std.time.ns_per_ms);
+        return false;
+    }
+
+    fn close(ctx: *anyopaque) void {
+        const self: *FakeAmp = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        self.open_now = false;
+        self.n_pending = 0;
+        self.late = null;
+    }
+};
+
+const testing = std.testing;
+const ManualClock = @import("ced1401_fake.zig").ManualClock;
+
+fn connect(fake: *FakeAmp, clock: *ManualClock) !mc.MultiClamp {
+    fake.clock = clock.clock();
+    return .{ .t = try fake.opener().openFn(fake, 0), .clock = clock.clock() };
+}
+
+test "identify, and a channel's settings as the captures have them: voltage clamp, 500 megohms, gain 1, 10 kHz" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    const id = try amp.identify();
+    try testing.expectEqualStrings("MultiClamp 700B", id.modelName());
+    try testing.expectEqualStrings("00123456", id.serialNumber());
+    try testing.expectEqualStrings("2.0.00.25", id.firmwareVersion());
+    try testing.expectEqualStrings("2.0.0.16", id.dspVersion());
+
+    const before = fake.commands;
+    const s = try amp.readState(1, null, null, 8);
+    // The mode, the slot's three constants (once), and 26 settings.
+    try testing.expectEqual(before + 27 + 3, fake.commands);
+    try testing.expectEqual(.vc, s.mode);
+    var buf: [200]u8 = undefined;
+    try testing.expectEqualStrings("VC \u{B7} 500 M\u{3A9} \u{B7} gain 1 \u{B7} 10 kHz \u{B7} hold 0 mV", mc.summary(&buf, &s, .screen));
+    const shown = [_]struct { mc.Field, []const u8 }{
+        .{ .command_sensitivity, "20 mV/V" }, .{ .primary_signal, "Membrane Current" }, .{ .primary_filter_type, "Bessel" },
+        .{ .primary_ac_coupling, "DC" },      .{ .scope_filter, "bypass" },             .{ .output_zero, "0 mV" },
+        .{ .secondary_gain, "1" },            .{ .secondary_lowpass, "bypass" },        .{ .leak_subtraction, "off" },
+        .{ .leak_resistance, "40.95 GOhm" },  .{ .whole_cell, "off" },                  .{ .whole_cell_cm, "32.9 pF" },
+        .{ .whole_cell_rs, "10.01 MOhm" },    .{ .rs_correction, "code 0" },            .{ .rs_prediction, "code 0" },
+        .{ .rs_bandwidth, "1.02 kHz" },       .{ .cp_fast, "0 pF" },                    .{ .cp_fast_tau, "0.5 us" },
+        .{ .cp_slow, "0 pF" },                .{ .cp_slow_tau, "10 us" },               .{ .cp_slow_tau_x20, "off" },
+        .{ .bridge_balance, "" },             .{ .ic_pipette_offset, "" },
+    };
+    for (shown) |f| try testing.expectEqualStrings(f[1], mc.valueText(&buf, &s, f[0], .plain));
+    try testing.expectEqual(2000, s.primaryScale().?.per_volt);
+    // A second read asks the constants no more.
+    const again = fake.commands;
+    _ = try amp.readState(1, null, null, 8);
+    try testing.expectEqual(again + 27, fake.commands);
+    // Channel 2: its own slot and its own constants (holding zero 0, Cp zero 1517).
+    const s2 = try amp.readState(2, null, null, 8);
+    try testing.expectEqualStrings("0 mV", mc.valueText(&buf, &s2, .holding, .plain));
+    try testing.expectEqualStrings("0 pF", mc.valueText(&buf, &s2, .cp_fast, .plain));
+    try testing.expectEqualStrings("<C2SR?>", fake.lastCommand(0));
+    // The meters, by the resistor.
+    const m = mc.MultiClamp.meters(try amp.readMetersRaw(), &s);
+    try testing.expectApproxEqAbs(-0.15, m.v_mv, 0.01);
+    try testing.expectApproxEqAbs(1.68, m.i_pa, 0.01);
+    // Nothing but questions went out, at Commander's pace or slower.
+    try testing.expectEqual(0, fake.not_questions);
+    try testing.expectEqual(@as(i128, @intCast(fake.commands)) * 30 * std.time.ns_per_ms, clock.now_ns);
+}
+
+test "current clamp: the channel's other slot, its holding in pA, bridge balance, and no whole cell" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    fake.setInt("<M1C?>", 1);
+    fake.setInt("<I3A?>", 1546);
+    fake.setInt("<O3X?>", 1);
+    const s = try amp.readState(1, null, null, 8);
+    try testing.expectEqual(.ic, s.mode);
+    var buf: [200]u8 = undefined;
+    try testing.expectEqualStrings("IC, 500 MOhm, gain 1, 10 kHz, hold 100 pA", mc.summary(&buf, &s, .plain));
+    try testing.expectEqualStrings("on", mc.valueText(&buf, &s, .bridge_balance, .plain));
+    try testing.expectEqualStrings("16.36 MOhm", mc.valueText(&buf, &s, .bridge_resistance, .plain));
+    try testing.expectEqualStrings("code -291", mc.valueText(&buf, &s, .ic_pipette_offset, .plain));
+    try testing.expectEqualStrings("0 pF", mc.valueText(&buf, &s, .cp_neutralization, .plain));
+    try testing.expectEqualStrings("Membrane Potential", mc.valueText(&buf, &s, .primary_signal, .plain));
+    try testing.expectEqualStrings("", mc.valueText(&buf, &s, .whole_cell, .plain));
+    try testing.expectEqualStrings("<I3O?>", fake.lastCommand(0));
+    try testing.expect(!(try amp.readMetersRaw()).inVc(1));
+    // I=0 reads the same slot.
+    fake.setInt("<M1C?>", 2);
+    try testing.expectEqual(.i0, (try amp.readState(1, null, null, 8)).mode);
+    try testing.expectEqualStrings("<I3O?>", fake.lastCommand(0));
+    fake.setInt("<M1C?>", 3);
+    try testing.expectError(error.BadReply, amp.readState(1, null, null, 8));
+    try testing.expectEqual(0, fake.not_questions);
+}
+
+test "a command that is not on the list never reaches the amplifier" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    var out: [report_len]u8 = undefined;
+    for ([_][]const u8{ "<M1C1>", "<I1A-1792>", "<C1FZ>", "<R1Z>", "<T1E1>", "<O1G2>", "<E1S2>", "<T3Z>", "<L>", "<E1Z>" }) |cmd| {
+        try testing.expectError(error.NotAllowed, amp.raw(cmd, &out));
+    }
+    try testing.expectEqual(0, fake.commands);
+    try testing.expectEqual(0, amp.sent);
+    try testing.expectEqual(0, clock.now_ns);
+}
+
+test "a reply left by another program is thrown away, not taken for this command's" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    // Mode asked while a stale "1" (current clamp) waits: the amplifier's own 0 is read.
+    fake.leaveStale("1:\r");
+    try testing.expectEqual(.vc, try amp.readMode(1));
+    try testing.expectEqual(1, amp.stale);
+    // Several, and a stale meter record before a text question.
+    fake.leaveStale("+02066:\r");
+    fake.leaveStale("\xfe\xff\x00\x05\x00\x00\x01\x00\x00\x02\x00\x00\x00\x33\x0d");
+    try testing.expectEqual(47, try amp.int("<O1F?>"));
+    try testing.expectEqual(3, amp.stale);
+}
+
+test "no reply is a timeout; a reply that comes late is waited out and thrown away" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    fake.silent = true;
+    var t0 = clock.now_ns;
+    try testing.expectError(error.Timeout, amp.int("<O1G?>"));
+    try testing.expectEqual(500 * std.time.ns_per_ms, clock.now_ns - t0);
+    fake.silent = false;
+    // The next command first waits the line quiet (100 ms with nothing).
+    t0 = clock.now_ns;
+    try testing.expectEqual(0, try amp.int("<O1G?>"));
+    try testing.expectEqual((100 + 30) * std.time.ns_per_ms, clock.now_ns - t0);
+
+    // The gain's reply comes after the host gave up: the filter asked next must not
+    // read it as its own.
+    fake.setInt("<O1G?>", 2);
+    fake.late_next = true;
+    try testing.expectError(error.Timeout, amp.int("<O1G?>"));
+    try testing.expectEqual(47, try amp.int("<O1F?>"));
+    try testing.expectEqual(1, amp.stale);
+    try testing.expectEqual(2, try amp.int("<O1G?>"));
+}
+
+test "a reply that is not what the question gets is refused: garbage, a meter record, text for a number" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    fake.garble_next = true;
+    try testing.expectError(error.BadReply, amp.int("<O1G?>"));
+    fake.set("<O1G?>", "2.0.00.25\r");
+    try testing.expectError(error.BadReply, amp.int("<O1G?>"));
+    fake.set("<O1G?>", "03011E+00:\r");
+    try testing.expectError(error.BadReply, amp.int("<O1G?>"));
+    fake.set("<O1G?>", "0:\r");
+    // Text where the meters should be.
+    fake.garble_next = true;
+    try testing.expectError(error.BadReply, amp.readMetersRaw());
+    _ = try amp.readMetersRaw();
+    // Gone: the error says so.
+    fake.gone = true;
+    try testing.expectError(error.NoDevice, amp.int("<O1G?>"));
+}
+
+test "the number a reply is rewritten with keeps the amplifier's way of writing it" {
+    var fake: FakeAmp = .{};
+    fake.setInt("<I1A?>", -1792);
+    try testing.expectEqualStrings("-01792", mc.replyText(&fake.replies[FakeAmp.indexOf("<I1A?>").?]));
+    fake.setInt("<O1F?>", 38);
+    try testing.expectEqualStrings("38", mc.replyText(&fake.replies[FakeAmp.indexOf("<O1F?>").?]));
+    fake.setInt("<R1C?>", 25);
+    try testing.expectEqualStrings("00025", mc.replyText(&fake.replies[FakeAmp.indexOf("<R1C?>").?]));
+    // Every question dimna can ask has a reply here.
+    var buf: [16]u8 = undefined;
+    for ("MEIORC") |l| for ("1234") |d| for ([_][]const u8{ "C", "S", "A", "AK", "AN", "G", "O", "M", "P", "F", "T", "I", "B", "X", "L", "E", "R", "FA", "FAK", "FT", "SA", "ST", "SR" }) |rest| {
+        const cmd = try std.fmt.bufPrint(&buf, "<{c}{c}{s}?>", .{ l, d, rest });
+        if (mc.allowed(cmd)) testing.expect(FakeAmp.indexOf(cmd) != null) catch |e| {
+            std.debug.print("no reply for {s}\n", .{cmd});
+            return e;
+        };
+    };
+}
