@@ -117,6 +117,9 @@ pub const note_draft_text: Colour = .{ 255, 235, 170, 255 };
 /// high, and over a triggered panel where the trigger line was high in the newest sweep
 /// (the laser).
 pub const tint_pulse: Colour = .{ 90, 150, 255, 30 };
+/// The time marked by a drag across the sweeps, and what is behind its label.
+pub const zoom_wash: Colour = .{ 255, 220, 120, 46 };
+pub const zoom_label_back: Colour = .{ 20, 24, 32, 220 };
 
 // Display: triggered sweeps.
 

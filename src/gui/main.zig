@@ -854,7 +854,9 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
         }
         notes.handle(&input, note_stamp, recording.sessionPath());
         // Review keys (what is left of them after a note took its own), and Ctrl+Shift+wheel.
-        review.queueInput(display.reviewActions(&input, pl.fs));
+        // (Not with the patch display: it has no review, and the arrows and the sideways
+        // wheel are its sweeps'.)
+        if (display.patch == null) review.queueInput(display.reviewActions(&input, pl.fs));
         // Quitting (q or Esc here, Quit in the control window) asks first if the board
         // settings were changed; a second request quits.
         var quit = display.applyInput(input);

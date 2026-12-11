@@ -176,7 +176,7 @@ fn keySteps(what: []const u8, in: *Input) void {
     for (what) |ch| {
         if (in.num_keys == in.keys.len) break;
         // The keys that are shortcuts somewhere; anything else is not a key step.
-        if (std.mem.indexOfScalar(u8, "[]-=rmftsanlA?/`\\123456789,.'q", ch) == null) continue;
+        if (std.mem.indexOfScalar(u8, "[]-=rmftsanlowA?/`\\123456789,.'q", ch) == null) continue;
         // A is Shift+a, ? Shift+/: the key's character without modifiers, with Shift
         // held (as `window.zig` reports keys), and ? typed as text (as xkbcommon does).
         if (ch == 'A' or ch == '?') in.shift = true;

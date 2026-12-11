@@ -1149,6 +1149,9 @@ pub const Display = struct {
     /// triggered (as `ReviewSession.step` takes its keys' steps).
     pub fn reviewScroll(self: *const Display, in: *const Input, fs: f64) i64 {
         if (in.alt or self.set.len == 0) return 0;
+        // The patch display has no review: there the same wheel moves along the sweeps'
+        // time (patch.zig).
+        if (self.patch != null) return 0;
         // Shift alone is not review's (it was until 0.4.1).
         const amount = if (in.shift and in.ctrl)
             in.scroll_x + in.scroll_y
