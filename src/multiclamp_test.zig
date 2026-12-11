@@ -1,0 +1,277 @@
+//! The amplifier beside a recording, end to end with no hardware and no window: the fake
+//! 1401 -> `CedSource` -> the acquisition thread -> the ring -> the recorder, with the
+//! fake MultiClamp read by the poller on its own thread meanwhile. During the recording a
+//! setting is changed at the amplifier, the amplifier is unplugged, and it comes back
+//! with another setting changed. Then the recording is read back: every sample is there
+//! in one run without a gap, meta.toml has the amplifier as it was at the start, and
+//! events.tsv has one line for each thing that happened, each stamped with a sample of
+//! the recording, in order.
+//!
+//! Files go to <tmp>/dimna-multiclamp-test-<pid>/ and are removed afterwards.
+
+const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const types = @import("types.zig");
+const record = @import("record.zig");
+const os = @import("os.zig");
+const toml = @import("toml.zig");
+const ced_config = @import("ced_config.zig");
+const fake_ced = @import("ced1401_fake.zig");
+const CedSource = @import("ced_source.zig").CedSource;
+const BlockRing = @import("ring.zig").BlockRing;
+const Acquisition = @import("acquisition.zig").Acquisition;
+const poll = @import("multiclamp_poll.zig");
+const FakeAmp = @import("multiclamp_fake.zig").FakeAmp;
+const IndexRecord = record.IndexRecord;
+
+fn readFile(dir: []const u8, name: []const u8) ![]u8 {
+    var buf: [512]u8 = undefined;
+    const p = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name });
+    return Io.Dir.cwd().readFileAlloc(testing.io, p, testing.allocator, .limited(1 << 30));
+}
+
+/// Waits until `poller`'s snapshot satisfies `want`, at most 5 s.
+fn waitFor(poller: *poll.Poller, comptime want: fn (*const poll.Snapshot) bool) !poll.Snapshot {
+    var s: poll.Snapshot = .{};
+    for (0..1000) |_| {
+        var seen: u32 = 0;
+        _ = poller.read(&s, &seen);
+        if (want(&s)) return s;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "the amplifier changed, unplugged and back during a recording: no gap in the samples, the start in meta.toml, a line for each in events.tsv" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+
+    var diag: ced_config.Diagnostics = .{};
+    const config = try ced_config.read(try toml.parse(arena_state.allocator(),
+        \\[ced1401]
+        \\sample_rate = 20000
+        \\buffer_s = 1
+        \\poll_ms = 5
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+        \\units = "mV"
+        \\per_volt = 20
+    , null), &diag);
+    const inputs = [_]u8{ 0, 1 };
+
+    var src: CedSource = .{ .gpa = gpa, .io = io, .config = config, .backend = .fake };
+    try src.open();
+    defer src.close();
+    src.fake.signal = .counter;
+    const layout = src.layout();
+    const nch = layout.numChannels();
+    const bs = src.settings().block_samples;
+
+    // The amplifier, read quickly so that the test is short: a round every 40 ms or so.
+    var amp: FakeAmp = .{};
+    var poller: poll.Poller = .init(.{});
+    poller.opener = amp.opener();
+    poller.pace_ns = std.time.ns_per_ms / 2;
+    poller.round_gap_ns = 5 * std.time.ns_per_ms;
+    poller.retry_ns = 60 * std.time.ns_per_ms;
+    try poller.start();
+    defer poller.stop();
+    try testing.expect(poller.waitLooked(5000));
+    const at_start = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.answering();
+        }
+    }.f);
+
+    var tmp_buf: [200]u8 = undefined;
+    var root_buf: [300]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "{s}/dimna-multiclamp-test-{d}", .{ os.tempDir(&tmp_buf), os.getpid() });
+    Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+
+    var ring = try BlockRing.init(gpa, 1024, nch, bs);
+    defer ring.deinit(gpa);
+    var health: types.Health = .{};
+    var acq: Acquisition = .{ .io = io, .source = .{ .ced = &src }, .ring = &ring, .health = &health, .scratch = try .init(gpa, nch, bs), .keep_awake = false };
+    defer acq.scratch.deinit(gpa);
+    acq.extra_events = &poller.changes;
+
+    var rec = try record.Recorder.create(gpa, io, &ring, root, .{
+        .layout = layout,
+        .board_kind = src.boardKind(),
+        .ced1401 = src.recordInfo(),
+        .multiclamp = at_start,
+    });
+    rec.events_in = &acq.events;
+    try rec.start();
+    var path_buf: [400]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}", .{rec.path});
+    try acq.start();
+
+    // The gain turned to 5 at the amplifier.
+    try io.sleep(.fromMilliseconds(150), .awake);
+    amp.setInt("<O1G?>", 2);
+    _ = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.state.primaryGain() == 5;
+        }
+    }.f);
+    // Unplugged (or handed to the virtual machine).
+    try io.sleep(.fromMilliseconds(100), .awake);
+    amp.lock();
+    amp.present = false;
+    amp.unlock();
+    const lost = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.link == .lost;
+        }
+    }.f);
+    try testing.expect(!lost.answering() and lost.has_state);
+    try testing.expect(!acq.done.load(.acquire));
+    // Back, the filter changed meanwhile.
+    try io.sleep(.fromMilliseconds(200), .awake);
+    amp.setInt("<O1F?>", 38);
+    amp.lock();
+    amp.present = true;
+    amp.unlock();
+    _ = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.answering() and s.state.code(.primary_filter) == 38;
+        }
+    }.f);
+    try io.sleep(.fromMilliseconds(150), .awake);
+    try testing.expect(!acq.done.load(.acquire));
+    acq.join();
+    try testing.expectEqual(@as(?anyerror, null), acq.failure);
+    const sum = rec.finish();
+    try testing.expectEqual(@as(?anyerror, null), sum.failure);
+
+    // The sampling never knew: one run, no gap, every value the fake's ADC gave.
+    try testing.expect(sum.samples > 10_000);
+    try testing.expectEqual(0, sum.gaps);
+    try testing.expectEqual(sum.samples, health.samples.load(.monotonic));
+    try testing.expectEqual(0, health.read_errors.load(.monotonic));
+    try testing.expectEqual(1, src.fake.starts);
+    const raw = try readFile(path, "samples.i16");
+    defer gpa.free(raw);
+    try testing.expectEqual(sum.samples * nch * 2, raw.len);
+    for (0..sum.samples) |frame| {
+        for (inputs, 0..) |input, ch| {
+            const got = std.mem.readInt(i16, raw[(frame * nch + ch) * 2 ..][0..2], .little);
+            try testing.expectEqual(fake_ced.sampleValue(frame, input), got);
+        }
+    }
+    const index = try readFile(path, "index.bin");
+    defer gpa.free(index);
+    var next: i64 = 0;
+    for (0..index.len / IndexRecord.size) |k| {
+        const ir = IndexRecord.decode(index[k * IndexRecord.size ..][0..IndexRecord.size]);
+        try testing.expectEqual(next, ir.first_sample);
+        try testing.expectEqual(0, ir.flags);
+        next += ir.n_samples;
+    }
+    try testing.expectEqual(@as(i64, @intCast(sum.samples)), next);
+
+    // events.tsv: the amplifier's lines, in order, each at a sample of the recording.
+    const ev = try readFile(path, "events.tsv");
+    defer gpa.free(ev);
+    const want = [_][]const u8{
+        "ch1 primary_gain 1 -> 5",
+        "ch1 not answering (NoDevice)",
+        "ch1 answering again",
+        "ch1 primary_filter 10 kHz -> 2 kHz",
+    };
+    var found: usize = 0;
+    var last_sample: i64 = 0;
+    var it = std.mem.tokenizeScalar(u8, ev, '\n');
+    while (it.next()) |line| {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        // (The first line names the columns.)
+        const sample = std.fmt.parseInt(i64, cols.first(), 10) catch continue;
+        if (!std.mem.eql(u8, cols.next().?, "multiclamp")) continue;
+        testing.expect(found < want.len) catch |e| {
+            std.debug.print("one line too many: {s}\nevents.tsv:\n{s}\n", .{ line, ev });
+            return e;
+        };
+        try testing.expectEqualStrings(want[found], cols.next().?);
+        try testing.expect(sample > last_sample and sample <= @as(i64, @intCast(sum.samples)));
+        last_sample = sample;
+        found += 1;
+    }
+    testing.expectEqual(want.len, found) catch |e| {
+        std.debug.print("events.tsv:\n{s}\n", .{ev});
+        return e;
+    };
+
+    // meta.toml: the amplifier as it was when the recording began (gain 1, 10 kHz).
+    const meta_text = try readFile(path, "meta.toml");
+    defer gpa.free(meta_text);
+    for ([_][]const u8{
+        "[multiclamp]\nanswering = true\nmodel = \"MultiClamp 700B\"\nserial = \"00123456\"\nfirmware = \"2.0.00.25\"\ndsp_firmware = \"2.0.0.16\"\nchannel = 1\nmode = \"VC\"\n",
+        "feedback_resistor_ohm = 500000000\n",
+        "primary_units = \"pA\"\nprimary_per_volt = 2000\n",
+        "command_units = \"mV\"\ncommand_per_volt = 20\n",
+        "holding = \"0 mV\"\nholding_code = 15\n",
+        "primary_signal = \"Membrane Current\"\nprimary_signal_code = 3\n",
+        "primary_gain = \"1\"\nprimary_gain_code = 0\n",
+        "primary_filter = \"10 kHz\"\nprimary_filter_code = 47\n",
+        "whole_cell = \"off\"\nwhole_cell_code = 0\nwhole_cell_cm = \"32.9 pF\"\nwhole_cell_cm_code = 224\nwhole_cell_rs = \"10.01 MOhm\"\nwhole_cell_rs_code = 2210\n",
+        "rs_correction = \"code 0\"\nrs_correction_code = 0\n",
+        "cp_slow_tau_x20 = \"off\"\ncp_slow_tau_x20_code = 0\n",
+        "multiclamp_events = 4\n",
+        "format_version = 1\n",
+    }) |text| {
+        if (std.mem.indexOf(u8, meta_text, text) == null) {
+            std.debug.print("meta.toml lacks:\n{s}\nit is:\n{s}\n", .{ text, meta_text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Nothing but questions reached the amplifier, however it came and went.
+    try testing.expectEqual(0, amp.not_questions);
+
+    // The reference reader, if it can be run here: the format is still the one it reads.
+    Io.Dir.cwd().access(io, "tools/dimna_read.py", .{}) catch return;
+    const res = std.process.run(gpa, io, .{ .argv = &.{ "python3", "-I", "tools/dimna_read.py", path } }) catch return;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (std.mem.indexOf(u8, res.stderr, "No module named") != null) return;
+    if (!res.term.success() or std.mem.indexOf(u8, res.stdout, "PROBLEM") != null or std.mem.indexOf(u8, res.stdout, "complete") == null) {
+        std.debug.print("dimna_read.py:\n{s}\n{s}\n", .{ res.stdout, res.stderr });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a recording whose amplifier was not there, or not answering, says so; one with no [multiclamp] table has no such table" {
+    var buf: [4000]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var snap: poll.Snapshot = .{ .link = .absent, .why = .not_found, .channel = 2 };
+    try record.writeMulticlampForTest(&w, &snap);
+    try testing.expect(std.mem.endsWith(u8, w.buffered(), "[multiclamp]\nanswering = false\nchannel = 2\n"));
+    // Lost: who it was, since when, and the settings as last read.
+    var amp: FakeAmp = .{};
+    var clock: fake_ced.ManualClock = .{};
+    amp.clock = clock.clock();
+    var poller: poll.Poller = .init(.{});
+    poller.opener = amp.opener();
+    poller.clock = clock.clock();
+    _ = poller.step();
+    amp.present = false;
+    _ = poller.step();
+    var seen: u32 = 0;
+    try testing.expect(poller.read(&snap, &seen));
+    w = .fixed(&buf);
+    try record.writeMulticlampForTest(&w, &snap);
+    const text = w.buffered();
+    try testing.expect(std.mem.indexOf(u8, text, "[multiclamp]\nanswering = false\nnot_answering_since = \"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "serial = \"00123456\"\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "# As last read, before it stopped answering:\nchannel = 1\nmode = \"VC\"\n") != null);
+}

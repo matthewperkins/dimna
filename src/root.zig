@@ -50,6 +50,7 @@ pub const os = @import("os.zig");
 pub const multiclamp = @import("multiclamp.zig");
 pub const multiclamp_fake = @import("multiclamp_fake.zig");
 pub const multiclamp_config = @import("multiclamp_config.zig");
+pub const multiclamp_poll = @import("multiclamp_poll.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
@@ -57,4 +58,5 @@ test {
     _ = @import("reopen_test.zig");
     _ = @import("ced_source_test.zig");
     _ = @import("ced1401_test.zig");
+    _ = @import("multiclamp_test.zig");
 }

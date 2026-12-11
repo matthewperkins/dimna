@@ -136,6 +136,11 @@ pub const Acquisition = struct {
     commands: events.Spsc(Command, 32) = .{},
     /// Applied settings changes, for the recorder (events.tsv). Single consumer.
     events: events.EventQueue = .{},
+    /// Lines for events.tsv from a thread that does not know the sample (the amplifier's
+    /// poller, multiclamp_poll.zig): taken here between two blocks, never waited for,
+    /// and stamped with the first sample not yet read, which is when the acquisition
+    /// thread came to know of them. This thread is the queue's only consumer.
+    extra_events: ?*events.EventQueue = null,
     submitted: u64 = 0,
     applied: Atomic(u64) = .init(0),
     failed: Atomic(u64) = .init(0),
@@ -277,6 +282,11 @@ pub const Acquisition = struct {
             if (slot != null) self.ring.commit() else _ = self.ring_overflow.fetchAdd(1, .monotonic);
             while (self.commands.pop()) |cmd| self.apply(cmd, next_sample);
             while (self.source.takeEvent()) |ev| _ = self.events.push(ev);
+            if (self.extra_events) |q| while (q.pop()) |e| {
+                var ev = e;
+                ev.sample = next_sample;
+                _ = self.events.push(ev);
+            };
         }
     }
 

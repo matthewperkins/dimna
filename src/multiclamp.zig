@@ -80,6 +80,8 @@ pub const Error = error{
     Io,
     /// This build cannot talk to the amplifier (only Linux can, through hidraw).
     Unsupported,
+    /// The caller is stopping (`MultiClamp.cancel`). Nothing was sent.
+    Cancelled,
 };
 
 // --- the allowed list ------------------------------------------------------------------
@@ -386,8 +388,9 @@ pub const State = struct {
     }
 };
 
+pub const Units = enum { pA, mV };
 pub const Scale = struct {
-    units: enum { pA, mV },
+    units: Units,
     per_volt: f64,
 };
 
@@ -584,6 +587,8 @@ pub const MultiClamp = struct {
     stale: u64 = 0,
     /// The slots' constants, read the first time a slot is asked about.
     cal: [4]Cal = @splat(.{}),
+    /// When this turns true no further command is sent (the poller is being stopped).
+    cancel: ?*const std.atomic.Value(bool) = null,
 
     pub fn close(self: *MultiClamp) void {
         self.t.closeFn(self.t.ctx);
@@ -606,6 +611,7 @@ pub const MultiClamp = struct {
     /// reaches the transport, and only if `allowed`.
     pub fn raw(self: *MultiClamp, cmd: []const u8, out: *[report_len]u8) Error!void {
         if (!allowed(cmd)) return error.NotAllowed;
+        if (self.cancel) |c| if (c.load(.acquire)) return error.Cancelled;
         var report: [report_len]u8 = @splat(0);
         @memcpy(report[0..cmd.len], cmd);
         try self.drain(if (self.late) 100 else 0);
@@ -780,18 +786,18 @@ pub fn diff(old: *const State, new: *const State, ctx: anytype, comptime tell: f
 
 // --- the config against the amplifier --------------------------------------------------
 
-/// What is wrong between a channel the config says is a current at `config_pa_per_v` and
-/// the amplifier's primary output, as one line; null when they agree (within 1 %).
-pub fn primaryMismatch(buf: []u8, s: *const State, name: []const u8, config_pa_per_v: f64) ?[]const u8 {
+/// What is wrong between a channel the config says is `config_per_volt` `units` a volt
+/// and the amplifier's primary output, as one line; null when they agree (within 1 %).
+pub fn primaryMismatch(buf: []u8, s: *const State, name: []const u8, units: Units, config_per_volt: f64) ?[]const u8 {
     var v: [3][48]u8 = undefined;
     const sig = valueText(&v[0], s, .primary_signal, .screen);
     const scale = s.primaryScale() orelse
-        return std.fmt.bufPrint(buf, "config says {s} is {d} pA/V; the amplifier's primary output is {s}, whose scale is not known", .{ name, config_pa_per_v, sig }) catch null;
-    if (scale.units != .pA)
-        return std.fmt.bufPrint(buf, "config says {s} is a current, {d} pA/V; the amplifier's primary output is {s} ({d} mV/V)", .{ name, config_pa_per_v, sig, scale.per_volt }) catch null;
-    if (@abs(scale.per_volt - @abs(config_pa_per_v)) <= 0.01 * scale.per_volt) return null;
-    return std.fmt.bufPrint(buf, "config says {d} pA/V for {s}; the amplifier is set to {d} pA/V ({s}, gain {s})", .{
-        config_pa_per_v, name, @round(scale.per_volt * 1000) / 1000, valueText(&v[1], s, .feedback_resistor, .screen), valueText(&v[2], s, .primary_gain, .screen),
+        return std.fmt.bufPrint(buf, "config says {s} is {d} {t}/V; the amplifier's primary output is {s}, whose scale is not known", .{ name, config_per_volt, units, sig }) catch null;
+    if (scale.units != units)
+        return std.fmt.bufPrint(buf, "config says {s} is in {t} ({d} {t}/V); the amplifier's primary output is {s} ({d} {t}/V)", .{ name, units, config_per_volt, units, sig, scale.per_volt, scale.units }) catch null;
+    if (@abs(scale.per_volt - @abs(config_per_volt)) <= 0.01 * scale.per_volt) return null;
+    return std.fmt.bufPrint(buf, "config says {d} {t}/V for {s}; the amplifier is set to {d} {t}/V ({s}, gain {s})", .{
+        config_per_volt, units, name, @round(scale.per_volt * 1000) / 1000, units, valueText(&v[1], s, .feedback_resistor, .screen), valueText(&v[2], s, .primary_gain, .screen),
     }) catch null;
 }
 
@@ -1128,12 +1134,12 @@ test "what a volt of the primary output and of the command is" {
     var buf: [200]u8 = undefined;
     try testing.expectEqualStrings("VC \u{B7} 500 M\u{3A9} \u{B7} gain 1 \u{B7} 10 kHz \u{B7} hold 0 mV", summary(&buf, &s, .screen));
     try testing.expectEqualStrings("VC, 500 MOhm, gain 1, 10 kHz, hold 0 mV", summary(&buf, &s, .plain));
-    try testing.expectEqual(null, primaryMismatch(&buf, &s, "Im1", 2000));
+    try testing.expectEqual(null, primaryMismatch(&buf, &s, "Im1", .pA, 2000));
     try testing.expectEqual(null, commandMismatch(&buf, &s, 20));
     // Gain 10: 200 pA/V.
     s.codes[@backingInt(Field.primary_gain_pre)] = 1;
     try testing.expectEqual(200, s.primaryScale().?.per_volt);
-    try testing.expectEqualStrings("config says 2000 pA/V for Im1; the amplifier is set to 200 pA/V (500 M\u{3A9}, gain 10)", primaryMismatch(&buf, &s, "Im1", 2000).?);
+    try testing.expectEqualStrings("config says 2000 pA/V for Im1; the amplifier is set to 200 pA/V (500 M\u{3A9}, gain 10)", primaryMismatch(&buf, &s, "Im1", .pA, 2000).?);
     // 5 gigohms at gain 1: 200 pA/V too.
     s.codes[@backingInt(Field.primary_gain_pre)] = 0;
     s.codes[@backingInt(Field.feedback_resistor)] = 2;
@@ -1142,9 +1148,9 @@ test "what a volt of the primary output and of the command is" {
     // Another signal on the primary output.
     s.codes[@backingInt(Field.primary_signal)] = 11;
     try testing.expectEqual(100, s.primaryScale().?.per_volt);
-    try testing.expectEqualStrings("config says Im1 is a current, 2000 pA/V; the amplifier's primary output is Membrane Potential (100 mV/V)", primaryMismatch(&buf, &s, "Im1", 2000).?);
+    try testing.expectEqualStrings("config says Im1 is in pA (2000 pA/V); the amplifier's primary output is Membrane Potential (100 mV/V)", primaryMismatch(&buf, &s, "Im1", .pA, 2000).?);
     s.codes[@backingInt(Field.primary_signal)] = 7;
-    try testing.expectEqualStrings("config says Im1 is 2000 pA/V; the amplifier's primary output is Auxiliary 1, whose scale is not known", primaryMismatch(&buf, &s, "Im1", 2000).?);
+    try testing.expectEqualStrings("config says Im1 is 2000 pA/V; the amplifier's primary output is Auxiliary 1, whose scale is not known", primaryMismatch(&buf, &s, "Im1", .pA, 2000).?);
     // The command.
     s.codes[@backingInt(Field.command_sensitivity)] = 2;
     try testing.expectEqualStrings("config says 20 mV/V of command; the amplifier is set to 100 mV/V", commandMismatch(&buf, &s, 20).?);

@@ -25,6 +25,8 @@ const types = @import("types.zig");
 const BlockRing = @import("ring.zig").BlockRing;
 const events = @import("events.zig");
 const probe_mod = @import("probe.zig");
+const multiclamp = @import("multiclamp.zig");
+const multiclamp_poll = @import("multiclamp_poll.zig");
 const os = @import("os.zig");
 const Block = types.Block;
 const Io = std.Io;
@@ -89,6 +91,9 @@ pub const Info = struct {
     cable_delay: [4]i32 = @splat(0),
     /// A CED 1401's: written as `[ced1401]`. The strings are not copied.
     ced1401: ?Ced1401 = null,
+    /// The MultiClamp 700B as it was last read when the recording began (the config
+    /// has a `[multiclamp]` table): written as `[multiclamp]`. Null: no table.
+    multiclamp: ?multiclamp_poll.Snapshot = null,
     board_kind: []const u8 = "Open Ephys acquisition board (ECP5, FT600, ONI)",
     /// build.zig.zon's version, and the commit built ("-dirty" when the tree differed from
     /// it; null, and then not in meta.toml, when the build could not know). See build.zig's
@@ -701,8 +706,12 @@ pub const SettingsEvents = struct {
     /// A LED change the board refused: kind "output_failed", text "set_leds <error>"
     /// (`acquisition.zig`). It may have taken effect.
     leds_failed: u64 = 0,
+    /// `multiclamp`: a setting of the amplifier seen to change, or the amplifier seen
+    /// to stop or start answering (multiclamp_poll.zig).
+    multiclamp: u64 = 0,
 
     fn count(self: *SettingsEvents, kind: []const u8, text: []const u8) void {
+        if (std.mem.eql(u8, kind, "multiclamp")) self.multiclamp += 1;
         if (std.mem.eql(u8, kind, "amplifier")) self.amplifier += 1;
         if (std.mem.eql(u8, kind, "amplifier_failed")) self.amplifier_failed += 1;
         if (std.mem.eql(u8, kind, "leds")) self.leds += 1;
@@ -875,6 +884,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
     try w.writeAll("\n");
     if (l.source_kind == .open_ephys) try writeBoard(w, r);
     if (r.info.ced1401) |*ced| try writeCed1401(w, l, ced);
+    if (r.info.multiclamp) |*amp| try writeMulticlamp(w, amp);
 
     try w.writeAll("\n# What the TTL input lines carry, line 1 first (\"\" = not named).\n[ttl]\nline_names = [");
     for (r.info.ttl_names, 0..) |name, i| {
@@ -916,6 +926,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
             "settings_changed = {}\namplifier_events = {d}\namplifier_failed_events = {d}\nleds_events = {d}\nleds_failed_events = {d}\n# Events that were never written because their queue was full: when not 0, the counts\n# above and events.tsv may be short.\nevents_dropped = {d}\n",
             .{ se.any(), se.amplifier, se.amplifier_failed, se.leds, se.leds_failed, r.refusedNow() -| r.refused_at_start },
         );
+        if (r.info.multiclamp != null) try w.print("# Lines of events.tsv about the amplifier: a setting seen to change, or the amplifier\n# seen to stop or start answering.\nmulticlamp_events = {d}\n", .{se.multiclamp});
         if (r.stop_reason_len > 0) {
             try w.writeAll("reason = ");
             try tomlStr(w, r.stopReason());
@@ -1105,6 +1116,47 @@ fn writeAdcChannels(w: *Io.Writer, l: *const types.Layout) !void {
         try w.print("{f}", .{fmtFloat(if (l.adcChannel(i)) |a| a.signal_per_volt else 0)});
     }
     try w.writeAll("]\n");
+}
+
+pub const writeMulticlampForTest = writeMulticlamp;
+
+/// `[multiclamp]`: the amplifier as it was read when the recording began.
+fn writeMulticlamp(w: *Io.Writer, amp: *const multiclamp_poll.Snapshot) !void {
+    try w.writeAll(
+        \\
+        \\# The MultiClamp 700B as dimna read it when the recording began. dimna only reads the
+        \\# amplifier. Each setting is here as it is shown and as the code the amplifier gave
+        \\# (`_code`). A setting seen to change during the recording is a `multiclamp` line of
+        \\# events.tsv ("ch1 primary_gain 1 -> 5"), stamped with the sample dimna had reached
+        \\# when it noticed: the settings are read about once a second, so the change itself
+        \\# was up to two seconds earlier. What the channels' signal_per_volt say comes from
+        \\# the config, not from here: where the two differ, this table is the amplifier's word.
+        \\[multiclamp]
+        \\
+    );
+    try w.print("answering = {}\n", .{amp.answering()});
+    if (amp.link == .lost) {
+        try w.writeAll("not_answering_since = ");
+        try tomlStr(w, &amp.lost_at);
+        try w.writeAll("\n");
+    }
+    if (amp.has_ident) {
+        try w.writeAll("model = ");
+        try tomlStr(w, amp.ident.modelName());
+        try w.writeAll("\nserial = ");
+        try tomlStr(w, amp.ident.serialNumber());
+        try w.writeAll("\nfirmware = ");
+        try tomlStr(w, amp.ident.firmwareVersion());
+        try w.writeAll("\ndsp_firmware = ");
+        try tomlStr(w, amp.ident.dspVersion());
+        try w.writeAll("\n");
+    }
+    if (!amp.has_state) {
+        try w.print("channel = {d}\n", .{amp.channel});
+        return;
+    }
+    if (!amp.answering()) try w.writeAll("# As last read, before it stopped answering:\n");
+    try multiclamp.writeState(w, &amp.state);
 }
 
 /// `[ced1401]`: the device, and how the samples were timed.
