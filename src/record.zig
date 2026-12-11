@@ -1168,7 +1168,10 @@ fn writeMulticlamp(w: *Io.Writer, amp: *const multiclamp_poll.Snapshot, scales: 
             \\# value that held in it (tools/dimna_read.py: signal()). The amplifier is read about
             \\# once a second, so a change made at the amplifier's own software was up to two
             \\# seconds before its line (in dimna-headless, up to three); one made from dimna's
-            \\# window is within a frame or two of it.
+            \\# window up to about half a second before it (the set is read back before its
+            \\# line is written). On a model cell the 700B held its primary output still for
+            \\# about 0.2 s while its gain changed: treat the half second before a `scale`
+            \\# line of the current channel as not to be measured.
             \\follows_primary = {}
             \\follows_command = {}
             \\

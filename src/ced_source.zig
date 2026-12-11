@@ -218,6 +218,9 @@ pub const CedSource = struct {
     pulse_dac_mv: f64 = 0,
     current_index: usize = 0,
     command_index: usize = 0,
+    /// The command channel's scale follows the amplifier's command sensitivity (its units
+    /// are mV and its per_volt was the config's command_mv_per_v); null: not yet asked.
+    command_channel_follows: ?bool = null,
     /// Something may be playing on the DAC: `stopOutputs` is owed.
     outputs_live: bool = false,
     /// Which of ADCMEM, MEMDAC and DIGTIM this program loaded into the 1401.
@@ -943,6 +946,16 @@ pub const CedSource = struct {
                     if (cmd.command_mv_per_v > 0) l.command_mv_per_v = cmd.command_mv_per_v;
                 };
                 self.protocolEvent(sample, "scale", "command_mv_per_v={d} was={d} from=amplifier{s}", .{ cmd.command_mv_per_v, was, if (playing) " output_stopped" else "" });
+                // The pulse's command channel, where it is the DAC read back in mV at the
+                // cell at the config's command scale, follows it too: its own line.
+                const cc = &self.config.channels[self.command_index];
+                if (self.command_channel_follows == null) self.command_channel_follows = std.mem.eql(u8, cc.units.get(), "mV") and cc.per_volt == was;
+                if (self.command_channel_follows.? and cmd.command_mv_per_v > 0 and cc.per_volt != cmd.command_mv_per_v) {
+                    const was_cc = cc.per_volt;
+                    cc.per_volt = cmd.command_mv_per_v;
+                    self.adc[self.command_index].signal_per_volt = cc.per_volt;
+                    self.protocolEvent(sample, "scale", "channel={s} per_volt={d} was={d} units=mV from=amplifier", .{ self.adc[self.command_index].name, cc.per_volt, was_cc });
+                }
                 log.warn("the amplifier's external command sensitivity is {d} mV/V (it was {d}){s}{s}", .{ cmd.command_mv_per_v, was, if (cmd.command_mv_per_v > 0) "" else ": off, and no output is accepted until it is on again", if (playing) ". The output was stopped (DAC 0 at 0 V): a step would have been another size at the cell than was asked for" else "" });
             }
         }
@@ -1928,13 +1941,20 @@ test "scales that follow the amplifier: a gain of 5 is a line at its sample, the
     try testing.expectEqual(null, src.takeEvent());
 
     // 100 mV/V at the command input while the pulse plays: the output is stopped (DAC 0
-    // at 0 V); dac_limit_mv stays 500, which is now 50 mV at the cell.
+    // at 0 V); dac_limit_mv stays 500, which is now 50 mV at the cell. The command
+    // channel, in mV at the cell, follows.
+    std.debug.assert(src.config.channels[1].units.set("mV"));
+    src.config.channels[1].per_volt = 20;
+    src.adc[1].signal_per_volt = 20;
     try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 100, .channel = 0 });
     try testing.expect(!src.pulse_playing and !src.memdac_alive);
     try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
     var e = src.takeEvent().?;
     while (!std.mem.eql(u8, e.kind(), "scale")) e = src.takeEvent().?;
     try testing.expectEqualStrings("command_mv_per_v=100 was=20 from=amplifier output_stopped", e.text());
+    e = src.takeEvent().?;
+    try testing.expectEqualStrings("channel=Vcmd1 per_volt=100 was=20 units=mV from=amplifier", e.text());
+    try testing.expectEqual(100.0, src.layout().adc_channels[1].signal_per_volt);
     try testing.expectEqual(500, src.rig().dac_limit_mv);
     try testing.expectEqual(100.0, src.rig().command_mv_per_v);
     rig.clock.now_ns += 3 * std.time.ns_per_ms;
@@ -1942,14 +1962,21 @@ test "scales that follow the amplifier: a gain of 5 is a line at its sample, the
     try testing.expectApproxEqAbs(50.0, done.dac_mv, 0.2);
     try testing.expectApproxEqAbs(5.0, done.amplitude_mv, 0.01);
     try testing.expectError(error.DacLimit, src.setPulse(.{ .on = true, .amplitude_mv = 51, .period_ms = 20 }));
-    // Off: no output is accepted, of the pulse or of a protocol.
+    // Off: no output is accepted, of the pulse or of a protocol. The command channel
+    // keeps its scale until the input is on again.
     try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 0, .channel = 0 });
+    try testing.expectEqual(100.0, src.layout().adc_channels[1].signal_per_volt);
     try testing.expect(!src.pulse_playing);
     try testing.expectError(error.BadTestPulse, src.setPulse(.{ .on = true, .amplitude_mv = 5, .period_ms = 20 }));
     var p: protocol.Protocol = .{};
     var msg: protocol.Message = .{};
     try testing.expectEqual(null, protocol.check(&p, src.rig(), &msg));
     try testing.expect(std.mem.indexOf(u8, msg.get(), "external command input is off") != null);
+    // On again at 20 mV/V: the command channel with it.
+    while (src.takeEvent()) |_| {}
+    try src.setScales(.{ .pa_per_v = 400, .command_mv_per_v = 20, .channel = 0 });
+    try testing.expectEqualStrings("command_mv_per_v=20 was=0 from=amplifier", src.takeEvent().?.text());
+    try testing.expectEqualStrings("channel=Vcmd1 per_volt=20 was=100 units=mV from=amplifier", src.takeEvent().?.text());
     try src.stop();
     try testing.expectEqual(0, src.fake.dacAt(rig.clock.now_ns));
 }
