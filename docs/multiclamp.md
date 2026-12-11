@@ -1,14 +1,17 @@
 # The MultiClamp 700B beside a recording
 
 dimna can read a MultiClamp 700B amplifier while it acquires from a CED 1401
-([ced1401.md](ced1401.md)). It shows how the amplifier is set, warns where the config's
-scales are not the amplifier's, and writes the amplifier's state into the recording.
+([ced1401.md](ced1401.md)). It shows how the amplifier is set, takes the current
+channel's scale and the command's scale from it, refuses a command in mV while the
+amplifier is not in voltage clamp, and writes the amplifier's state into the recording.
 
-dimna only reads the amplifier. It sends nothing that changes a setting: no mode, no
-gain, no holding, no compensation, no Auto function, no Zap, nothing of calibration or
-firmware. There is no flag or key that makes it do so. The settings are changed at the
-amplifier's own software, as before. [What dimna sends](#what-dimna-sends) is the whole
-list.
+dimna sets four settings of the amplifier, in voltage clamp only, and only when you press
+for it in the window's Amplifier section: the holding, the primary output's gain, the
+primary output's filter, and the external command sensitivity. Nothing else: no mode, no
+feedback resistor, no whole cell, Rs or Cp compensation, no Auto function, no Zap,
+nothing of current clamp, calibration or firmware. Everything else is changed at the
+amplifier's own software, as before. [What dimna sets](#what-dimna-sets) and
+[What dimna sends](#what-dimna-sends) are the whole lists.
 
 Linux only for now. On Windows and macOS the build has no way to the amplifier, and
 dimna says "no amplifier".
@@ -85,15 +88,22 @@ Cell and above the Protocol. Folded it is one line:
 ▸ Amplifier   VC · 500 MΩ · gain 1 · 10 kHz · hold 0 mV
 ```
 
-Its heading opens it: every setting of the table above, and the meters. There is no
-button in it but the heading. With no amplifier the line is "no amplifier"; when the
-amplifier stops answering it is "amplifier not answering since 14:16:08", and opened it
-shows the settings as they were last read. While the amplifier answers, the first row
-of the window names it after the 1401: `MultiClamp 700B ch 1`.
+Its heading opens it: every setting of the table above, and the meters. In voltage
+clamp, with the amplifier answering, four of the rows have `-` and `+` buttons: holding,
+gain, filter and command (see [What dimna sets](#what-dimna-sets)). With no amplifier
+the line is "no amplifier"; when the amplifier stops answering it is "amplifier not
+answering since 14:16:08", and opened it shows the settings as they were last read,
+without buttons. While the amplifier answers, the first row of the window names it
+after the 1401: `MultiClamp 700B ch 1`.
 
 The section gives way first when the window is low: its settings fold by themselves
-and its line stays. Opened by its heading it stays open, and in a low window the column
-is then longer than the window; fold it again to see the Protocol.
+and its line stays. Opened by its heading it stays open, and is made to fit: in a window
+too low for all of it, the rows that cannot be set from here give way and its line says
+"the rest folded: no room"; then the long warnings and refusals become one short line
+each ("Run refused: see the log"); and at the very last the section folds again, with
+the line "no room for its settings in a window this low". The Protocol below it always
+stays in the window. A change pending, its Apply, and Run are never under the window's
+edge.
 
 ### Where the config and the amplifier disagree
 
@@ -108,18 +118,145 @@ config says 2000 pA/V for Im1; the amplifier is set to 200 pA/V (500 MΩ, gain 1
 config says 20 mV/V of command; the amplifier is set to 100 mV/V
 ```
 
-That is all dimna does about it. Nothing is rescaled, nothing is refused: the traces,
-the measurements and the recording's `signal_per_volt` go on using the config's number.
-Correct the config, or the amplifier. The same lines are in the log.
+For the current channel's pA per volt and for the command's mV per volt, dimna then
+uses the amplifier's number, not the config's (see
+[Scales that follow the amplifier](#scales-that-follow-the-amplifier)), and these lines
+are no longer shown. A difference that dimna cannot follow (a primary output that is not
+membrane current, a command in pA/V in current clamp) stays a warning: correct the
+config, or the amplifier. The same lines are in the log.
 
 In a window so low that nothing else can give way, the two lines become one: "config,
 amplifier scales differ: see log".
 
-### A protocol in mV while the amplifier is in current clamp
+### A command in mV is for voltage clamp only
 
-With a `steps` protocol chosen, whose levels are in mV, and the amplifier reporting
-current clamp or I=0, the Protocol section says so. It is a warning: Run is not held
-back.
+With a `[multiclamp]` table in the config, the test pulse is not switched on, and a
+protocol is not run, unless the amplifier says it is in voltage clamp. dimna asks it
+afresh (`<McC?>`) at the press of the test pulse's switch and of Run, in the window,
+and at the start of `dimna-headless --test-pulse` and `--protocol`; the last reading is
+not trusted. The answers:
+
+- voltage clamp: it goes ahead;
+- current clamp or I=0: refused, "the amplifier is in current clamp (IC), not voltage
+  clamp". Switch it to voltage clamp at the amplifier's own software, and press again;
+- no answer: refused, "the amplifier is not answering, so its mode is not known: fix its
+  connection, or take the [multiclamp] table out of the config". There is no flag to go
+  ahead regardless. Without the table dimna does not ask, and the config alone decides,
+  as before.
+
+The external command sensitivity set to off is refused as well: nothing from the DAC
+would reach the cell. Nothing is sent to the 1401 for a refused press. With a `steps`
+protocol chosen and the amplifier reporting current clamp, the Protocol section says so
+before Run is pressed.
+
+## What dimna sets
+
+Four settings of the channel, in voltage clamp only:
+
+| setting | values | what is sent |
+|---|---|---|
+| holding | -200 to +200 mV, steps of 5 mV (1 mV with Shift), or typed | `<IsAn>` |
+| primary gain | 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000 | `<OsPp>` and `<OsGn>` |
+| primary filter | Commander's Bessel corners: 10 kHz is `<OsF47>`, 2 kHz `<OsF38>` (Shift: five at a time) | `<OsFn>` |
+| command | 20 mV/V, 100 mV/V, off | `<IsG1>`, `<IsG2>`, `<IsG0>` |
+
+`s` is the slot, 1 or 2 (channel 1 or 2 in voltage clamp). Each command is one that the
+amplifier's own software, Commander, sends for that setting, with a value Commander
+can send:
+
+- The holding is sent as the amplifier's code, `n = round(N + K × mV)`, with the slot's
+  constants read from it (`<IsAK?>`, `<IsAN?>`; about 30.11 codes a mV and 15 at 0 mV
+  on the amplifier these were captured from). `<I1A-286>` is -10 mV. dimna sets the
+  value only: the amplifier has no command to read or set whether the holding is
+  switched on (Commander's "off" sends the value 0). In voltage clamp the holding and
+  the pipette offset are one DAC in the amplifier, so the value set is the two
+  together, as Commander shows it.
+- The gain is two stages, x1 or x10 (`<OsP0>`, `<OsP1>`) and 1, 2, 5, 10, 20, 50, 100 or
+  200 (`<OsG0>` to `<OsG7>`). A change within a stage is one command. Across stages it
+  is two, in Commander's order, the one that lowers the gain first, so the gain never
+  passes through a higher one: 5 to 10 is `<O1G0><O1P1>`, 10 to 5 is `<O1P0><O1G2>`.
+- The filter is the index of the corner in Commander's list of 58 Bessel corners
+  (`<OsF0>` to `<OsF57>`). A filter of another kind (Butterworth) is not set from here.
+- The command sensitivity: `<IsG0>` off, `<IsG1>` 20 mV/V, `<IsG2>` 100 mV/V.
+
+Before each set dimna asks the mode again and reads what is there now; after it, it
+reads the setting back. Where the amplifier reads back something else, the section and
+the log say so, and nothing more is sent: no retry.
+
+### How a set is made
+
+A press of `-` or `+` sends nothing. It makes the value pending, shown in its row and on
+a line under it:
+
+```
+was 10 kHz, will be 6 kHz      Apply  Enter     discard  Esc
+```
+
+Apply, or Enter, sends it; discard, or Esc, lets it go. A click on the holding's value
+lets you type one, in mV; Enter makes it pending, and Enter again sends it. One setting
+is pending at a time. Each set is a line of the log and of `events.tsv`:
+
+```
+multiclamp ch1 set holding 0 mV -> -60 mV (by dimna; sent <I1A-1792>)
+123456	multiclamp	ch1 set holding 0 mV -> -60 mV (by dimna)
+```
+
+A press is refused, and the section says why, when:
+
+- the amplifier is not answering, or is in current clamp or I=0;
+- a protocol runs (holding and gain);
+- the DAC plays, the test pulse or a protocol (command sensitivity: a step playing
+  would be another size at the cell at once).
+
+The holding can be changed with the test pulse on, as at the rig.
+
+There is one function that sends a set, and one place that calls it: Apply (or Enter)
+in the Amplifier section. Nothing is set when the config is read, when dimna starts,
+when the amplifier is found again, when a protocol starts, or from `dimna-headless`. A
+second list of allowed commands holds exactly the set commands above, with their
+ranges, and a test holds every other set command of the protocol notes against it.
+
+A scripted run of the window (`DIMNA_SCRIPT`, `amp=holding:-10`, `amp=gain:5`,
+`amp=filter:2000`, `amp=command:100`) presses the same buttons, but only with the
+imitated amplifier. `DIMNA_RIG_CHECK_MULTICLAMP_SET=1` lets a script press them with a
+real amplifier: it is for checking dimna at the rig, not for experiments.
+
+## Scales that follow the amplifier
+
+With a `[multiclamp]` table and the amplifier answering, dimna takes two scales from
+the amplifier instead of the config:
+
+- the current channel's pA per volt (from the primary output's signal, feedback
+  resistor and gain), when the primary output is membrane current;
+- the command's mV per volt (the external command sensitivity).
+
+They are used for the current trace, the test pulse's and a protocol's measurements,
+the DAC limit's figures at the cell, and the recording. The config's `per_volt` and
+`command_mv_per_v` are what is used until the amplifier is first read, and without the
+table. `dac_limit_mv` does not move: at 100 mV/V the same DAC limit is five times as
+many mV at the cell, and the figures say so.
+
+At a change of gain the measurement being made is let go (the average of the pulses so
+far and the point of the resistance strip it was building), so no measurement mixes two
+scales. At a change of the command sensitivity while the DAC plays, the output is
+stopped; with the command off, the test pulse and Run are refused.
+
+If the amplifier stops answering, dimna keeps the scales it said last, and the section
+says so: "scales kept as it last said: 400 pA/V, 20 mV/V".
+
+In the recording the samples are as they always were: volts at the 1401. Each change of
+a scale is a `scale` line of `events.tsv` at the sample from which it holds:
+
+```
+60010	scale	channel=Im1 per_volt=400 was=2000 units=pA from=amplifier
+70000	scale	command_mv_per_v=100 was=20 from=amplifier
+```
+
+`meta.toml`'s `signal_per_volt` and `command_mv_per_v` are the scales as the recording
+began, and its `[multiclamp]` table says `follows_primary = true` and `follows_command
+= true`. `[final]` counts the lines as `scale_events`. `tools/dimna_read.py`'s
+`signal(channel)` applies each scale from its sample on, and the reader lists the
+changes.
 
 ## In the recording
 
@@ -160,19 +297,23 @@ with the sample dimna had reached when it noticed:
 212345	multiclamp	ch1 answering again
 ```
 
+A setting dimna set itself has its own line, "ch1 set primary_gain 1 -> 5 (by dimna)",
+and the scale it changed a `scale` line (see above).
+
 A change of mode is the mode's line and one more with the new state in short. The
 settings are read about once a second, so the change itself was up to about two
 seconds before its line. `[final]` counts the lines as `multiclamp_events`.
 
-The recording's format is otherwise unchanged (version 1), and `tools/dimna_read.py`
-reads it as before.
+The recording's format is otherwise unchanged (version 1). `tools/dimna_read.py` reads
+it as before, and `signal()` gives the channels in their units, scale changes and all.
 
 ## From dimna-headless
 
 `dimna-headless --multiclamp`, or a config with the table, prints who the amplifier is
-and every setting at the start, logs each change, warns of the same disagreements, and
-writes the same table and lines into a recording. At the end it says how long reading
-all the settings took.
+and every setting at the start, logs each change, follows the same scales, and writes
+the same table and lines into a recording. With `--test-pulse` or `--protocol` it asks
+the mode first and refuses as the window does, with exit code 2. It never sets
+anything. At the end it says how long reading all the settings took.
 
 ## The amplifier going away
 
@@ -188,9 +329,10 @@ top: it sends nothing to "recover" the amplifier.
 
 ## What dimna sends
 
-Everything goes through one function that refuses any text not on this list, and a test
-holds every set command of the protocol notes against it. Each is a question the
-amplifier's own software also asks, or its meter poll.
+Every question goes through one function that refuses any text not on this list. Each
+is a question the amplifier's own software also asks, or its meter poll. The set
+commands are on a list of their own, in [What dimna sets](#what-dimna-sets), and go
+through another function that refuses any other.
 
 Who it is, once when it is found:
 
@@ -233,7 +375,7 @@ In current clamp and I=0 (slot 3 or 4):
 <CsFA?>  <IsO?>
 ```
 
-Nothing else, ever. A round is the meters, the mode and the settings, with the meters
+Nothing else is asked. A round is the meters, the mode and the settings, with the meters
 again after every eighth question: 31 questions in voltage clamp, one every 30 ms as the
 amplifier's own software paces them, so a round takes about a second. Before the first
 question after the device is opened, dimna reads away any replies another program left.
@@ -255,7 +397,9 @@ Without it the window says "no amplifier: its USB node cannot be opened".
 `DIMNA_TEST_MULTICLAMP=fake` makes dimna and dimna-headless read an imitated amplifier
 that answers as the real one did when its replies were captured. After `fake`, colon by
 colon: `gain10` (primary gain 10), `cmd100` (command 100 mV/V), `ic` (current clamp),
-`absent`, `vanish=3,5` (gone 3 s after it was found, for 5 s).
+`absent`, `vanish=3,5` (gone 3 s after it was found, for 5 s), `gain5at=3` (its gain
+turned from 1 to 5 three seconds after it was found, as if at Commander). The imitated
+amplifier takes the four set commands too, and answers them as the real one did.
 
 ```
 DIMNA_TEST_MULTICLAMP=fake:gain10 dimna-headless --sim ced --config rig.toml --seconds 10
