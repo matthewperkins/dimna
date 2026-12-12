@@ -143,6 +143,8 @@ pub const Acquisition = struct {
     /// and stamped with the first sample not yet read, which is when the acquisition
     /// thread came to know of them. This thread is the queue's only consumer.
     extra_events: ?*events.EventQueue = null,
+    /// A second such queue: the Master-8's (master8_poll.zig).
+    stim_events: ?*events.EventQueue = null,
     submitted: u64 = 0,
     applied: Atomic(u64) = .init(0),
     failed: Atomic(u64) = .init(0),
@@ -284,7 +286,7 @@ pub const Acquisition = struct {
             if (slot != null) self.ring.commit() else _ = self.ring_overflow.fetchAdd(1, .monotonic);
             while (self.commands.pop()) |cmd| self.apply(cmd, next_sample);
             while (self.source.takeEvent()) |ev| _ = self.events.push(ev);
-            if (self.extra_events) |q| while (q.pop()) |e| {
+            for ([_]?*events.EventQueue{ self.extra_events, self.stim_events }) |queue| if (queue) |q| while (q.pop()) |e| {
                 var ev = e;
                 ev.sample = next_sample;
                 _ = self.events.push(ev);

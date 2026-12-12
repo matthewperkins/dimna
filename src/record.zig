@@ -27,6 +27,7 @@ const events = @import("events.zig");
 const probe_mod = @import("probe.zig");
 const multiclamp = @import("multiclamp.zig");
 const multiclamp_poll = @import("multiclamp_poll.zig");
+const master8_poll = @import("master8_poll.zig");
 const os = @import("os.zig");
 const Block = types.Block;
 const Io = std.Io;
@@ -97,6 +98,10 @@ pub const Info = struct {
     /// With `multiclamp`: the scales in force as the recording begins, and which of them
     /// are the amplifier's word. Null: the amplifier is read and nothing is taken from it.
     multiclamp_scales: ?multiclamp_poll.Scales = null,
+    /// The Master-8 as it was last read when the recording began, with the config's port
+    /// and wiring (the config has a `[master8]` table): written as `[master8]`. Null: no
+    /// table.
+    master8: ?master8_poll.ForRecord = null,
     board_kind: []const u8 = "Open Ephys acquisition board (ECP5, FT600, ONI)",
     /// build.zig.zon's version, and the commit built ("-dirty" when the tree differed from
     /// it; null, and then not in meta.toml, when the build could not know). See build.zig's
@@ -725,10 +730,14 @@ pub const SettingsEvents = struct {
     multiclamp: u64 = 0,
     /// `scale`: a channel's or the command's scale followed the amplifier.
     scale: u64 = 0,
+    /// `master8`: a change of the Master-8 made from dimna or seen at a read, or the box
+    /// seen to stop or start answering (master8_poll.zig).
+    master8: u64 = 0,
 
     fn count(self: *SettingsEvents, kind: []const u8, text: []const u8) void {
         if (std.mem.eql(u8, kind, "multiclamp")) self.multiclamp += 1;
         if (std.mem.eql(u8, kind, "scale")) self.scale += 1;
+        if (std.mem.eql(u8, kind, "master8")) self.master8 += 1;
         if (std.mem.eql(u8, kind, "amplifier")) self.amplifier += 1;
         if (std.mem.eql(u8, kind, "amplifier_failed")) self.amplifier_failed += 1;
         if (std.mem.eql(u8, kind, "leds")) self.leds += 1;
@@ -902,6 +911,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
     if (l.source_kind == .open_ephys) try writeBoard(w, r);
     if (r.info.ced1401) |*ced| try writeCed1401(w, l, ced);
     if (r.info.multiclamp) |*amp| try writeMulticlamp(w, amp, r.info.multiclamp_scales);
+    if (r.info.master8) |*box| try master8_poll.writeToml(w, box);
 
     try w.writeAll("\n# What the TTL input lines carry, line 1 first (\"\" = not named).\n[ttl]\nline_names = [");
     for (r.info.ttl_names, 0..) |name, i| {
@@ -943,6 +953,7 @@ fn writeToml(w: *Io.Writer, r: *const Recorder, final_end: ?i64) !void {
             "settings_changed = {}\namplifier_events = {d}\namplifier_failed_events = {d}\nleds_events = {d}\nleds_failed_events = {d}\n# Events that were never written because their queue was full: when not 0, the counts\n# above and events.tsv may be short.\nevents_dropped = {d}\n",
             .{ se.any(), se.amplifier, se.amplifier_failed, se.leds, se.leds_failed, r.refusedNow() -| r.refused_at_start },
         );
+        if (r.info.master8 != null) try w.print("# Lines of events.tsv about the Master-8: a change made from dimna or seen at a read,\n# or the box seen to stop or start answering.\nmaster8_events = {d}\n", .{se.master8});
         if (r.info.multiclamp != null) try w.print("# Lines of events.tsv about the amplifier: a setting seen to change, or the amplifier\n# seen to stop or start answering.\nmulticlamp_events = {d}\n# Changes of a scale taken from the amplifier ([multiclamp]): each a `scale` line.\nscale_events = {d}\n", .{ se.multiclamp, se.scale });
         if (r.stop_reason_len > 0) {
             try w.writeAll("reason = ");
