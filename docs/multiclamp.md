@@ -88,6 +88,9 @@ Cell and above the Protocol. Folded it is one line:
 ▸ Amplifier   VC · 500 MΩ · gain 1 · 10 kHz · hold 0 mV
 ```
 
+In a narrow column the line goes on under itself, broken only between its parts, so
+that `hold -70 mV` is never split.
+
 Its heading opens it: every setting of the table above, and the meters. In voltage
 clamp, with the amplifier answering, four of the rows have `-` and `+` buttons: holding,
 gain, filter and command (see [What dimna sets](#what-dimna-sets)). With no amplifier

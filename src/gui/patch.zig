@@ -287,14 +287,23 @@ pub const FamilyHold = union(enum) {
     /// The holding from the first sweep to the last, in mV.
     known: f64,
     /// It was seen to change while the family played, or within `family_hold_after_s`
-    /// of its end: from, to.
-    changed: [2]f64,
+    /// of its end with the read before that still before the end.
+    changed: struct {
+        from: f64,
+        to: f64,
+        /// 0: seen while it played. Else seen at a read so many seconds after its end:
+        /// the change was made in the run or in those seconds after it.
+        after_s: f64 = 0,
+    },
     /// The amplifier stopped answering, or left voltage clamp, while the family played.
     lost,
 };
-/// For so long after a family ends a change of the holding is taken to have been made
+/// For so long after a family ends a change of the holding seen may have been made
 /// while it played: the amplifier is read about once a second, and its change seen up
-/// to two seconds late.
+/// to two seconds late. A change seen after the end is put on the family only when the
+/// read before it, which still had the old holding, was before the end (by the samples
+/// fed at each read); one dimna set itself is never (it sets no holding while a
+/// family plays).
 const family_hold_after_s = 2.5;
 
 /// A protocol's values as changed in the window: the file they belong to, the values,
@@ -413,6 +422,13 @@ pub const Patch = struct {
     hold_logged: bool = false,
     /// The amplifier's holding while the family shown was played (`FamilyHold`).
     family_hold: FamilyHold = .unknown,
+    /// The sample fed when a fresh read of the amplifier last had the family's
+    /// holding; and the family's holding is settled (a change after it was seen).
+    family_hold_seen_at: i64 = 0,
+    family_hold_done: bool = false,
+    /// The amplifier's count of reads and of dimna's sets in the last snapshot.
+    amp_reads_seen: u32 = 0,
+    amp_sets_seen: u32 = 0,
 
     /// The last measurement; null before the first.
     result: ?testpulse.Result = null,
@@ -960,21 +976,34 @@ pub const Patch = struct {
     pub fn setAmplifier(self: *Patch, snap: *const mc_poll.Snapshot, expect: *const mc_poll.Expect) void {
         self.amp = snap.*;
         self.amp_expect = expect.*;
+        const fresh = snap.reads != self.amp_reads_seen or snap.sets != self.amp_sets_seen;
+        const by_dimna = snap.sets != self.amp_sets_seen;
+        self.amp_reads_seen = snap.reads;
+        self.amp_sets_seen = snap.sets;
         // The holding while a family plays, and for a little after it (the amplifier is
         // read about once a second): one that moves, an amplifier that goes silent or
         // leaves voltage clamp, and the family's levels are no longer known as
         // potentials.
-        if (self.family != null and self.proto.run == self.family_run and self.familyHoldWatched()) switch (self.family_hold) {
+        if (self.family != null and self.proto.run == self.family_run and !self.family_hold_done and self.familyHoldWatched()) switch (self.family_hold) {
             .known => |was| if (self.holdingNow()) |now| {
-                if (@abs(now - was) > 0.05) {
-                    self.family_hold = .{ .changed = .{ was, now } };
-                    log.warn("the amplifier's holding changed while protocol \"{s}\" played: {d} mV to {d} mV. Its sweeps are shown as the command, from the holding", .{ self.family_p.name(), was, now });
+                const ended = self.proto.state != .running;
+                if (@abs(now - was) <= 0.05) {
+                    if (fresh) self.family_hold_seen_at = self.next;
+                } else if (ended and (by_dimna or self.family_hold_seen_at >= self.proto.ended)) {
+                    // Made after the family ended: it played at the holding it had.
+                    self.family_hold_done = true;
+                } else {
+                    const after_s = if (ended) @max(0, @as(f64, @floatFromInt(self.next - self.proto.ended)) / self.o.sample_rate) else 0;
+                    self.family_hold = .{ .changed = .{ .from = was, .to = now, .after_s = after_s } };
+                    if (after_s == 0) {
+                        log.warn("the amplifier's holding changed while protocol \"{s}\" played: {d} mV to {d} mV. Its sweeps are shown as the command, from the holding", .{ self.family_p.name(), was, now });
+                    } else log.warn("the amplifier's holding was {d} mV when protocol \"{s}\" ended and read {d} mV {d:.1} s later, the read before having been in the run: it may have changed in the run. Its sweeps are shown as the command, from the holding", .{ was, self.family_p.name(), now, after_s });
                 }
             } else {
                 self.family_hold = .lost;
             },
             .changed => |c| if (self.holdingNow()) |now| {
-                self.family_hold = .{ .changed = .{ c[0], now } };
+                self.family_hold = .{ .changed = .{ .from = c.from, .to = now, .after_s = c.after_s } };
             },
             .unknown, .lost => {},
         };
@@ -1459,6 +1488,8 @@ pub const Patch = struct {
                     self.family_run = st.run;
                     // The holding this family is played from: as the amplifier has it now.
                     self.family_hold = if (self.holdingNow()) |h| .{ .known = h } else .unknown;
+                    self.family_hold_seen_at = self.next;
+                    self.family_hold_done = false;
                     self.highlight = null;
                     self.view = .steps;
                     self.makeFamily(st) catch |e| self.proto_message.set("the sweeps cannot be shown ({t}); the run goes on", .{e});
@@ -3001,9 +3032,17 @@ pub const Patch = struct {
         const down = amp < 0;
         const view: View = .{ .x = r[0], .w = r[2], .top = r[1] + line_h + 8, .bottom = r[1] + r[3] - 6, .centre = amp / 2, .half = @abs(amp) };
         if (self.sweep_count > 0) view.trace(batch, self.command, @intFromFloat(r[2]), 1.5, traceColour(1));
-        var buf: [96]u8 = undefined;
+        var buf: [160]u8 = undefined;
         const x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(1), theme.text_bright) + 8;
-        _ = batch.label(x, r[1] + 5, "command at the cell, from the holding potential", theme.text_dim);
+        // In current clamp or I=0 the amplifier takes no potential from the DAC: what is
+        // drawn is only the DAC read back, in the config's mV (and dimna plays nothing).
+        const a = &self.amp;
+        const not_vc = a.has_state and (a.link == .answering or a.link == .lost) and a.state.mode != .vc;
+        const caption = if (not_vc)
+            std.fmt.bufPrint(&buf, "DAC 0 read back: the amplifier is in {s}, so it is no potential at the cell", .{a.state.mode.words()}) catch ""
+        else
+            "command at the cell, from the holding potential";
+        _ = batch.label(x, r[1] + 5, caption, if (not_vc) theme.text_warn else theme.text_dim);
         _ = batch.label(r[0] + 10, if (down) view.y(0) + 3 else view.y(0) - line_h - 2, "0 mV", theme.text_dim);
         if (measured(self.result)) |m| {
             _ = batch.label(x_edge + 8, if (down) view.y(amp) - line_h - 3 else view.y(amp) + 3, std.fmt.bufPrint(&buf, "{s}{d:.2} mV", .{ plus(m.step_mv), m.step_mv }) catch "", theme.text_dim);
@@ -3049,10 +3088,10 @@ pub const Patch = struct {
         const bottom = r[1] + r[3] - line_h - 6;
         self.steps_plot = .{ .top = top, .bottom = bottom, .centre = y_scale.centre, .step = y_scale.step };
         const view: View = .{ .x = r[0], .w = r[2], .top = top, .bottom = bottom, .centre = y_scale.centre, .half = half };
-        // A tick a division, and the pA at every other one. A scale a box set is not
-        // 1-2-5 of the panel: its ticks are at round values, wherever those fall.
-        const div = half / 4;
-        if (y_scale.half != null) {
+        // About eight ticks over the panel, at round values (multiples of a 1-2-5 step),
+        // wherever those fall: the middle of the panel is where the sweeps are, which is
+        // seldom round (it was labelled 1448 pA). The pA at every other tick.
+        {
             const tick = timezoom.tickStep(2 * half, 8);
             const places = timezoom.tickDecimals(tick);
             var n = @ceil((y_scale.centre - half) / tick - 1e-9);
@@ -3062,15 +3101,6 @@ pub const Patch = struct {
                 if (@mod(n, 2) != 0 or y - line_h - 1 < top - line_h) continue;
                 _ = batch.label(r[0] + 8, y - line_h - 1, std.fmt.bufPrint(&buf, "{d:.[1]} pA", .{ if (n == 0) 0 else n * tick, places }) catch "", theme.text_dim);
             }
-        } else for (0..9) |k| {
-            const y = @round(top + (bottom - top) * @as(f32, @floatFromInt(k)) / 8);
-            batch.rect(r[0], y, 5, 1, theme.text_dim);
-            if (k % 2 == 0) continue;
-            const value = y_scale.centre + (4 - @as(f64, @floatFromInt(k))) * div;
-            // As many decimals as a division has (12.5 pA: one; 1.25: two).
-            const places: usize = if (div == @floor(div)) 0 else if (div * 10 == @floor(div * 10)) 1 else 2;
-            const shown_value = if (@abs(value) < div * 1e-9) 0 else value;
-            _ = batch.label(r[0] + 8, y - line_h - 1, std.fmt.bufPrint(&buf, "{d:.[1]} pA", .{ shown_value, places }) catch "", theme.text_dim);
         }
         if (y_scale.centre - half < 0 and y_scale.centre + half > 0) dashed(batch, r[0], r[2], view.y(0), theme.rule);
 
@@ -3226,8 +3256,10 @@ pub const Patch = struct {
             .unknown => if (short) "command, from the holding" else "command, from the holding (the holding is not known)",
             .changed => |c| if (short)
                 "command: the holding changed"
+            else if (c.after_s == 0)
+                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run: {d} to {d} mV)", .{ c.from, c.to }) catch ""
             else
-                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run: {d} to {d} mV)", .{ c[0], c[1] }) catch "",
+                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run or in the {d:.1} s after it: {d} to {d} mV)", .{ c.after_s, c.from, c.to }) catch "",
             .lost => if (short) "command: holding not known" else "command, from the holding (the amplifier went silent or left VC in the run)",
         };
     }
@@ -3918,7 +3950,7 @@ pub const Patch = struct {
         // Open in a window too low for all of it: what can be set here only, and the
         // summary (which those rows show) gives its line to saying so.
         const compact = self.amp_shown and !self.autoShown(if (kept) .amp else .amp_details);
-        if (compact and a.link == .answering) ui.text("the rest folded: no room", theme.text_dim) else ui.text(a.statusLine(&text, .screen), switch (a.link) {
+        if (compact and a.link == .answering) ui.text("the rest folded: no room", theme.text_dim) else textByParts(ui, a.statusLine(&text, .screen), switch (a.link) {
             .off, .absent => theme.text_dim,
             .lost => theme.text_warn,
             .answering => theme.text_bright,
@@ -4192,6 +4224,20 @@ pub const Patch = struct {
 };
 
 /// A number and its unit, or nothing measured.
+/// `string` as `ui.text` puts it, but where it does not fit the row it is broken only
+/// between its parts (" · " between them), each kept whole: "hold -70 mV" is never
+/// split over two rows.
+fn textByParts(ui: *ui_mod.Ui, string: []const u8, colour: Colour) void {
+    const dot = " \u{B7} ";
+    if (ui.x + ui.batch.font.width(string) <= ui.width - 8 or std.mem.indexOf(u8, string, dot) == null) return ui.text(string, colour);
+    var buf: [128]u8 = undefined;
+    var it = std.mem.splitSequence(u8, string, dot);
+    while (it.next()) |part| {
+        const piece = if (it.peek() == null) part else std.fmt.bufPrint(&buf, "{s} \u{B7}", .{part}) catch part;
+        ui.text(piece, colour);
+    }
+}
+
 const Value = union(enum) {
     none,
     some: struct { number: []const u8, unit: []const u8 },
@@ -6591,7 +6637,8 @@ test "the sweeps' current scale: the wheel is about the pointer's height, a grab
     try testing.expectEqual(Patch.StepsY{ .centre = 0, .step = 10 }, p.stepsScale());
     var text = try z.rig.draw();
     try TestRig.expectHas(text, "500 pA/div");
-    for ([_][]const u8{ "1500 pA", "500 pA", "-500 pA", "-1500 pA" }) |label| try TestRig.expectHas(text, label);
+    // Labelled at round values, every other division.
+    for ([_][]const u8{ "1000 pA", "0 pA", "-1000 pA" }) |label| try TestRig.expectHas(text, label);
     testing.allocator.free(text);
     const top = p.steps_plot.top;
     const height = p.steps_plot.bottom - top;
@@ -6605,7 +6652,7 @@ test "the sweeps' current scale: the wheel is about the pointer's height, a grab
     try testing.expectEqual(Patch.StepsY{ .centre = 750, .step = 8 }, p.steps_y.?);
     text = try z.rig.draw();
     try TestRig.expectHas(text, "125 pA/div");
-    for ([_][]const u8{ "1125 pA", "875 pA", "625 pA", "375 pA" }) |label| try TestRig.expectHas(text, label);
+    for ([_][]const u8{ "1200 pA", "800 pA", "400 pA" }) |label| try TestRig.expectHas(text, label);
     testing.allocator.free(text);
     // And away again: as it was, but now the owner's (it no longer fits itself).
     try z.wheel(.{ .scroll_y = 30 }, 300, y_quarter);
@@ -6741,7 +6788,7 @@ test "currents from the ADC's limit down to a few pA: charging currents of 10 nA
     // At first all of it fits: 5 nA a division, and the labels say so.
     var text = try z.rig.draw();
     try TestRig.expectHas(text, "5000 pA/div");
-    for ([_][]const u8{ "15000 pA", "5000 pA", "-5000 pA", "-15000 pA" }) |label| try TestRig.expectHas(text, label);
+    for ([_][]const u8{ "10000 pA", "0 pA", "-10000 pA" }) |label| try TestRig.expectHas(text, label);
     try TestRig.expectHas(text, "sweep 11: +10 mV, 196.1 pA");
     testing.allocator.free(text);
     // The steady part of the bright sweep, fitted: its noise fills the plot, 10,000
@@ -7656,6 +7703,9 @@ test "the Amplifier section: no amplifier is one line; answering, a line of its 
     try TestRig.expectSays(text, "current clamp");
     try TestRig.expectSays(text, "Cp neut");
     try TestRig.expectSays(text, "bridge");
+    // The command's panel does not call the DAC a potential at the cell.
+    try TestRig.expectSays(text, "DAC 0 read back: the amplifier is in current clamp, so it is no potential at the cell");
+    try testing.expect(!TestRig.says(text, "command at the cell"));
     try testing.expect(std.mem.indexOf(u8, text, "Rs comp") == null);
     testing.allocator.free(text);
 
@@ -8083,6 +8133,22 @@ test "the Amplifier section opened with a change pending: whole at 1400 x 870; a
     try testing.expectEqual(0, amp.fake.not_questions);
 }
 
+test "a window too short for its panels draws without a fault: 150 and 240 pixels high and lower, on both screens, the pulse on and a family shown" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setOn(true);
+    _ = z.rig.take();
+    z.rig.feed(1.0);
+    for ([_]Screen{ .sealing, .steps }) |screen| {
+        p.setView(screen);
+        for ([_]u32{ 240, 150, 100, 40, 1 }) |h| {
+            for ([_]u32{ 1400, 300 }) |w| testing.allocator.free(try z.rig.drawAt(w, h));
+        }
+    }
+}
+
 /// A press at the middle of `box` in a frame of `w` by `h`, then one more frame of it.
 fn pressAt(rig: *TestRig, which: *const Box, w: u32, h: u32) !void {
     testing.allocator.free(try rig.drawAt(w, h));
@@ -8247,8 +8313,10 @@ test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is 
                     if (state == 3) {
                         try testing.expect(TestRig.says(text, "amplifier not answering since 14:16:08") or (TestRig.says(text, "amplifier not") and TestRig.says(text, "14:16:08")));
                     } else if (state == 2) {
-                        try testing.expect(TestRig.says(text, "IC \u{B7} 500 M?") or TestRig.says(text, "IC   current clamp"));
-                    } else try testing.expect(TestRig.says(text, "VC \u{B7} 500 M?") or TestRig.says(text, "the rest folded: no room"));
+                        try testing.expect(TestRig.says(text, "IC \u{B7} 500 M?") or (TestRig.has(text, "IC \u{B7}") and TestRig.has(text, "500 M? \u{B7}")) or TestRig.says(text, "IC   current clamp"));
+                    } else try testing.expect(TestRig.says(text, "VC \u{B7} 500 M?") or (TestRig.has(text, "VC \u{B7}") and TestRig.has(text, "500 M? \u{B7}")) or TestRig.says(text, "the rest folded: no room"));
+                    // Broken over rows only between its parts: never "hold" without its value.
+                    try testing.expect(!TestRig.has(text, "hold"));
                     // Said in full, or where there is no room at all, that they differ.
                     if (state == 1 or state == 2) try testing.expect(TestRig.says(text, "config says") or TestRig.says(text, "config, amplifier scales"));
                     if (state == 2 and screen == .steps) try testing.expect(TestRig.says(text, "the amplifier is in current clamp (IC)") or TestRig.says(text, "amplifier not in voltage"));
@@ -8759,6 +8827,51 @@ test "the family's levels as the potential the cell sees: the command and the ho
     amp.step(p);
     try testing.expectEqual(@as(?f64, -80), p.familyHoldingMv());
 
+    // Set from the window 1.4 s after a family ended (as on the rig): read at once, and
+    // after the end, so not put on the family, though within the 2.5 s of watching.
+    p.amp_gate = &amp.poller;
+    p.runProtocol();
+    rig.takeProtocol();
+    while (p.proto.state == .running or p.proto_waiting) {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try testing.expectEqual(@as(?f64, -60), p.familyHoldingMv());
+    rig.feed(@as(f64, @floatFromInt(p.proto.ended + 28_000 - rig.n)) / 20_000.0);
+    amp.step(p);
+    p.ampPend(.{ .holding_mv = -50 });
+    testing.allocator.free(try rig.draw());
+    ampKey(p, .enter);
+    try testing.expectEqual(1, amp.fake.sets);
+    for (0..4) |_| {
+        rig.feed(0.25);
+        amp.step(p);
+    }
+    try testing.expectEqual(@as(?f64, -60), p.familyHoldingMv());
+    text = try rig.draw();
+    try TestRig.expectHas(text, "V at the cell (command + holding -60 mV)");
+    testing.allocator.free(text);
+
+    // Changed at the amplifier between a read in the run and one 0.6 s after its end:
+    // when is not known, and the panel says so.
+    p.runProtocol();
+    rig.takeProtocol();
+    while (true) {
+        rig.feed(0.25);
+        if (p.proto.state != .running and !p.proto_waiting) break;
+        amp.step(p);
+    }
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-40));
+    rig.feed(@as(f64, @floatFromInt(p.proto.ended + 12_000 - rig.n)) / 20_000.0);
+    amp.step(p);
+    amp.step(p);
+    try testing.expect(p.family_hold == .changed);
+    try testing.expectApproxEqAbs(0.6, p.family_hold.changed.after_s, 0.01);
+    p.setView(.steps);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "command, from the holding (it changed in the run or in the 0.6 s after it: -50 to -40 mV)");
+    testing.allocator.free(text);
+
     // The amplifier silent during a family: not known from then on.
     p.runProtocol();
     rig.takeProtocol();
@@ -8771,7 +8884,8 @@ test "the family's levels as the potential the cell sees: the command and the ho
     text = try rig.draw();
     try TestRig.expectHas(text, "command, from the holding (the amplifier went silent or left VC in the run)");
     testing.allocator.free(text);
-    try testing.expectEqual(0, amp.fake.not_questions);
+    // The one set made from the window.
+    try testing.expectEqual(1, amp.fake.not_questions);
 }
 
 /// A frame of `rig`'s display drawn with `face` (a real font, with its large and middle
