@@ -39,8 +39,8 @@ pub const Event = struct {
     sample: i64,
     kind_buf: [24]u8 = undefined,
     kind_len: u8 = 0,
-    text_buf: [232]u8 = undefined,
-    text_len: u8 = 0,
+    text_buf: [400]u8 = undefined,
+    text_len: u16 = 0,
 
     /// Builds an event; `kind` and the formatted text are cut to fit.
     pub fn init(sample: i64, kind_name: []const u8, comptime fmt: []const u8, args: anytype) Event {
@@ -73,8 +73,8 @@ test "spsc queue keeps order and refuses when full" {
 }
 
 test "event text is cut to fit" {
-    const long: [300]u8 = @splat('x');
+    const long: [500]u8 = @splat('x');
     const e = Event.init(5, "amplifier", "{s}", .{&long});
-    try std.testing.expectEqual(232, e.text().len);
+    try std.testing.expectEqual(400, e.text().len);
     try std.testing.expectEqualStrings("amplifier", e.kind());
 }

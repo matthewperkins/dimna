@@ -462,6 +462,10 @@ pub const Patch = struct {
     family: ?protocol.Family = null,
     family_run: u32 = 0,
     family_p: protocol.Protocol = .{},
+    /// What the run asked for was played from: a `segments` protocol's holding, and the
+    /// seed of its order (`protocol.Request`).
+    family_from_mv: f64 = 0,
+    family_seed: u64 = 0,
     /// The sweep drawn bright, once chosen with , and . ; null: the newest.
     highlight: ?usize = null,
     /// The sweeps' current scale once the owner has set it (the wheel, a grab, the
@@ -1368,7 +1372,9 @@ pub const Patch = struct {
     fn makeFamily(self: *Patch, st: *const protocol.Status) !void {
         const scratch = try self.gpa.alloc(f32, st.timing.sweep());
         errdefer self.gpa.free(scratch);
-        self.family = try protocol.Family.init(self.gpa, &self.family_p, st.timing, st.start, .{
+        var plan = try protocol.Plan.init(self.gpa, &self.family_p, self.o.sample_rate, self.family_from_mv, self.family_seed);
+        defer plan.deinit();
+        self.family = try protocol.Family.init(self.gpa, &plan, st.timing, st.start, .{
             .channels = self.o.channels,
             .current_index = self.o.current_index,
             .command_index = self.o.command_index,

@@ -367,6 +367,7 @@ pub const CedSource = struct {
         self.meter = null;
         if (self.family) |*f| f.deinit();
         self.family = null;
+        self.dropRun();
     }
 
     fn openBackend(self: *CedSource) Error!void {
@@ -649,7 +650,8 @@ pub const CedSource = struct {
             const k: usize = @intCast(@divFloor(d, interval));
             if (k >= run.n) return 0;
             const off: usize = @intCast(@mod(d, interval));
-            return if (off >= run.t.pre and off < run.t.pre + run.t.step) run.levels[k % run.req.p.count] else 0;
+            const i = run.plan.segmentAt(k, off) orelse return 0;
+            return run.dac[k * run.plan.segs + i];
         }
         if (!self.pulse_playing) return 0;
         const phase: usize = @intCast(@mod(s - self.phase_origin.load(.monotonic), @as(i64, @intCast(self.wave_len))));
@@ -894,8 +896,10 @@ pub const CedSource = struct {
         id: u32,
         /// The first sample of the first sweep.
         start: i64,
-        /// The DAC's value for each level.
-        levels: [protocol.max_sweeps]i16 = undefined,
+        /// Each sweep as it is played (`protocol.Plan`), and the DAC's value for each of
+        /// its segments, at `k * plan.segs + i`. Both freed when the run ends (`dropRun`).
+        plan: protocol.Plan,
+        dac: []i16,
         /// Its sweeps.
         n: usize = 0,
         /// Sweeps whose first sample has been fetched.
@@ -904,14 +908,24 @@ pub const CedSource = struct {
         fn sweeps(self: *const ProtocolRun) usize {
             return self.req.p.sweeps();
         }
-        /// The first sample of sweep `k`'s step, and the sample after its last.
+        /// The first sample of sweep `k`'s step (a `steps` protocol's).
         fn stepStart(self: *const ProtocolRun, k: usize) i64 {
             return self.start + @as(i64, @intCast(k * self.t.interval + self.t.pre));
         }
-        fn stepEnd(self: *const ProtocolRun, k: usize) i64 {
-            return self.stepStart(k) + @as(i64, @intCast(self.t.step));
+        /// The first sample of sweep `k`.
+        fn sweepStart(self: *const ProtocolRun, k: usize) i64 {
+            return self.start + @as(i64, @intCast(k * self.t.interval));
         }
     };
+
+    /// The run is over: what was made for it is let go.
+    fn dropRun(self: *CedSource) void {
+        if (self.proto) |*run| {
+            run.plan.deinit();
+            self.gpa.free(run.dac);
+        }
+        self.proto = null;
+    }
 
     /// The scales as the amplifier has them now (multiclamp_poll.zig's `Scales`), on the
     /// thread that reads blocks. From here on the current channel's samples are read at
@@ -1043,18 +1057,29 @@ pub const CedSource = struct {
         self.proto_runs += 1;
         var msg: protocol.Message = .{};
         const r = self.rig();
-        const t = protocol.check(&req.p, r, &msg) orelse {
+        const segments = req.p.kind == .segments;
+        const t = protocol.checkAt(&req.p, r, req.holding_mv, &msg) orelse {
             self.refuseProtocol(req, &msg);
             return error.ProtocolRefused;
         };
-        var run: ProtocolRun = .{ .req = req.*, .t = t, .id = self.proto_runs, .start = 0, .n = req.p.sweeps() };
-        for (0..req.p.count) |k| {
-            run.levels[k] = self.ced.dacValue(protocol.dacMv(&req.p, r, k)) catch {
-                msg.set("refused: the 1401's driver does not allow sweep {d} ({d} mV at the cell, {d:.1} mV at the DAC; dac_limit_mv is {d}). Nothing of this protocol is played", .{ k + 1, req.p.levelMv(k), protocol.dacMv(&req.p, r, k), self.ced.dac_limit_mv });
+        var plan = try protocol.Plan.init(self.gpa, &req.p, self.divider.rate, req.holding_mv orelse 0, req.seed);
+        // Until the run has them (`self.proto`): then `dropRun` frees them.
+        var owned = true;
+        errdefer if (owned) plan.deinit();
+        const dac = try self.gpa.alloc(i16, plan.n * plan.segs);
+        errdefer if (owned) self.gpa.free(dac);
+        for (0..plan.n) |k| for (0..plan.segs) |i| {
+            const command = plan.command_mv[k * plan.segs + i];
+            dac[k * plan.segs + i] = self.ced.dacValue(protocol.commandDacMv(command, r)) catch {
+                if (segments) {
+                    var lb: [48]u8 = undefined;
+                    msg.set("refused: the 1401's driver does not allow sweep {d}, {s} ({d} mV at the cell, {d} mV from the holding, {d:.1} mV at the DAC; dac_limit_mv is {d}). Nothing of this protocol is played", .{ plan.family[k] + 1, protocol.segmentLabel(&lb, &req.p, i), plan.level_mv[k * plan.segs + i], command, protocol.commandDacMv(command, r), self.ced.dac_limit_mv });
+                } else msg.set("refused: the 1401's driver does not allow sweep {d} ({d} mV at the cell, {d:.1} mV at the DAC; dac_limit_mv is {d}). Nothing of this protocol is played", .{ k + 1, req.p.levelMv(k), protocol.dacMv(&req.p, r, k), self.ced.dac_limit_mv });
                 self.refuseProtocol(req, &msg);
                 return error.DacLimit;
             };
-        }
+        };
+        var run: ProtocolRun = .{ .req = req.*, .t = t, .id = self.proto_runs, .start = 0, .n = plan.n, .plan = plan, .dac = dac };
         // Zeros in the stretch, whatever was there: the pulse off; or everything started
         // again, when nothing plays in step any more.
         var gap: i64 = 0;
@@ -1076,7 +1101,7 @@ pub const CedSource = struct {
         self.family_told = 0;
         if (self.keep_family) {
             const v_per_count = @as(f64, @floatFromInt(self.adc_range_mv)) / 1000.0 / 32768.0;
-            self.family = try protocol.Family.init(self.gpa, &req.p, t, run.start, .{
+            self.family = try protocol.Family.init(self.gpa, &run.plan, t, run.start, .{
                 .channels = self.nch,
                 .current_index = self.current_index,
                 .command_index = self.command_index,
@@ -1085,24 +1110,29 @@ pub const CedSource = struct {
             });
         }
         self.proto = run;
+        owned = false;
         // From the first sweep on the memory is to hold the steps. What is nearest is
         // written now (the rest of a pulse that was on taken out, the first step put
         // in); the rest in `readBlock`, as the 1401 passes.
         self.synced_to = @min(self.synced_to, run.start);
         for (0..2) |_| try self.syncOrKill();
         const p = &req.p;
-        self.protocolEvent(run.start, "protocol", "start run={d} name=\"{s}\" kind={t} first_mv={d} step_mv={d} count={d} repeats={d} pre_ms={d} step_ms={d} post_ms={d} interval_ms={d}", .{
-            run.id, p.name(), p.kind, p.first_mv, p.step_mv, p.count, p.repeats, p.pre_ms, p.step_ms, p.post_ms, p.interval_ms,
-        });
         var gap_buf: [64]u8 = undefined;
-        self.protocolEvent(run.start, "protocol", "as_played run={d} sweeps={d} pre_samples={d} step_samples={d} post_samples={d} interval_samples={d} command_mv_per_v={d} dac_limit_mv={d} test_pulse_was={s}{s}", .{
-            run.id,                                                                                                  p.sweeps(), t.pre, t.step, t.post, t.interval, r.command_mv_per_v, r.dac_limit_mv, if (pulse_was_on) "on" else "off",
-            if (gap > 0) std.fmt.bufPrint(&gap_buf, " sampling_restarted gap_samples={d}", .{gap}) catch "" else "",
-        });
+        const gap_text = if (gap > 0) std.fmt.bufPrint(&gap_buf, " sampling_restarted gap_samples={d}", .{gap}) catch "" else "";
+        if (segments) {
+            self.segmentsStartEvents(run.id, run.start, p, &self.proto.?.plan, t, r, pulse_was_on, gap_text);
+        } else {
+            self.protocolEvent(run.start, "protocol", "start run={d} name=\"{s}\" kind={t} first_mv={d} step_mv={d} count={d} repeats={d} pre_ms={d} step_ms={d} post_ms={d} interval_ms={d}", .{
+                run.id, p.name(), p.kind, p.first_mv, p.step_mv, p.count, p.repeats, p.pre_ms, p.step_ms, p.post_ms, p.interval_ms,
+            });
+            self.protocolEvent(run.start, "protocol", "as_played run={d} sweeps={d} pre_samples={d} step_samples={d} post_samples={d} interval_samples={d} command_mv_per_v={d} dac_limit_mv={d} test_pulse_was={s}{s}", .{
+                run.id, p.sweeps(), t.pre, t.step, t.post, t.interval, r.command_mv_per_v, r.dac_limit_mv, if (pulse_was_on) "on" else "off", gap_text,
+            });
+        }
         // The file as it was read, and whether what is played is what it says: values
         // changed in the window are in the lines above, the file's own in one more.
         self.protocolEvent(run.start, "protocol", "file run={d} sha256={s} edited={s} path={s}", .{ run.id, &std.fmt.bytesToHex(req.sha256, .lower), if (req.edited) "yes" else "no", req.path() });
-        if (req.edited) {
+        if (req.edited and !segments) {
             const f = &req.file_p;
             self.protocolEvent(run.start, "protocol", "file_values run={d} first_mv={d} step_mv={d} count={d} repeats={d} pre_ms={d} step_ms={d} post_ms={d} interval_ms={d}", .{
                 run.id, f.first_mv, f.step_mv, f.count, f.repeats, f.pre_ms, f.step_ms, f.post_ms, f.interval_ms,
@@ -1111,6 +1141,51 @@ pub const CedSource = struct {
         self.proto_status = .{ .run = run.id, .state = .running, .start = run.start, .timing = t, .sweeps = @intCast(p.sweeps()) };
         self.publishProtocol();
         log.info("protocol \"{s}\": {d} sweeps from sample {d}, one every {d} samples", .{ p.name(), p.sweeps(), run.start, t.interval });
+    }
+
+    /// A `segments` run's first lines: what the file says (`start`, and a `segment` line
+    /// for each, as it is written there), and how it is played (`as_played`: from which
+    /// holding, in which order, in samples).
+    fn segmentsStartEvents(self: *CedSource, id: u32, at: i64, p: *const protocol.Protocol, plan: *const protocol.Plan, t: protocol.Timing, r: protocol.Rig, pulse_was_on: bool, gap_text: []const u8) void {
+        self.protocolEvent(at, "protocol", "start run={d} name=\"{s}\" kind=segments holding_mv={d} sweeps={d} repeats={d} interval_ms={d} order={s} segments={d}", .{
+            id, p.name(), p.holding_mv, p.count, p.repeats, p.interval_ms, if (p.order == .shuffled) "shuffled" else "in_order", p.n_segments,
+        });
+        for (p.segs(), 0..) |*sg, i| {
+            var e: events.Event = .{ .sample = at };
+            @memcpy(e.kind_buf[0.."protocol".len], "protocol");
+            e.kind_len = "protocol".len;
+            var w: Io.Writer = .fixed(&e.text_buf);
+            w.print("segment run={d} segment={d} name=\"{s}\" level_mv=", .{ id, i + 1, sg.name() }) catch {};
+            if (sg.hold) w.writeAll("hold") catch {} else protocol.writeValues(&w, p, sg.level);
+            w.writeAll(" duration_ms=") catch {};
+            protocol.writeValues(&w, p, sg.duration);
+            e.text_len = @intCast(w.buffered().len);
+            _ = self.proto_events.push(e);
+        }
+        self.protocolEvent(at, "protocol", "as_played run={d} sweeps={d} family_sweeps={d} amplifier_holding_mv={d} holding_as_file={s} seed={d} sweep_samples={d} interval_samples={d} command_mv_per_v={d} dac_limit_mv={d} test_pulse_was={s}{s}", .{
+            id,                                plan.n,   p.count, plan.holding_mv, if (plan.holding_mv == p.holding_mv) "yes" else "no", plan.seed, t.sweep(), t.interval, r.command_mv_per_v, r.dac_limit_mv,
+            if (pulse_was_on) "on" else "off", gap_text,
+        });
+    }
+
+    /// A `segments` sweep's line, at its first sample: which of the family's sweeps it is
+    /// (from 1), and each segment's level at the cell and duration as played (ms from
+    /// the samples), in the order of the segments.
+    fn segmentsSweepEvent(self: *CedSource, run: *const ProtocolRun, k: usize) void {
+        const plan = &run.plan;
+        var e: events.Event = .{ .sample = run.sweepStart(k) };
+        @memcpy(e.kind_buf[0.."protocol".len], "protocol");
+        e.kind_len = "protocol".len;
+        var w: Io.Writer = .fixed(&e.text_buf);
+        w.print("sweep run={d} sweep={d} of={d} family_sweep={d} levels_mv=", .{ run.id, k + 1, run.n, plan.family[k] + 1 }) catch {};
+        const at = k * plan.segs;
+        for (0..plan.segs) |i| w.print("{s}{d}", .{ if (i > 0) "," else "", protocol.roundTo(plan.level_mv[at + i], 3) }) catch {};
+        w.writeAll(" durations_ms=") catch {};
+        const ms_per_sample = 1000 / self.divider.rate;
+        for (0..plan.segs) |i| w.print("{s}{d}", .{ if (i > 0) "," else "", protocol.roundTo(@as(f64, @floatFromInt(plan.len[at + i])) * ms_per_sample, 3) }) catch {};
+        w.print(" sweep_sample={d}", .{run.sweepStart(k)}) catch {};
+        e.text_len = @intCast(w.buffered().len);
+        _ = self.proto_events.push(e);
     }
 
     /// The Protocol section's Stop: the step is taken out of the memory that plays (the
@@ -1142,7 +1217,7 @@ pub const CedSource = struct {
         self.proto_status.ended = now;
         self.publishProtocol();
         if (self.family) |*f| f.stopAt(now);
-        self.proto = null;
+        self.dropRun();
         if (in_place) {
             // With no run there is nothing to play but 0 V (the pulse is off).
             self.resync(self.sampleNow());
@@ -1163,9 +1238,13 @@ pub const CedSource = struct {
 
         while (run.begun < n and fetched > run.start + @as(i64, @intCast(run.begun * run.t.interval))) {
             const k = run.begun;
-            const v = run.levels[k % run.req.p.count];
-            const dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
-            self.protocolEvent(run.start + @as(i64, @intCast(k * run.t.interval)), "protocol", "sweep run={d} sweep={d} of={d} level_mv={d} dac_mv={d:.3} step_sample={d}", .{ run.id, k + 1, n, run.req.p.levelMv(k), dac_mv, run.stepStart(k) });
+            if (run.req.p.kind == .segments) {
+                self.segmentsSweepEvent(run, k);
+            } else {
+                const v = run.dac[k * run.plan.segs + 1];
+                const dac_mv = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(self.ced.dac_range_mv)) / 32768.0;
+                self.protocolEvent(run.sweepStart(k), "protocol", "sweep run={d} sweep={d} of={d} level_mv={d} dac_mv={d:.3} step_sample={d}", .{ run.id, k + 1, n, run.req.p.levelMv(k), dac_mv, run.stepStart(k) });
+            }
             run.begun += 1;
             self.proto_status.begun = @intCast(run.begun);
             self.publishProtocol();
@@ -1179,7 +1258,7 @@ pub const CedSource = struct {
             self.proto_status.ended = end;
             self.publishProtocol();
             // What is to be played after it is 0 V, as it was after its last step.
-            self.proto = null;
+            self.dropRun();
         }
     }
 
@@ -2688,4 +2767,98 @@ test "steps of 2 s in a stretch of 4 s: five sweeps exactly 60,000 samples apart
     const longest = try ProtocolRig.request("kind = \"steps\"\nfirst_mv = 1\nstep_mv = 0\ncount = 1\npre_ms = 10\nstep_ms = 3850\ninterval_ms = 4000\n");
     try src.runProtocol(&longest);
     src.stopProtocol();
+}
+
+test "a segments protocol on the fake 1401, shuffled, from a holding other than the file's: every segment of every sweep on its samples at the level less the holding, and a line a sweep with which of the family it is" {
+    var r: ProtocolRig = .{};
+    try r.init();
+    defer r.deinit();
+    const src = &r.rig.source;
+    try r.readTo(5000);
+    const text =
+        \\name = "shuffled, log-spaced"
+        \\kind = "segments"
+        \\holding_mv = -70
+        \\interval_ms = 400
+        \\order = "shuffled"
+        \\seed = 11
+        \\repeats = 2
+        \\[[segment]]
+        \\name = "baseline"
+        \\level_mv = "hold"
+        \\duration_ms = 20
+        \\[[segment]]
+        \\name = "pre"
+        \\level_mv = -80
+        \\duration_ms = { log_from = 5, log_to = 80, n = 3 }
+        \\[[segment]]
+        \\name = "test"
+        \\level_mv = [-75, -65, -62.5]
+        \\duration_ms = 100
+        \\[[segment]]
+        \\level_mv = "hold"
+        \\duration_ms = 30
+    ;
+    var req = try ProtocolRig.request(text);
+    // The amplifier's holding not known: refused, and nothing is written.
+    const before = src.fake.to1401s;
+    try testing.expectError(error.ProtocolRefused, src.runProtocol(&req));
+    try testing.expectEqual(before, src.fake.to1401s);
+    try testing.expect(std.mem.indexOf(u8, src.proto_status.message.get(), "the amplifier's holding is not known") != null);
+    // At -72 mV (the file says -70): played from it, the levels as written.
+    req.holding_mv = -72;
+    req.chooseSeed(999);
+    try testing.expectEqual(11, req.seed);
+    try src.runProtocol(&req);
+    const st = src.proto_status;
+    try testing.expectEqual(6, st.sweeps);
+    var plan = try protocol.Plan.init(testing.allocator, &req.p, 20_000, -72, 11);
+    defer plan.deinit();
+    try testing.expectEqual(plan.longest, st.timing.sweep());
+    try testing.expectEqual(8000, st.timing.interval);
+    // Time 0 at "test", the segment whose level changes.
+    try testing.expectEqual(400 + 1600, st.timing.pre);
+    try r.readOut();
+    try r.readTo(r.next + 10_000);
+    try testing.expectEqual(protocol.State.completed, src.proto_status.state);
+    var s = st.start - 2000;
+    while (s < r.next) : (s += 1) {
+        if (!r.have[@intCast(s)]) continue;
+        var want: i16 = 0;
+        const d = s - st.start;
+        if (d >= 0 and @divFloor(d, 8000) < 6) {
+            const k: usize = @intCast(@divFloor(d, 8000));
+            if (plan.segmentAt(k, @intCast(@mod(d, 8000)))) |i| want = try src.ced.dacValue(plan.command_mv[k * plan.segs + i] * 50);
+        }
+        if (want != r.cmd[@intCast(s)]) {
+            std.debug.print("sample {d} ({d} after the start): {d}, and {d} was to be played\n", .{ s, d, r.cmd[@intCast(s)], want });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(0, src.fake.forbidden);
+    // The lines: the file's values, each segment as written, how it was played, and a
+    // sweep line each with the family's sweep and its levels and durations as played.
+    try testing.expectEqualStrings("start run=2 name=\"shuffled, log-spaced\" kind=segments holding_mv=-70 sweeps=3 repeats=2 interval_ms=400 order=shuffled segments=4", r.event("start", 0).?.text());
+    try testing.expectEqualStrings("segment run=2 segment=1 name=\"baseline\" level_mv=hold duration_ms=20", r.event("segment", 0).?.text());
+    try testing.expectEqualStrings("segment run=2 segment=2 name=\"pre\" level_mv=-80 duration_ms=log(5,80)", r.event("segment", 1).?.text());
+    try testing.expectEqualStrings("segment run=2 segment=3 name=\"test\" level_mv=[-75,-65,-62.5] duration_ms=100", r.event("segment", 2).?.text());
+    try testing.expectEqualStrings("segment run=2 segment=4 name=\"\" level_mv=hold duration_ms=30", r.event("segment", 3).?.text());
+    var want_buf: [300]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "as_played run=2 sweeps=6 family_sweeps=3 amplifier_holding_mv=-72 holding_as_file=no seed=11 sweep_samples={d} interval_samples=8000 command_mv_per_v=20 dac_limit_mv=500 test_pulse_was=off", .{plan.longest}), r.event("as_played", 0).?.text());
+    try testing.expectEqual(6, r.count("sweep "));
+    const levels = [3][]const u8{ "-72,-80,-75,-72", "-72,-80,-65,-72", "-72,-80,-62.5,-72" };
+    const durations = [3][]const u8{ "20,5,100,30", "20,20,100,30", "20,80,100,30" };
+    var shuffled = false;
+    for (0..6) |k| {
+        const e = r.event("sweep ", k).?;
+        const j = plan.family[k];
+        shuffled = shuffled or j != k % 3;
+        try testing.expectEqual(st.start + @as(i64, @intCast(k * 8000)), e.sample);
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "sweep run=2 sweep={d} of=6 family_sweep={d} levels_mv={s} durations_ms={s} sweep_sample={d}", .{ k + 1, j + 1, levels[j], durations[j], e.sample }), e.text());
+    }
+    try testing.expect(shuffled);
+    // The family kept for the window: each sweep knows which of the family it is.
+    const fam = &src.family.?;
+    for (fam.sweeps, 0..) |sw, k| try testing.expectEqual(plan.family[k], sw.family);
+    try testing.expectEqual(6, fam.measuredCount());
 }
