@@ -101,6 +101,25 @@ time. The key is left out, never guessed, when the build could not know the comm
 git, a source tree that is not a git checkout of its own, `zig build -Dgit=false`). It
 was added within version 1. `tools/version-test.sh` checks both keys.
 
+### A CED 1401 with a MultiClamp: the scales and the holding
+
+With a 1401 and a MultiClamp 700B, two more kinds of line say what changed while
+recording; the samples themselves are always volts at the 1401 and never rewritten:
+
+- `scale`: a channel's units a volt, or the command's mV a volt, from that sample on.
+  `signal(channel)` applies them.
+- `multiclamp`: every change of the amplifier's settings, the holding among them
+  (`ch1 holding -60 mV -> -80 mV`, or `ch1 set holding -70 mV -> -60 mV (by dimna)`).
+  meta.toml's `[multiclamp]` has the settings as the recording began, `holding` and
+  `mode` among them. `holding_changes()` gives the holding from sample to sample, and
+  `command_potential()` the command channel with the holding added: the potential at
+  the cell, NaN where the holding is not known.
+
+A protocol's command is recorded from the holding, as its file has it. No junction
+potential is taken off anywhere. A line is stamped when dimna saw the change: up to
+about two seconds after it was made at the amplifier's own software, about half a
+second after a set from dimna. See [multiclamp.md](multiclamp.md#in-the-recording).
+
 ### Which channels belong together: groups
 
 A spike sorter needs to know which channels can see the same unit. dimna knows no

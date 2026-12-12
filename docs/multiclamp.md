@@ -105,6 +105,45 @@ the line "no room for its settings in a window this low". The Protocol below it 
 stays in the window. A change pending, its Apply, and Run are never under the window's
 edge.
 
+### The holding, over the panels
+
+Over the panels on the left, on either screen, a band shows the holding current large
+and the amplifier's holding potential beside it. It never folds or gives way. The
+current is dimna's own measurement, the mean of the current channel while the command
+rests ([ced1401.md](ced1401.md#the-patch-display)); the potential is the amplifier's
+holding as last read, while it answers in voltage clamp:
+
+```
+holding current        holding potential
+-52.3 pA               -70 mV  at the amplifier, pipette offset included
+```
+
+In voltage clamp the holding and the pipette offset are one DAC in the amplifier, so the
+figure has the pipette offset in it. No junction potential is taken off, here or
+anywhere in dimna. Without the `[multiclamp]` table, with no amplifier found, or with
+it silent, the potential is "not known" and the band says why; the current is shown
+all the same. In current clamp the band shows the primary output's mean in its own
+units, not as a holding current, and the holding current the amplifier injects; in I=0,
+"none in I=0".
+
+**Whether the holding is applied.** The amplifier cannot be asked whether its holding
+is switched on: Commander's "off" sends 0, and that reads as a holding of 0 mV. As a
+backstop, in voltage clamp with nothing playing, the amplifier's meter of the potential
+(read about three times a second) is compared with its holding. More than 3 mV and 2 %
+apart for three seconds, the band says so in amber, "but its meter reads -0.2 mV: the
+holding may not be applied", and the log says it once. On the model cell the meter read
+the holding to within 1.5 % at six holdings. With the holding switched off, or with a
+pipette offset, the meter has not been seen: this was tried on the imitated amplifier
+only (`fake:hold=-70:holddead`).
+
+**A family's levels.** On the sweeps' screen the levels are the potential at the cell,
+command and holding together, when the amplifier answered in voltage clamp with its
+holding read as the run began and the holding did not change in it; otherwise the
+command from the holding, and the command's panel says why
+([ced1401.md](ced1401.md#the-levels-at-the-cell-or-from-the-holding)). The protocol
+file, the values edited, and what is played and recorded stay the command from the
+holding.
+
 ### Where the config and the amplifier disagree
 
 The config says what a volt of each channel is (`per_volt`), and what a volt at the DAC
@@ -327,6 +366,28 @@ and the scale it changed a `scale` line (see above).
 A change of mode is the mode's line and one more with the new state in short. The
 settings are read about once a second, so the change itself was up to about two
 seconds before its line. `[final]` counts the lines as `multiclamp_events`.
+
+**The holding in a recording.** meta.toml's `holding` (with `mode`) is the holding as
+the recording began; each change after is a line, whether made at the amplifier's own
+software or from dimna's window:
+
+```
+6053	multiclamp	ch1 set holding -70 mV -> -60 mV (by dimna)
+26660	multiclamp	ch1 holding -60 mV -> -80 mV
+```
+
+A change in the middle of a family is a line between the protocol's `start` and its
+end. The samples and the command channel are as they were: volts at the 1401, the
+command from the holding. `tools/dimna_read.py`'s `holding_changes()` lists the holding
+from sample to sample (None where it is not known: no table, not answering, not in
+voltage clamp), and `command_potential()` adds it to the command channel, the potential
+at the cell for every sample, NaN where the holding is not known. Nothing is taken off
+for a junction potential.
+
+One case has no line: a recording begun in the second or so after dimna starts, before
+the amplifier was first read, has `answering = false` in meta.toml, and the first read
+then is not written to events.tsv. The reader gives "not known" for that recording's
+holding until its first change.
 
 The recording's format is otherwise unchanged (version 1). `tools/dimna_read.py` reads
 it as before, and `signal()` gives the channels in their units, scale changes and all.
