@@ -130,7 +130,17 @@ nothing of the wiring, every channel. Stop the protocol first.
 
 ### Checked at the rig
 
-Not yet.
+On 2026-12-12, a Master-8-cp at 19200 baud, channel 1 in TRIG and triggered at EXT 1 by
+the 1401's digital output 0, its output to the 1401's ADC input 2. Read on connecting,
+dimna's eight channels and its link (`5 -> 6`) were what the master8 library's own
+`m8ctl dump` read. A scripted run of the window with `DIMNA_RIG_CHECK_MASTER8_SET=1`
+sent `H 1 E`, `H X E`, `D 1 2 E 3 E`, `H 1 E` (channel 1's duration 1 ms to 2 ms), and
+in a second run `D 1 1 E 3 E` (back to 1 ms), then `G 7 E` and `O 7 E` (channel 7, not
+wired, TRIG and back to OFF), each between the same reads. Every read-back matched, and
+each set is a `master8` line of its recording's events.tsv. Triggered 20 times from the
+1401 and sampled at 100 kHz, channel 1's pulse was 1999.8 µs wide (sd 0.12) at 2 ms and
+1000.1 µs (sd 0.01) at 1 ms, beginning 109 µs after the trigger's edge (sd 1.5 to 2).
+Afterwards `m8ctl dump` read the box exactly as before the run.
 
 ## In the recording
 
