@@ -8817,6 +8817,7 @@ test "pictures of the Master-8's section, written as PNGs when DIMNA_PATCH_HOLD_
     p.stim.step(1, .duration, 1);
     try holdPng(dir, &face, &rig, "m8-c-pending", 1400, 870);
     try holdPng(dir, &face, &rig, "m8-c-pending", 1000, 700);
+    try holdPng(dir, &face, &rig, "m8-c-pending", 930, 561);
     p.stim.fold = .closed;
     try holdPng(dir, &face, &rig, "m8-d-pending-folded", 1000, 700);
     p.stim.fold = .open;

@@ -349,6 +349,10 @@ class Recording:
                 n = sum(1 for e in self.events if e[1] == "scale")
                 if f["scale_events"] != n:
                     problems.append(f"[final] scale_events {f['scale_events']} != {n} 'scale' lines in events.tsv")
+            if "master8_events" in f:
+                n = sum(1 for e in self.events if e[1] == "master8")
+                if f["master8_events"] != n:
+                    problems.append(f"[final] master8_events {f['master8_events']} != {n} 'master8' lines in events.tsv")
             if "settings_changed" in f:
                 for kind, key in SETTINGS_EVENTS.items():
                     n = sum(1 for e in self.settings_changes if settings_kind(e) == kind)
@@ -466,6 +470,21 @@ def main(argv):
               + (f", {len(hold) - 1} change(s); command_potential() adds it:" if len(hold) > 1 else ""))
         for sample, mv in hold[1:11]:
             print(f"    sample {sample}: {said(mv)}")
+    if "master8" in r.meta:
+        m8 = r.meta["master8"]
+        if m8.get("paradigm") is not None:
+            print(f"  Master-8 at {m8.get('port')}: paradigm {m8['paradigm']} as read at {m8.get('read_at')}"
+                  + ("" if m8.get("answering") else ", NOT answering since " + str(m8.get("not_answering_since"))))
+            for ch in range(1, 9):
+                t = m8.get(f"ch{ch}")
+                if t and (t.get("mode") != "OFF" or m8.get(f"out{ch}")):
+                    words = ", ".join(f"{k} {t[k]}" for k in ("duration", "delay", "interval") if k in t)
+                    to = f" to {m8[f'out{ch}']}" if m8.get(f"out{ch}") else ""
+                    print(f"    ch{ch} {t['mode']}{to}: {words}" + (f", pulses {t['pulses']}" if t["mode"] == "TRAIN" else ""))
+        else:
+            print(f"  Master-8 at {m8.get('port')}: not read")
+        for sample, kind, text in [e for e in r.events if e[1] == "master8"][:10]:
+            print(f"    sample {sample}: {text}")
     if r.events_dropped:
         print(f"  WARNING: {r.events_dropped} event(s) were never written (their queue was full): "
               f"events.tsv and the counts of settings changes may be short")

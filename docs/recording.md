@@ -128,6 +128,19 @@ anywhere. A line is stamped when dimna saw the change: up to
 about two seconds after it was made at the amplifier's own software, about half a
 second after a set from dimna. See [multiclamp.md](multiclamp.md#in-the-recording).
 
+### A Master-8
+
+With a `[master8]` table, meta.toml's `[master8]` has the A.M.P.I. Master-8 as dimna
+last read it before the recording began: the config's port and wiring (`ext1`,
+`out1`, ...), `read_at`, the paradigm, its links, and a `[master8.chN]` table for each
+channel (mode; each time exact in seconds, `duration_s`, and in words; `pulses`; the
+values the box reads as unset in `unset`). A `master8` line of events.tsv says each
+change: one made from dimna's window (`ch1 set duration 1 ms -> 2 ms (by dimna)`, or
+`... asked, reads back 1 ms` when the box did not take it), one seen at a read of the
+box (`ch3 mode TRIG -> OFF`), and the box going away and coming back. `[final]` counts
+them in `master8_events`. When the box fired is not written: wire its outputs to the
+1401's inputs. See [master8.md](master8.md#in-the-recording).
+
 ### Which channels belong together: groups
 
 A spike sorter needs to know which channels can see the same unit. dimna knows no

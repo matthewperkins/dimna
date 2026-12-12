@@ -92,6 +92,7 @@ Ephys product.
 | [docs/hardware.md](docs/hardware.md) | how dimna reaches the board (its own USB code, FTDI's library as the fallback), what is written to the board, changing settings while acquiring |
 | [docs/ced1401.md](docs/ced1401.md) | a CED 1401 as the source instead of the board: what works, its config, CED's command files, what was verified |
 | [docs/multiclamp.md](docs/multiclamp.md) | a MultiClamp 700B beside a 1401: what is shown and recorded, the scales taken from it, the four settings dimna sets at a press, and every command dimna sends it |
+| [docs/master8.md](docs/master8.md) | an A.M.P.I. Master-8 beside a recording: its channels shown and recorded, the one change at a time dimna sends at a press, and every key dimna sends it |
 | [docs/latency.md](docs/latency.md) | what display latency was measured, and how frames are paced |
 | [docs/OPEN.md](docs/OPEN.md) | known faults, unexplained observations, what was never tested |
 | [docs/building.md](docs/building.md) | building from source on each system, the tests, how releases are made |
