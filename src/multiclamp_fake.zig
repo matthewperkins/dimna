@@ -8,7 +8,9 @@
 //!
 //! - Seen: every reply in `recorded` but those marked; one report for each command, a
 //!   bare `:\r` for a command that sets something; the meter record's layout and its
-//!   status word for each combination of modes; nothing sent unasked.
+//!   status word for each combination of modes; nothing sent unasked; the meters at six
+//!   holdings in voltage clamp and four in current clamp on the model cell
+//!   (`meterRecord`).
 //! - Guessed: `<E1S?>`, `<E3S?>` and `<E4S?>` (only `<E2S?>` was captured; the prototype
 //!   asks all four of the amplifier and gets an index), `<C2FT?>` and `<C2SR?>`; that a
 //!   question it does not know gets no reply.
@@ -141,8 +143,13 @@ pub const FakeAmp = struct {
     clock: mc.Clock = .system,
     /// The replies, as they stand now (`set`, `setInt`).
     replies: [recorded.len][report_len]u8 = initial,
-    /// The meters' raw values (V1, I1, V2, I2).
+    /// The meters' raw values (V1, I1, V2, I2) at a holding of 0. With a holding they
+    /// move as the model cell's did (`meterRecord`).
     meter: [4]i16 = .{ -2, 11, 1, -3 },
+    /// The holding does not reach the cell: the meters stay as at a holding of 0
+    /// whatever `<IsA?>` reads. Not something the amplifier was seen to do: it is here
+    /// for the test of the display's check of the holding against the meter.
+    holding_dead: bool = false,
 
     /// There is a hidraw node for it. False: `open` finds nothing.
     present: bool = true,
@@ -166,6 +173,10 @@ pub const FakeAmp = struct {
     /// For a run with no amplifier to hand: its primary gain is turned to 5 this long
     /// after it was first opened, as if at Commander (`fromEnv`'s "gain5at=").
     gain5_at_ns: ?i128 = null,
+    /// The same for channel 1's holding in voltage clamp (`fromEnv`'s "holdat="): its
+    /// code from then on.
+    hold_at_ns: ?i128 = null,
+    hold_at_code: i32 = 0,
 
     /// Reports waiting to be read, the oldest first.
     pending: [8][report_len]u8 = undefined,
@@ -287,9 +298,38 @@ pub const FakeAmp = struct {
         return r[0 .. std.mem.indexOfScalar(u8, r, 0) orelse r.len];
     }
 
+    /// The holding of `slot` (1 to 4) in its own units, mV in voltage clamp and pA in
+    /// current clamp, from the replies as they stand: (code - N) over the codes a unit.
+    fn holdingOf(self: *const FakeAmp, slot: u8) ?f64 {
+        var q: [3][report_len]u8 = undefined;
+        var v: [3]f64 = undefined;
+        for ([_][]const u8{ "A", "AN", "AK" }, &q, &v) |rest, *buf, *out| {
+            const i = indexOf(std.fmt.bufPrint(buf, "<I{d}{s}?>", .{ slot, rest }) catch return null) orelse return null;
+            const text = mc.replyText(&self.replies[i]);
+            const e = std.mem.indexOfScalar(u8, text, 'E') orelse text.len;
+            out.* = std.fmt.parseFloat(f64, text[0..e]) catch return null;
+            if (e < text.len) out.* *= std.math.pow(f64, 10, std.fmt.parseFloat(f64, text[e + 1 ..]) catch return null);
+        }
+        const per_unit = v[2] / @as(f64, if (slot <= 2) 100 else 2000);
+        return if (per_unit > 0) (v[0] - v[1]) / per_unit else null;
+    }
+
+    /// The meter record. Each channel's two meters move with its holding as the owner's
+    /// amplifier's did on the model cell (PROTOCOL.md of the captures): in voltage
+    /// clamp 12.91 counts of V and 12.55 of I for a mV of holding (-60 mV: V -777,
+    /// I -742; -90: -1163, -1118; +60: 772, 764), in current clamp 6.56 and 6.52 for a
+    /// pA (100 pA: 646, 659; 300: 1960, 1962).
     fn meterRecord(self: *const FakeAmp) [report_len]u8 {
         var r: [report_len]u8 = @splat(0);
-        for ([_]usize{ 0, 3, 6, 9 }, self.meter) |at, v| std.mem.writeInt(i16, r[at..][0..2], v, .little);
+        var m = self.meter;
+        for ([_][]const u8{ "<M1C?>", "<M2C?>" }, 0..) |mode, ch| {
+            if (self.holding_dead) break;
+            const vc = self.replies[indexOf(mode).?][0] == '0';
+            const hold = self.holdingOf(@intCast(ch + 1 + @as(usize, if (vc) 0 else 2))) orelse continue;
+            const per: [2]f64 = if (vc) .{ 12.91, 12.55 } else .{ 6.56, 6.52 };
+            for (per, m[2 * ch ..][0..2]) |k, *count| count.* = @intFromFloat(std.math.clamp(@round(@as(f64, @floatFromInt(count.*)) + k * hold), -32768, 32767));
+        }
+        for ([_]usize{ 0, 3, 6, 9 }, m) |at, v| std.mem.writeInt(i16, r[at..][0..2], v, .little);
         // 0x0300 always; bit 12, 13: channel 1, 2 in voltage clamp.
         var status: u16 = 0x0300;
         if (self.replies[indexOf("<M1C?>").?][0] == '0') status |= 0x1000;
@@ -311,7 +351,10 @@ pub const FakeAmp = struct {
     /// "cmd100" (command sensitivity 100 mV/V), "ic" (current clamp), "absent" (no
     /// amplifier), "vanish=AT,FOR" (gone AT seconds after it was found, for FOR
     /// seconds), "gain5at=AT" (its primary gain turned from 1 to 5 AT seconds after it
-    /// was found). Null: `text` does not begin with "fake".
+    /// was found), "hold=MV" (channel 1's holding in voltage clamp, as if set at
+    /// Commander before the run), "holdat=AT,MV" (that holding changed AT seconds after
+    /// it was found, as if at Commander), "holddead" (the meters do not move with the
+    /// holding). Null: `text` does not begin with "fake".
     pub fn fromEnv(text: []const u8) ?FakeAmp {
         var it = std.mem.splitScalar(u8, text, ':');
         if (!std.mem.eql(u8, it.first(), "fake")) return null;
@@ -332,8 +375,24 @@ pub const FakeAmp = struct {
                 const at = std.fmt.parseFloat(f64, opt["gain5at=".len..]) catch continue;
                 f.gain5_at_ns = @intFromFloat(at * 1e9);
             }
+            if (std.mem.eql(u8, opt, "holddead")) f.holding_dead = true;
+            if (std.mem.startsWith(u8, opt, "hold=")) {
+                f.setInt("<I1A?>", holdingCode(std.fmt.parseFloat(f64, opt["hold=".len..]) catch continue));
+            }
+            if (std.mem.startsWith(u8, opt, "holdat=")) {
+                var nums = std.mem.splitScalar(u8, opt["holdat=".len..], ',');
+                const at = std.fmt.parseFloat(f64, nums.first()) catch continue;
+                f.hold_at_code = holdingCode(std.fmt.parseFloat(f64, nums.next() orelse continue) catch continue);
+                f.hold_at_ns = @intFromFloat(at * 1e9);
+            }
         }
         return f;
+    }
+
+    /// Channel 1's code for a holding of `mv` in voltage clamp, by the captures'
+    /// constants (15 at 0 mV, 30.11 codes a mV).
+    pub fn holdingCode(mv: f64) i32 {
+        return @intFromFloat(@round(15 + 30.11 * std.math.clamp(mv, -200, 200)));
     }
 
     pub fn opener(self: *FakeAmp) mc.Opener {
@@ -361,6 +420,12 @@ pub const FakeAmp = struct {
         if (self.gain5_at_ns) |at| if (self.clock.now() - (self.first_open_ns orelse 0) >= at) {
             self.gain5_at_ns = null;
             self.takeSet("<O1G2>");
+            self.sets -= 1;
+        };
+        if (self.hold_at_ns) |at| if (self.clock.now() - (self.first_open_ns orelse 0) >= at) {
+            self.hold_at_ns = null;
+            var buf: [report_len]u8 = undefined;
+            self.takeSet(std.fmt.bufPrint(&buf, "<I1A{d}>", .{self.hold_at_code}) catch unreachable);
             self.sets -= 1;
         };
         const cmd = report[0 .. std.mem.indexOfScalar(u8, report, 0) orelse report.len];
@@ -478,6 +543,44 @@ test "identify, and a channel's settings as the captures have them: voltage clam
     // Nothing but questions went out, at Commander's pace or slower.
     try testing.expectEqual(0, fake.not_questions);
     try testing.expectEqual(@as(i128, @intCast(fake.commands)) * 30 * std.time.ns_per_ms, clock.now_ns);
+}
+
+test "the meters move with the holding as the model cell's did: six holdings in voltage clamp, four in current clamp; a dead holding leaves them where they were" {
+    var fake: FakeAmp = .{};
+    var clock: ManualClock = .{};
+    var amp = try connect(&fake, &clock);
+    defer amp.close();
+    // The holding, and the meters' counts as captured (V, I): within two counts.
+    for ([_][3]i32{ .{ -90, -1163, -1118 }, .{ -60, -777, -742 }, .{ -30, -389, -366 }, .{ 0, -2, 11 }, .{ 30, 385, 386 }, .{ 60, 772, 764 } }) |row| {
+        fake.setInt("<I1A?>", FakeAmp.holdingCode(@floatFromInt(row[0])));
+        const raw = try amp.readMetersRaw();
+        try testing.expect(@abs(raw.v[0] - row[1]) <= 2 and @abs(raw.i[0] - row[2]) <= 2);
+        // Channel 2 is at its own holding, 0.
+        try testing.expectEqual([2]i16{ 1, -3 }, .{ raw.v[1], raw.i[1] });
+        const s = try amp.readState(1, null, null, 8);
+        try testing.expectApproxEqAbs(@as(f64, @floatFromInt(row[0])), s.holding().?, 0.02);
+        try testing.expectApproxEqAbs(s.holding().?, mc.MultiClamp.meters(raw, &s).v_mv, 1.5);
+    }
+    fake.holding_dead = true;
+    try testing.expectEqual([2]i16{ -2, 11 }, .{ (try amp.readMetersRaw()).v[0], (try amp.readMetersRaw()).i[0] });
+    fake.holding_dead = false;
+    // Current clamp: pA of holding, and what the meters read on the model cell.
+    fake.setInt("<M1C?>", 1);
+    for ([_][4]i32{ .{ -100, -1608, -668, -645 }, .{ 50, 757, 318, 333 }, .{ 100, 1546, 646, 659 }, .{ 300, 4700, 1960, 1962 } }) |row| {
+        fake.setInt("<I3A?>", row[1]);
+        const raw = try amp.readMetersRaw();
+        try testing.expect(@abs(raw.v[0] - row[2]) <= 14 and @abs(raw.i[0] - row[3]) <= 14);
+    }
+    // As a run asks for it: a holding from the start, and one changed later.
+    var later = FakeAmp.fromEnv("fake:hold=-70:holdat=2,-80").?;
+    later.clock = clock.clock();
+    var amp2: mc.MultiClamp = .{ .t = try later.opener().openFn(&later, 0), .clock = clock.clock() };
+    defer amp2.close();
+    try testing.expectApproxEqAbs(-70, (try amp2.readState(1, null, null, 8)).holding().?, 0.02);
+    clock.now_ns += 2 * std.time.ns_per_s;
+    try testing.expectApproxEqAbs(-80, (try amp2.readState(1, null, null, 8)).holding().?, 0.02);
+    try testing.expectEqual(0, later.sets);
+    try testing.expectEqual(0, fake.not_questions + later.not_questions);
 }
 
 test "current clamp: the channel's other slot, its holding in pA, bridge balance, and no whole cell" {
