@@ -145,7 +145,7 @@ pub const Segment = struct {
 
 /// A sentence for the user, kept by value.
 pub const Message = struct {
-    buf: [360]u8 = undefined,
+    buf: [512]u8 = undefined,
     len: usize = 0,
 
     pub fn get(self: *const Message) []const u8 {
@@ -773,17 +773,21 @@ fn checkSegments(p: *const Protocol, rig: Rig, holding_mv: ?f64, msg: *Message) 
     };
     const allowed = limitAtCell(rig);
     const limit: f64 = @floatFromInt(rig.dac_limit_mv);
+    // The holding as the amplifier reads it (-70.01 mV, say), to a hundredth in what
+    // is said; the commands are worked out from it as it is.
+    const hold_said = roundTo(holding, 2);
     // The limit first: it is what must never be passed.
     for (0..p.count) |j| for (0..p.n_segments) |i| {
         const level = p.segmentLevel(i, j) orelse continue;
         const command = level - holding;
         const dac = commandDacMv(command, rig);
         if (@abs(dac) <= limit) continue;
+        const command_said = roundTo(command, 2);
         var lb: [48]u8 = undefined;
         if (rig.dac_limit_mv == 0) {
-            msg.set("refused: sweep {d}, {s} is {d} mV at the cell, {s}{d} mV from the holding of {d} mV, and no output is allowed: dac_limit_mv of [ced1401] is 0", .{ j + 1, segmentLabel(&lb, p, i), level, plus(command), command, holding });
+            msg.set("refused: sweep {d}, {s} is {d} mV at the cell, {s}{d} mV from the holding of {d} mV, and no output is allowed: dac_limit_mv of [ced1401] is 0", .{ j + 1, segmentLabel(&lb, p, i), level, plus(command), command_said, hold_said });
         } else msg.set("refused: sweep {d}, {s} is {d} mV at the cell: {s}{d} mV from the holding of {d} mV ({d:.1} mV at the DAC). dac_limit_mv = {d} at {d} mV/V allows {d} to +{d} mV from the holding ({d} to {d} mV at the cell). Nothing of this protocol is played", .{
-            j + 1, segmentLabel(&lb, p, i), level, plus(command), command, holding, dac, rig.dac_limit_mv, rig.command_mv_per_v, -allowed, allowed, holding - allowed, holding + allowed,
+            j + 1, segmentLabel(&lb, p, i), level, plus(command), command_said, hold_said, dac, rig.dac_limit_mv, rig.command_mv_per_v, -allowed, allowed, roundTo(holding - allowed, 2), roundTo(holding + allowed, 2),
         });
         return null;
     };

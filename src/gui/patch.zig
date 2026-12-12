@@ -466,6 +466,9 @@ pub const Patch = struct {
     /// seed of its order (`protocol.Request`).
     family_from_mv: f64 = 0,
     family_seed: u64 = 0,
+    /// Run was pressed on a segments protocol whose holding is not the amplifier's: which
+    /// protocol, at which holding. Run again with both the same plays it from that one.
+    hold_mismatch: ?struct { chosen: usize, holding_mv: f64 } = null,
     /// The sweep drawn bright, once chosen with , and . ; null: the newest.
     highlight: ?usize = null,
     /// The sweeps' current scale once the owner has set it (the wheel, a grab, the
@@ -945,6 +948,23 @@ pub const Patch = struct {
     /// What the sweeps' levels are, in mV at the cell, as the sweeps' screen and the
     /// plot of the family show them: the command alone, or the command and the holding
     /// it was played from (`FamilyHold.known`).
+    /// " (family 7 of 9, gap 52 ms)": which of a segments family sweep `k` is, and the
+    /// segment whose duration changes, if one does, as it was in that sweep.
+    fn sweepWhich(self: *const Patch, buf: []u8, fam: *const protocol.Family, k: usize) []const u8 {
+        const p = &self.family_p;
+        const j = fam.sweeps[k].family;
+        var w: std.Io.Writer = .fixed(buf);
+        w.print(" (family {d} of {d}", .{ j + 1, p.count }) catch {};
+        for (p.segs(), 0..) |*sg, i| {
+            if (sg.duration.constant(p, p.count)) continue;
+            var lb: [48]u8 = undefined;
+            w.print(", {s} {d} ms", .{ if (sg.name().len > 0) sg.name() else protocol.segmentLabel(&lb, p, i), protocol.roundTo(p.segmentMs(i, j), 1) }) catch {};
+            break;
+        }
+        w.writeAll(")") catch {};
+        return w.buffered();
+    }
+
     pub fn familyHoldingMv(self: *const Patch) ?f64 {
         return switch (self.family_hold) {
             .known => |h| h,
@@ -1092,6 +1112,9 @@ pub const Patch = struct {
     pub fn workingProtocol(self: *const Patch) ?protocol.Protocol {
         const entry = self.chosenEntry() orelse return null;
         if (!entry.usable) return null;
+        // A segments protocol is played as its file has it: its values are not
+        // changed here (the designer will).
+        if (entry.request.p.kind == .segments) return entry.request.p;
         const i = self.editIndex(entry.file()) orelse return entry.request.p;
         var p = self.edits[i].working;
         p.setName(entry.request.p.name());
@@ -1118,6 +1141,7 @@ pub const Patch = struct {
     pub fn stepField(self: *Patch, field: protocol.Field, by: i32, coarse: bool) void {
         if (by == 0 or self.protocolRunning()) return;
         const now = self.workingProtocol() orelse return;
+        if (now.kind != .steps) return;
         self.typing = null;
         self.setWorking(protocol.stepped(now, field, by, coarse, protocol.longestStepMs(self.rig())));
     }
@@ -1133,6 +1157,7 @@ pub const Patch = struct {
 
     fn setWorking(self: *Patch, to: protocol.Protocol) void {
         const entry = self.chosenEntry() orelse return;
+        if (entry.request.p.kind != .steps) return;
         const now = self.workingProtocol() orelse return;
         self.proto_message = .{};
         if (protocol.sameValues(&to, &now)) return;
@@ -1153,7 +1178,8 @@ pub const Patch = struct {
     /// A value is typed from now: digits, a minus and a point; Enter takes it, Esc
     /// leaves it as it was.
     pub fn startTyping(self: *Patch, field: protocol.Field) void {
-        if (self.protocolRunning() or self.workingProtocol() == null) return;
+        const w = self.workingProtocol() orelse return;
+        if (self.protocolRunning() or w.kind != .steps) return;
         self.typing = field;
         self.typed_len = 0;
     }
@@ -1211,6 +1237,9 @@ pub const Patch = struct {
         }
         const w = self.workingProtocol().?;
         const r = self.rig();
+        // A segments protocol is checked at the amplifier's holding, as it would be
+        // played now; not known, it is refused (and `check` says so).
+        if (w.kind == .segments) return protocol.checkAt(&w, r, self.holdingNow(), msg) == null;
         if (protocol.check(&w, r, msg) != null) return false;
         // The common ones in fewer words, in the order `check` makes them; any other
         // as it says it.
@@ -1240,8 +1269,7 @@ pub const Patch = struct {
         const entry = self.chosenEntry() orelse return null;
         if (!entry.usable or !self.amp.answering() or self.amp.state.mode == .vc) return null;
         const w = self.workingProtocol() orelse return null;
-        if (w.kind != .steps) return null;
-        return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}): this protocol's steps are in mV, for voltage clamp. Run will be refused.", .{ self.amp.state.mode.words(), self.amp.state.mode.name() }) catch null;
+        return std.fmt.bufPrint(buf, "the amplifier is in {s} ({s}): this protocol's {s} in mV, for voltage clamp. Run will be refused.", .{ self.amp.state.mode.words(), self.amp.state.mode.name(), if (w.kind == .steps) "steps are" else "levels are" }) catch null;
     }
 
     /// Run would be carried out now.
@@ -1303,6 +1331,31 @@ pub const Patch = struct {
         req.p = self.workingProtocol().?;
         req.edited = self.protocolEdited();
         req.file_p = e.request.p;
+        if (req.p.kind == .segments) {
+            // Played from the amplifier's holding as it is now (refused above when not
+            // known). Not the file's: said, the file's offered at Apply, and played
+            // from this one only at a second Run with nothing changed between.
+            const h = self.holdingNow().?;
+            if (!protocol.holdingIsFiles(&req.p, h)) {
+                const same = if (self.hold_mismatch) |m| m.chosen == self.chosen and m.holding_mv == h else false;
+                if (!same) {
+                    self.hold_mismatch = .{ .chosen = self.chosen, .holding_mv = h };
+                    const can_set = self.ampSetRefusal(.holding) == null and @abs(req.p.holding_mv) <= mc.holding_limit_mv;
+                    if (can_set) self.ampPend(.{ .holding_mv = req.p.holding_mv });
+                    self.proto_message.set("\"{s}\" is written for a holding of {d} mV, and the amplifier holds {d} mV. Its levels are potentials at the cell and would be played as written, but at the holding (between sweeps, and its segments at \"hold\") the cell would be at {d} mV, not {d} mV. {s}, or Run again to play it from {d} mV", .{
+                        req.p.name(), req.p.holding_mv, h, h, req.p.holding_mv, if (can_set) "Apply in the Amplifier section sets the holding to the file's" else "Set the holding at the amplifier", h,
+                    });
+                    log.warn("protocol \"{s}\" ({s}): written for a holding of {d} mV; the amplifier holds {d} mV. Not played: Run again to play it from {d} mV", .{ req.p.name(), e.request.path(), req.p.holding_mv, h, h });
+                    return;
+                }
+                log.warn("protocol \"{s}\": played from the amplifier's holding of {d} mV, not the file's {d} mV (Run pressed again), the levels as written", .{ req.p.name(), h, req.p.holding_mv });
+            }
+            req.holding_mv = h;
+            req.chooseSeed(@as(u64, @bitCast(self.clock_ms)) *% 0x9e37_79b9_7f4a_7c15 +% self.chosen);
+        }
+        self.hold_mismatch = null;
+        self.family_from_mv = req.holding_mv orelse 0;
+        self.family_seed = req.seed;
         self.proto_message = .{};
         self.pulse_was_on = self.on;
         self.on = false;
@@ -2116,7 +2169,7 @@ pub const Patch = struct {
             const sw = &f.sweeps[self.hold_sweeps_seen];
             if (sw.baseline_known) {
                 self.hold = .{ .pa = sw.baseline_pa, .pa_per_v = if (self.o.adc_v_per_bit > 0) f.pa_per_count / self.o.adc_v_per_bit else 0, .source = .sweep, .of = self.hold_sweeps_seen };
-            } else if (!sw.broken and f.t.pre >= 2) return; // its step has not begun
+            } else if (!sw.broken and sw.base[1] > sw.base[0]) return; // its step has not begun
         }
     }
 
@@ -2906,12 +2959,8 @@ pub const Patch = struct {
         if (y_scale.centre - half < 0 and y_scale.centre + half > 0) dashed(batch, r[0], r[2], view.y(0), theme.rule);
 
         // The command's: from 0 to the furthest level either way, and a little more.
-        var mv_lo: f64 = 0;
-        var mv_hi: f64 = 0;
-        for ([_]f64{ self.family_p.levelMv(0), self.family_p.levelMv(self.family_p.count - 1) }) |v| {
-            mv_lo = @min(mv_lo, v);
-            mv_hi = @max(mv_hi, v);
-        }
+        const mv_lo = fam.command_range[0];
+        const mv_hi = fam.command_range[1];
         const cview: View = .{ .x = c[0], .w = c[2], .top = c[1] + line_h + 10, .bottom = c[1] + c[3] - 8, .centre = (mv_lo + mv_hi) / 2, .half = @max((mv_hi - mv_lo) / 2 * 1.2, 0.1) };
         dashed(batch, c[0], c[2], cview.y(0), theme.rule);
 
@@ -2958,13 +3007,17 @@ pub const Patch = struct {
         var level_end: f32 = c[0];
         if (shown) |sw| {
             const sweep = &fam.sweeps[sw];
-            const level = self.family_p.levelMv(sw);
+            const level = sweep.level_mv;
             var lv: [48]u8 = undefined;
             const level_text = levelText(&lv, level, hold_mv);
+            // A segments family: which of the family it is (played shuffled, not its
+            // place in the run), and what is measured, by the segment's name.
+            var which_buf: [96]u8 = undefined;
+            const which = if (self.family_p.kind == .segments) self.sweepWhich(&which_buf, fam, sw) else "";
             const text = if (sweep.measured)
-                std.fmt.bufPrint(&buf, "sweep {d}: {s}, {d:.1} pA", .{ sw + 1, level_text, unsigned0(sweep.steady_pa, 0.05) }) catch ""
+                std.fmt.bufPrint(&buf, "sweep {d}{s}: {s}, {d:.1} pA", .{ sw + 1, which, level_text, unsigned0(sweep.steady_pa, 0.05) }) catch ""
             else
-                std.fmt.bufPrint(&buf, "sweep {d}: {s}{s}", .{ sw + 1, level_text, if (sweep.broken) ", samples missing" else "" }) catch "";
+                std.fmt.bufPrint(&buf, "sweep {d}{s}: {s}{s}", .{ sw + 1, which, level_text, if (sweep.broken) ", samples missing" else "" }) catch "";
             _ = batch.label(r[0] + 10, r[1] + line_h + 9, text, theme.text_bright);
             // At the step's start; with that out of view, after the panel's title.
             const level_x = if (edge_frac >= 0 and edge_frac < 0.9) x_edge + 8 else c[0] + 10 + batch.font.width(self.nameOf(1)) + 12;
@@ -3256,7 +3309,7 @@ pub const Patch = struct {
             if (!self.plot_shown) {
                 // Closed, the slope still shows.
                 var ohm_buf: [40]u8 = undefined;
-                if (fam.fit()) |f| ui.text(std.fmt.bufPrint(&text, "slope {s}", .{if (f.mohm) |m| fmtOhms(&ohm_buf, m) else "not a resistance"}) catch "", theme.text_bright);
+                if (fam.fit()) |f| ui.text(std.fmt.bufPrint(&text, "slope {s}", .{if (f.mohm) |m| fmtOhms(&ohm_buf, m) else "not a resistance"}) catch "", theme.text_bright) else if (!fam.iv) ui.text("none: no level changes", theme.text_dim);
                 ui.newline();
             } else {
                 ui.newline();
@@ -3319,6 +3372,7 @@ pub const Patch = struct {
         if (running and open) ui.text("(not while it plays)", theme.text_dim);
         ui.newline();
         if (!open) return;
+        if (w.kind == .segments) return self.drawSegments(ui, &w);
         const fields = [_]struct { f: protocol.Field, label: []const u8, unit: []const u8 }{
             .{ .f = .first_mv, .label = "first", .unit = " mV" },
             .{ .f = .step_mv, .label = "step", .unit = " mV" },
@@ -3390,6 +3444,39 @@ pub const Patch = struct {
         if (ui.x > ui.left) ui.newline();
     }
 
+    /// A segments protocol's values, as its file has them (not changed here): the
+    /// holding it is written for against the amplifier's, the order, and each segment's
+    /// level and duration, those that change from sweep to sweep bright.
+    fn drawSegments(self: *Patch, ui: *ui_mod.Ui, w: *const protocol.Protocol) void {
+        var text: [240]u8 = undefined;
+        var tw: std.Io.Writer = .fixed(&text);
+        tw.print("written for a holding of {d} mV", .{w.holding_mv}) catch {};
+        const now = self.holdingNow();
+        if (now) |h| {
+            if (protocol.holdingIsFiles(w, h)) tw.writeAll(": the amplifier's") catch {} else tw.print("; the amplifier holds {d} mV", .{h}) catch {};
+        } else tw.writeAll("; the amplifier's is not known") catch {};
+        ui.text(tw.buffered(), if (now != null and protocol.holdingIsFiles(w, now.?)) theme.text_dim else theme.text_warn);
+        ui.newline();
+        tw = .fixed(&text);
+        tw.print("{d} sweeps", .{w.count}) catch {};
+        if (w.repeats > 1) tw.print(" x {d}", .{w.repeats}) catch {};
+        tw.print(", every {d} ms, {s}", .{ w.interval_ms, if (w.order == .shuffled) "shuffled" else "in order" }) catch {};
+        if (w.order == .shuffled) if (w.seed) |sd| tw.print(" (seed {d})", .{sd}) catch {};
+        ui.text(tw.buffered(), theme.text_dim);
+        ui.newline();
+        for (w.segs(), 0..) |*sg, i| {
+            tw = .fixed(&text);
+            var lb: [48]u8 = undefined;
+            tw.print("{d}  {s}  ", .{ i + 1, if (sg.name().len > 0) sg.name() else protocol.segmentLabel(&lb, w, i) }) catch {};
+            const varies = (!sg.hold and !sg.level.constant(w, w.count)) or !sg.duration.constant(w, w.count);
+            if (sg.hold) tw.writeAll("at the holding") catch {} else writeRange(&tw, w, sg.level, " mV");
+            tw.writeAll(", ") catch {};
+            writeRange(&tw, w, sg.duration, " ms");
+            ui.text(tw.buffered(), if (varies) theme.text_bright else theme.text_dim);
+            ui.newline();
+        }
+    }
+
     /// The steady current of every sweep measured against its step, the line fitted
     /// through them, and that line's slope as a resistance. Returns the y under it.
     fn drawIv(self: *Patch, batch: *font.Batch, fam: *const protocol.Family, x0: f32, y0: f32, w: f32, line_h: f32) f32 {
@@ -3397,6 +3484,11 @@ pub const Patch = struct {
         const shown = self.shownSweep();
         const fit = fam.fit();
         var y = y0;
+        if (!fam.iv) {
+            // No segment's level changes: steady currents against one level are no I-V.
+            _ = batch.label(x0, y + 4, "no I-V: no segment's level changes from sweep to sweep", theme.text_dim);
+            return y + line_h + 10;
+        }
         if (fit) |f| {
             var ohm_buf: [40]u8 = undefined;
             const slope = if (f.mohm) |m| fmtOhms(&ohm_buf, m) else "not a resistance";
@@ -3406,11 +3498,8 @@ pub const Patch = struct {
         y += line_h + 10;
         // The plot: steps across, steady currents up, both from 0.
         const h: f32 = 5 * line_h;
-        var mv: [2]f64 = .{ 0, 0 };
+        const mv: [2]f64 = .{ @min(0, fam.level_range[0]), @max(0, fam.level_range[1]) };
         var pa: [2]f64 = .{ 0, 0 };
-        for ([_]f64{ self.family_p.levelMv(0), self.family_p.levelMv(self.family_p.count - 1) }) |v| {
-            mv = .{ @min(mv[0], v), @max(mv[1], v) };
-        }
         for (fam.sweeps) |sw| {
             if (sw.measured) pa = .{ @min(pa[0], sw.steady_pa), @max(pa[1], sw.steady_pa) };
         }
@@ -3995,6 +4084,30 @@ fn levelText(buf: []u8, command_mv: f64, holding_mv: ?f64) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{d} mV", .{ if (holding_mv == null) plus(v) else "", v }) catch "";
 }
 
+/// A segment's value over the family: `-40 mV`, `-110 to -40 mV`, `2 to 1000 ms (log)`,
+/// `100, 200, 400 ms (list)` (a long list by its ends).
+fn writeRange(w: *std.Io.Writer, p: *const protocol.Protocol, v: protocol.Values, unit: []const u8) void {
+    const first = p.valueOf(v, 0);
+    const last = p.valueOf(v, p.count -| 1);
+    if (v.constant(p, p.count)) {
+        w.print("{d}{s}", .{ protocol.roundTo(first, 2), unit }) catch {};
+        return;
+    }
+    switch (v) {
+        .list => |l| if (l.len <= 4) {
+            for (p.list_values[l.at..][0..l.len], 0..) |x, i| w.print("{s}{d}", .{ if (i > 0) ", " else "", x }) catch {};
+            w.print("{s} (list)", .{unit}) catch {};
+            return;
+        },
+        else => {},
+    }
+    w.print("{d} to {d}{s}{s}", .{ protocol.roundTo(first, 2), protocol.roundTo(last, 2), unit, switch (v) {
+        .log => " (log)",
+        .list => " (list)",
+        .linear => "",
+    } }) catch {};
+}
+
 fn plus(v: f64) []const u8 {
     return if (v > 0) "+" else "";
 }
@@ -4202,6 +4315,8 @@ pub const TestRig = struct {
     run_p: protocol.Protocol = .{},
     asked: ?dimna.types.ProtocolCommand = null,
     runs_asked: usize = 0,
+    /// The run as it is played: each sweep's segments (`protocol.Plan`).
+    plan: ?protocol.Plan = null,
     dir: ?testing.TmpDir = null,
     /// What the imitated amplifier makes of a volt: pA of its primary output, and mV at
     /// the cell of its command input (a gain or a sensitivity changed: `setScales`).
@@ -4276,7 +4391,9 @@ pub const TestRig = struct {
                 self.step = 0;
                 self.run_p = req.p;
                 var msg: protocol.Message = .{};
-                const t = protocol.check(&req.p, .{ .sample_rate = 20_000, .region_samples = 16_000, .dac_limit_mv = 500, .command_mv_per_v = 20 }, &msg).?;
+                const t = protocol.checkAt(&req.p, .{ .sample_rate = 20_000, .region_samples = 16_000, .dac_limit_mv = self.patch.o.dac_limit_mv, .command_mv_per_v = 20 }, req.holding_mv orelse req.p.holding_mv, &msg).?;
+                if (self.plan) |*pl| pl.deinit();
+                self.plan = protocol.Plan.init(testing.allocator, &req.p, 20_000, req.holding_mv orelse 0, req.seed) catch null;
                 self.run = .{ .run = self.run.run + 1, .state = .running, .start = self.n + 2000, .timing = t, .sweeps = @intCast(req.p.sweeps()) };
             },
             .stop => if (self.run.state == .running) {
@@ -4297,11 +4414,15 @@ pub const TestRig = struct {
         if (self.run.state == .stopped and i - 1 >= self.run.ended) return null;
         const k: usize = @intCast(@divFloor(d, @as(i64, @intCast(t.interval))));
         const off: usize = @intCast(@mod(d, @as(i64, @intCast(t.interval))));
-        if (k >= self.run.sweeps or off < t.pre or off >= t.pre + t.step) return null;
-        return self.run_p.levelMv(k);
+        if (k >= self.run.sweeps) return null;
+        const plan = &(self.plan orelse return null);
+        const seg = plan.segmentAt(k, off) orelse return null;
+        const command = plan.command_mv[k * plan.segs + seg];
+        return if (command == 0) null else command;
     }
 
     pub fn deinit(self: *TestRig) void {
+        if (self.plan) |*pl| pl.deinit();
         if (self.dir) |*d| d.cleanup();
         self.patch.deinit();
         testing.allocator.free(self.vertices);
@@ -8417,4 +8538,180 @@ test "pictures of the holding current and potential, and the family's levels, wr
     amp.fake.present = false;
     amp.step(p);
     try holdPng(dir, &face, &rig, "i-amplifier-silent", 1400, 870);
+}
+
+/// Segments protocols for the window's tests, on the tests' rig with a limit of 2500 mV
+/// at 20 mV/V (50 mV either way of the holding; 800 ms that play). An I-V after a prepulse, shuffled; and
+/// a recovery family, whose levels never change: no I-V.
+const segments_iv =
+    \\name = "IV after a prepulse, shuffled"
+    \\kind = "segments"
+    \\holding_mv = -70
+    \\sweeps = 9
+    \\interval_ms = 600
+    \\order = "shuffled"
+    \\seed = 3
+    \\[[segment]]
+    \\name = "baseline"
+    \\level_mv = "hold"
+    \\duration_ms = 30
+    \\[[segment]]
+    \\name = "prepulse"
+    \\level_mv = -90
+    \\duration_ms = 100
+    \\[[segment]]
+    \\name = "test"
+    \\level_mv = -90
+    \\level_step_mv = 5
+    \\duration_ms = 150
+    \\[[segment]]
+    \\level_mv = "hold"
+    \\duration_ms = 60
+;
+const segments_recovery =
+    \\name = "recovery, log gaps"
+    \\kind = "segments"
+    \\holding_mv = -70
+    \\interval_ms = 600
+    \\[[segment]]
+    \\name = "baseline"
+    \\level_mv = "hold"
+    \\duration_ms = 20
+    \\[[segment]]
+    \\name = "P1"
+    \\level_mv = -50
+    \\duration_ms = 60
+    \\[[segment]]
+    \\name = "gap"
+    \\level_mv = "hold"
+    \\duration_ms = { log_from = 2, log_to = 200, n = 6 }
+    \\[[segment]]
+    \\name = "P2"
+    \\level_mv = -50
+    \\duration_ms = 60
+    \\[[segment]]
+    \\level_mv = "hold"
+    \\duration_ms = 30
+;
+
+test "a segments protocol in the window: refused while the amplifier's holding is not known; played from it when it is the file's; another holding said, offered at Apply, and played from only at a second Run; a family whose levels never change has no I-V" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.cell = .{ .rm = 500 };
+    try rig.useProtocols(&.{ .{ "a-iv.toml", segments_iv }, .{ "b-recovery.toml", segments_recovery } });
+    const p = &rig.patch;
+    p.o.dac_limit_mv = 2500;
+    rig.feed(0.3);
+    // Listed by its name, with what it plays; no amplifier: Run is off, and says why.
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "IV after a prepulse, shuffled");
+    try TestRig.expectSays(text, "9 sweeps from -70 mV: test -90 to -50 mV, every 600 ms,");
+    try TestRig.expectSays(text, "Run is off: this protocol's levels are potentials at the");
+    testing.allocator.free(text);
+    p.runProtocol();
+    try testing.expect(p.takeProtocol() == null and !p.protocolRunning());
+
+    // The amplifier at -60 mV: said, the file's -70 pending at Apply, nothing played.
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-60));
+    while (!p.amp.answering()) amp.step(p);
+    try testing.expectEqual(-60, p.holdingNow().?);
+    p.runProtocol();
+    try testing.expect(p.takeProtocol() == null and !p.protocolRunning());
+    try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "is written for a holding of -70 mV, and the amplifier holds -60 mV") != null);
+    try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "Run again to play it from -60 mV") != null);
+    try testing.expectEqual(mc.Setting{ .holding_mv = -70 }, p.amp_pending.?);
+    // Run again, nothing changed: played from -60 mV, the levels as written.
+    p.runProtocol();
+    rig.takeProtocol();
+    const req = rig.asked.?.run;
+    try testing.expectEqual(-60, req.holding_mv.?);
+    try testing.expectEqual(3, req.seed);
+    try testing.expect(!req.edited);
+    rig.feed(6.0);
+    try testing.expect(p.family != null);
+    const fam = &p.family.?;
+    try testing.expect(fam.iv);
+    // Its commands: the levels less -60 (the test from -30 to +10 mV).
+    try testing.expectEqual([2]f64{ -30, 10 }, fam.command_range);
+    var order: [9]u16 = undefined;
+    for (fam.sweeps, &order) |sw, *o| o.* = sw.family;
+    try testing.expect(!std.mem.eql(u16, &order, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }));
+    p.setView(.steps);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "(family ");
+    testing.allocator.free(text);
+
+    // The amplifier at -70: the recovery family is played at once, and has no I-V.
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    for (0..4) |_| amp.step(p);
+    rig.run.state = .completed;
+    p.protocolStatus(&rig.run);
+    p.chooseProtocol(1);
+    p.runProtocol();
+    rig.takeProtocol();
+    try testing.expect(rig.asked.?.run.holding_mv.? == -70);
+    rig.feed(4.0);
+    try testing.expect(!p.family.?.iv and p.family.?.fit() == null);
+    p.iv_fold = .open;
+    text = try rig.draw();
+    try TestRig.expectSays(text, "no I-V: no segment's level changes from sweep to sweep");
+    try TestRig.expectSays(text, "2 to 200 ms (log)");
+    testing.allocator.free(text);
+}
+
+// Pictures of segments families as the window draws them, with a real font: written
+// when DIMNA_PATCH_HOLD_PNG names a folder.
+test "pictures of segments families, the holding not the file's, and a refusal, written as PNGs when DIMNA_PATCH_HOLD_PNG names a folder" {
+    const dir = std.mem.span(std.c.getenv("DIMNA_PATCH_HOLD_PNG") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var face = try font.Font.init(gpa, "sans-serif", 14);
+    defer face.deinit(gpa);
+    try face.addBig("sans-serif", 35);
+    try face.addMid("sans-serif", 22);
+    face.addMono("monospace") catch {};
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    testing.allocator.free(rig.vertices);
+    rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    const p = &rig.patch;
+    p.stage = .whole_cell;
+    try rig.useProtocols(&.{ .{ "a-iv.toml", segments_iv }, .{ "b-recovery.toml", segments_recovery } });
+    p.o.dac_limit_mv = 2500;
+    rig.feed(1.0);
+    p.values_fold = .open;
+    try holdPng(dir, &face, &rig, "s1-refused-holding-unknown", 1400, 870);
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-60));
+    while (!p.amp.answering()) amp.step(p);
+    rig.feed(0.5);
+    amp.step(p);
+    p.runProtocol();
+    try holdPng(dir, &face, &rig, "s2-holding-not-the-files", 1400, 870);
+    p.ampApply();
+    for (0..4) |_| amp.step(p);
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..12) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    p.iv_fold = .open;
+    try holdPng(dir, &face, &rig, "s3-segments-iv-shuffled-sweeps", 1400, 870);
+    rig.run.state = .completed;
+    p.protocolStatus(&rig.run);
+    p.chooseProtocol(1);
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..8) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try holdPng(dir, &face, &rig, "s4-recovery-sweeps", 1400, 870);
+    try holdPng(dir, &face, &rig, "s4-recovery-sweeps", 1000, 700);
 }

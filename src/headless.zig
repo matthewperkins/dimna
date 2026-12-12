@@ -4,7 +4,7 @@
 //!                  [--record ROOT] [--live-test] [--driver d3xx|usb] [--usb-block BYTES]
 //!                  [--sim 32,16] [--band LOW,HIGH] [--no-dsp] [--probe A1=each,B1=4]
 //!                  [--source board|ced1401] [--config FILE] [--sim ced[:N]] [--test-pulse]
-//!                  [--protocol FILE|NAME] [--stop-at-sweep K] [--multiclamp]
+//!                  [--protocol FILE|NAME] [--stop-at-sweep K] [--multiclamp] [--holding-as-is]
 //!
 //! --source ced1401 acquires from a CED 1401 instead of the Open Ephys board: its ADC inputs
 //! as the `[ced1401]` and `[[ced1401.channel]]` tables of --config FILE say (ced_config.zig;
@@ -40,6 +40,12 @@
 //! refuses (a level beyond `dac_limit_mv`), is said and nothing is run: the 1401 is not
 //! even opened. --stop-at-sweep K stops all output (as F12 does) in the middle of sweep
 //! K's step, for testing that. Without --seconds the run lasts as long as the protocol.
+//! A `segments` protocol's levels are potentials at the cell: it needs the amplifier
+//! (--multiclamp) in voltage clamp, and is played from the holding it reads there, each
+//! segment's command its level less that holding. A holding not known refuses it; one
+//! that is not the file's `holding_mv` refuses it too, saying both, unless
+//! --holding-as-is is given (then it is played from the amplifier's, levels as written).
+//! The holding is never set from here.
 //!
 //! --multiclamp, or a `[multiclamp]` table in --config FILE (multiclamp_config.zig), reads
 //! the MultiClamp 700B amplifier beside the run: who it is and how the channel is set are
@@ -146,6 +152,9 @@ const Args = struct {
     protocol: ?[]const u8 = null,
     /// `--stop-at-sweep`: stop all output in the middle of this sweep's step (from 1).
     stop_at_sweep: ?u32 = null,
+    /// `--holding-as-is`: a segments protocol is played from the amplifier's holding
+    /// when it is not the file's `holding_mv`, the levels as written.
+    holding_as_is: bool = false,
     seconds_given: bool = false,
 
     /// No hardware is used.
@@ -188,6 +197,8 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             a.multiclamp = true;
         } else if (std.mem.eql(u8, arg, "--protocol")) {
             a.protocol = try next(args, &i, arg);
+        } else if (std.mem.eql(u8, arg, "--holding-as-is")) {
+            a.holding_as_is = true;
         } else if (std.mem.eql(u8, arg, "--stop-at-sweep")) {
             a.stop_at_sweep = try std.fmt.parseInt(u32, try next(args, &i, arg), 10);
         } else if (std.mem.eql(u8, arg, "--config")) {
@@ -362,6 +373,10 @@ pub fn main(init: std.process.Init) !u8 {
                     log.err("{s} refused: {s}. Nothing was sent to the 1401", .{ if (args.protocol != null) "--protocol" else "--test-pulse", why });
                     return 2;
                 }
+                var now: dimna.multiclamp_poll.Snapshot = .{};
+                var seen: u32 = 0;
+                _ = p.read(&now, &seen);
+                if (args.protocol != null and !protocol_run.takeHolding(if (now.answering()) now.state.holding() else null, args.holding_as_is)) return 2;
             }
             // The scales the amplifier has, from the first sample on (meta.toml has
             // them); every later change is a `scale` line of events.tsv.
@@ -427,6 +442,7 @@ pub fn main(init: std.process.Init) !u8 {
     try acq.start();
     if (args.protocol != null) {
         protocol_run.source = &ced.?;
+        protocol_run.request.chooseSeed(@truncate(@as(u96, @bitCast(Io.Clock.real.now(io).nanoseconds))));
         acq.submit(.{ .protocol = .{ .run = protocol_run.request } }) catch |e| log.err("the protocol could not be asked for: {t}", .{e});
     }
     const run_ms = soak.run(args, &live);
@@ -643,6 +659,34 @@ const ProtocolRun = struct {
     stop_sent: bool = false,
     /// When the protocol was seen to be over.
     over_ms: ?i64 = null,
+    /// The rig it was checked against, to check a segments protocol again at the
+    /// amplifier's holding.
+    rig: dimna.protocol.Rig = .{ .sample_rate = 0, .region_samples = 0, .dac_limit_mv = 0, .command_mv_per_v = 0 },
+
+    /// A segments protocol, once the amplifier has been read (it answers, in voltage
+    /// clamp): played from its holding, or refused. False: said, nothing is to be run.
+    fn takeHolding(self: *ProtocolRun, holding: ?f64, as_is: bool) bool {
+        const p = &self.request.p;
+        if (p.kind != .segments) return true;
+        const h = holding orelse {
+            log.err("protocol \"{s}\" refused: its levels are potentials at the cell, and the amplifier's holding could not be read: they cannot be played as written. Nothing was sent to the 1401", .{p.name()});
+            return false;
+        };
+        if (!dimna.protocol.holdingIsFiles(p, h)) {
+            if (!as_is) {
+                log.err("protocol \"{s}\" is written for a holding of {d} mV, and the amplifier holds {d:.2} mV. Its levels are potentials at the cell and would be played as written, but at the holding (between sweeps, and its segments at \"hold\") the cell would be at {d:.2} mV, not {d} mV. Set the amplifier's holding to {d} mV, or give --holding-as-is to play it from {d:.2} mV. Nothing was sent to the 1401", .{ p.name(), p.holding_mv, h, h, p.holding_mv, p.holding_mv, h });
+                return false;
+            }
+            log.warn("protocol \"{s}\" is written for a holding of {d} mV; played from the amplifier's {d:.2} mV (--holding-as-is), the levels as written", .{ p.name(), p.holding_mv, h });
+        } else log.info("protocol \"{s}\": played from the amplifier's holding, {d:.2} mV", .{ p.name(), h });
+        var msg: dimna.protocol.Message = .{};
+        _ = dimna.protocol.checkAt(p, self.rig, h, &msg) orelse {
+            log.err("protocol \"{s}\" at the amplifier's holding of {d:.2} mV: {s}. Nothing was sent to the 1401", .{ p.name(), h, msg.get() });
+            return false;
+        };
+        self.request.holding_mv = h;
+        return true;
+    }
 
     /// Reads the protocol named by `--protocol` and checks it against the rig the config
     /// describes. False: said, and nothing is to be run.
@@ -715,6 +759,14 @@ const ProtocolRun = struct {
             log.err("protocol \"{s}\" ({s}): {s}. Nothing was sent to the 1401: it was not opened", .{ p.name(), entry.request.path(), msg.get() });
             return false;
         };
+        if (p.kind == .segments) {
+            const amp = ampConfig(init, args.*) catch return false;
+            if (amp == null) {
+                log.err("protocol \"{s}\" ({s}): its levels are potentials at the cell, so it is played from the amplifier's holding, and there is no amplifier to read it from: give --multiclamp, or a [multiclamp] table in the config. Nothing was sent to the 1401: it was not opened", .{ p.name(), entry.request.path() });
+                return false;
+            }
+        }
+        self.rig = rig;
         self.request = entry.request;
         self.stop_at = args.stop_at_sweep;
         var buf: [160]u8 = undefined;
@@ -728,6 +780,13 @@ const ProtocolRun = struct {
         const n = source.family.?.sweeps.len;
         if (!s.measured) {
             std.debug.print("sweep {d:3} of {d}  level {d:7.2} mV  not measured: samples of it are missing\n", .{ k + 1, n, s.level_mv });
+            return;
+        }
+        if (protocol_run.request.p.kind == .segments) {
+            // Its marked segment (the one whose level changes, else the first not at
+            // the holding): its level at the cell, and its command as the channel shows it.
+            const hold = protocol_run.request.holding_mv orelse 0;
+            std.debug.print("sweep {d:3} of {d}  family sweep {d:3}  {d:6.0} ms  at the cell {d:7.2} mV  command {d:8.3} mV  steady {d:8.2} pA  (at the holding before {d:7.2} pA)\n", .{ k + 1, n, s.family + 1, @as(f64, @floatFromInt(s.len)) * 1000 / source.sampleRate(), s.level_mv + hold, s.step_mv, s.steady_pa, s.baseline_pa });
             return;
         }
         std.debug.print("sweep {d:3} of {d}  level {d:7.2} mV  command {d:8.3} mV  steady {d:8.2} pA  (before the step {d:7.2} pA)\n", .{ k + 1, n, s.level_mv, s.step_mv, s.steady_pa, s.baseline_pa });
@@ -781,6 +840,8 @@ const ProtocolRun = struct {
                 if (fit.mohm) |mohm| {
                     std.debug.print("slope of the family: {d:.1} MOhm ({d:.4} pA/mV through {d} sweeps; {d:.2} pA at a step of 0)\n", .{ mohm, fit.slope_ns, fit.n, fit.offset_pa });
                 } else std.debug.print("slope of the family: {d:.4} pA/mV through {d} sweeps: not a resistance\n", .{ fit.slope_ns, fit.n });
+            } else if (!f.iv) {
+                std.debug.print("no I-V: no segment's level changes from sweep to sweep ({d} sweeps measured)\n", .{f.measuredCount()});
             } else std.debug.print("slope of the family: none ({d} sweeps measured)\n", .{f.measuredCount()});
         }
         // Where the DAC was left, by the input that reads it; and what MEMDAC says.
