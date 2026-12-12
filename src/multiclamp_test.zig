@@ -520,3 +520,190 @@ test "a gain set from dimna during a recording: its line, a scale line at its sa
         return e;
     };
 }
+
+test "the holding in a recording: meta.toml has it as the recording began, events.tsv a line for a set from dimna and for a change seen at the amplifier in the middle of a family; the reader gives the command and the holding sample by sample" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const protocol = @import("protocol.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var diag: ced_config.Diagnostics = .{};
+    const config = try ced_config.read(try toml.parse(arena_state.allocator(),
+        \\[ced1401]
+        \\sample_rate = 20000
+        \\buffer_s = 1
+        \\poll_ms = 5
+        \\dac_limit_mv = 500
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+        \\units = "mV"
+        \\per_volt = 20
+        \\[ced1401.test_pulse]
+        \\amplitude_mv = 5
+        \\period_ms = 20
+        \\command_mv_per_v = 20
+        \\current = "Im1"
+        \\command = "Vcmd1"
+    , null), &diag);
+    var src: CedSource = .{ .gpa = gpa, .io = io, .config = config, .backend = .fake, .test_pulse_on = true, .interactive = true };
+    try src.open();
+    defer src.close();
+    const layout = src.layout();
+    const nch = layout.numChannels();
+    const bs = src.settings().block_samples;
+
+    // Held at -70 mV at the amplifier before the run; changed to -80 mV there 1.4 s after
+    // it was found, as if at Commander, while the family below plays.
+    var amp = FakeAmp.fromEnv("fake:hold=-70:holdat=1.4,-80").?;
+    var poller: poll.Poller = .init(.{});
+    poller.opener = amp.opener();
+    poller.pace_ns = std.time.ns_per_ms / 2;
+    poller.round_gap_ns = 5 * std.time.ns_per_ms;
+    try poller.start();
+    defer poller.stop();
+    const at_start = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.answering();
+        }
+    }.f);
+    try testing.expectApproxEqAbs(-70, at_start.state.holding().?, 0.01);
+
+    var tmp_buf: [200]u8 = undefined;
+    var root_buf: [300]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "{s}/dimna-multiclamp-holding-test-{d}", .{ os.tempDir(&tmp_buf), os.getpid() });
+    Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    var ring = try BlockRing.init(gpa, 1024, nch, bs);
+    defer ring.deinit(gpa);
+    var health: types.Health = .{};
+    var acq: Acquisition = .{ .io = io, .source = .{ .ced = &src }, .ring = &ring, .health = &health, .scratch = try .init(gpa, nch, bs), .keep_awake = false };
+    defer acq.scratch.deinit(gpa);
+    acq.extra_events = &poller.changes;
+    var rec = try record.Recorder.create(gpa, io, &ring, root, .{
+        .layout = layout,
+        .board_kind = src.boardKind(),
+        .ced1401 = src.recordInfo(),
+        .multiclamp = at_start,
+    });
+    rec.events_in = &acq.events;
+    try rec.start();
+    var path_buf: [400]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}", .{rec.path});
+    try acq.start();
+
+    // The holding set from dimna (the window's Apply): -60 mV. Then a family of six steps
+    // of 100 ms every 300 ms, from about 0.5 s to 2.3 s.
+    try io.sleep(.fromMilliseconds(300), .awake);
+    const answer = poller.ask(.{ .set = .{ .holding_mv = -60 } }, 2000);
+    try testing.expect(answer.ok);
+    const text =
+        \\name = "short"
+        \\kind = "steps"
+        \\first_mv = -10
+        \\step_mv = 4
+        \\count = 6
+        \\pre_ms = 20
+        \\step_ms = 100
+        \\post_ms = 80
+        \\interval_ms = 300
+    ;
+    var msg: protocol.Message = .{};
+    var req: protocol.Request = .{ .p = try protocol.parse(arena_state.allocator(), text, "short", &msg) };
+    const file = "/somewhere/short.toml";
+    @memcpy(req.path_buf[0..file.len], file);
+    req.path_len = file.len;
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try acq.submit(.{ .protocol = .{ .run = req } });
+    try io.sleep(.fromMilliseconds(2600), .awake);
+    acq.join();
+    try testing.expectEqual(@as(?anyerror, null), acq.failure);
+    const sum = rec.finish();
+    try testing.expectEqual(@as(?anyerror, null), sum.failure);
+    try testing.expectEqual(1, amp.not_questions);
+
+    // events.tsv: the set, the protocol's start, the change seen in the middle of the
+    // family, the protocol's end, in that order.
+    const ev = try readFile(path, "events.tsv");
+    defer gpa.free(ev);
+    var at: [4]?i64 = @splat(null);
+    var it = std.mem.tokenizeScalar(u8, ev, '\n');
+    while (it.next()) |line| {
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const sample = std.fmt.parseInt(i64, cols.first(), 10) catch continue;
+        const kind = cols.next().?;
+        const t = cols.next().?;
+        if (std.mem.eql(u8, kind, "multiclamp") and std.mem.eql(u8, t, "ch1 set holding -70 mV -> -60 mV (by dimna)")) at[0] = sample;
+        if (std.mem.eql(u8, kind, "protocol") and std.mem.startsWith(u8, t, "start ")) at[1] = sample;
+        if (std.mem.eql(u8, kind, "multiclamp") and std.mem.eql(u8, t, "ch1 holding -60 mV -> -80 mV")) at[2] = sample;
+        if (std.mem.eql(u8, kind, "protocol") and std.mem.startsWith(u8, t, "completed ")) at[3] = sample;
+    }
+    testing.expect(at[0] != null and at[1] != null and at[2] != null and at[3] != null and at[0].? < at[1].? and at[1].? < at[2].? and at[2].? < at[3].?) catch |e| {
+        std.debug.print("events.tsv:\n{s}\n", .{ev});
+        return e;
+    };
+    const meta_text = try readFile(path, "meta.toml");
+    defer gpa.free(meta_text);
+    for ([_][]const u8{ "mode = \"VC\"\n", "holding = \"-70 mV\"\n", "multiclamp_events = 2\n" }) |want| {
+        if (std.mem.indexOf(u8, meta_text, want) == null) {
+            std.debug.print("meta.toml lacks:\n{s}\nit is:\n{s}\n", .{ want, meta_text });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // The reference reader: the holding's changes, and the command at the cell with the
+    // holding added in the steps of the first sweep and of the last.
+    Io.Dir.cwd().access(io, "tools/dimna_read.py", .{}) catch return;
+    const script =
+        \\import sys
+        \\import numpy as np
+        \\sys.path.insert(0, "tools")
+        \\from dimna_read import Recording
+        \\r = Recording(sys.argv[1])
+        \\run = r.protocol_runs()[0]
+        \\v = r.command_potential()
+        \\n = r.sample_numbers()
+        \\def step(k):
+        \\    a = run["start_sample"] + k * run["interval_samples"] + run["pre_samples"] + 10
+        \\    return float(np.mean(v[(n >= a) & (n < a + run["step_samples"] - 20)]))
+        \\def rest(k):
+        \\    a = run["start_sample"] + k * run["interval_samples"]
+        \\    return float(np.mean(v[(n >= a) & (n < a + run["pre_samples"] - 10)]))
+        \\print(r.holding_changes())
+        \\print(f"{step(0):.2f} {rest(0):.2f} {step(5):.2f} {rest(5):.2f} {int(np.isnan(v).sum())} {r.verify()[0]}")
+    ;
+    const res = std.process.run(gpa, io, .{ .argv = &.{ "python3", "-I", "-c", script, path } }) catch return;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (std.mem.indexOf(u8, res.stderr, "No module named") != null) return;
+    if (!res.term.success()) {
+        std.debug.print("dimna_read.py:\n{s}\n{s}\n", .{ res.stdout, res.stderr });
+        return error.TestUnexpectedResult;
+    }
+    var buf: [200]u8 = undefined;
+    const want_changes = try std.fmt.bufPrint(&buf, "[(0, -70.0), ({d}, -60.0), ({d}, -80.0)]\n", .{ at[0].?, at[2].? });
+    // Sweep 1 (-10 mV) at -60, sweep 6 (+10 mV) at -80: -70 and -70, from rests of -60
+    // and -80; the command channel's own offset is within a few hundredths of a mV.
+    const want_values = "-70.00 -60.00 -70.00 -80.00 0 []\n";
+    testing.expect(std.mem.startsWith(u8, res.stdout, want_changes)) catch |e| {
+        std.debug.print("reader: {s}\nwanted first: {s}", .{ res.stdout, want_changes });
+        return e;
+    };
+    var nums = std.mem.tokenizeAny(u8, res.stdout[want_changes.len..], " \n");
+    var wnums = std.mem.tokenizeAny(u8, want_values, " \n");
+    for (0..4) |_| {
+        const got = try std.fmt.parseFloat(f64, nums.next().?);
+        const want = try std.fmt.parseFloat(f64, wnums.next().?);
+        testing.expectApproxEqAbs(want, got, 0.1) catch |e| {
+            std.debug.print("reader: {s}\n", .{res.stdout});
+            return e;
+        };
+    }
+    try testing.expectEqualStrings("0", nums.next().?);
+    try testing.expectEqualStrings("[]", nums.next().?);
+}

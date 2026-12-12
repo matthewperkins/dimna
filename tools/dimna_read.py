@@ -15,6 +15,9 @@ was stopped when that was not the user's request ([final] reason).
 A channel's signal_per_volt in meta.toml is its scale as the recording began. Where dimna
 followed a MultiClamp 700B's scale ([multiclamp] follows_primary), each later change is a
 `scale` line of events.tsv, and Recording.signal() applies each value from its sample on.
+The amplifier's holding potential is in [multiclamp] at the start and a `multiclamp` line at
+each change: Recording.holding_changes() lists it, and Recording.command_potential() adds it
+to the command channel, sample by sample.
 
     python3 dimna_read.py RECORDING_DIR
 """
@@ -119,6 +122,77 @@ class Recording:
         for k, (sample, per_volt) in enumerate(self.scale_changes(i)):
             scale[numbers >= sample] = per_volt if per_volt != 0 else np.nan
         return volts * scale
+
+    def holding_changes(self):
+        """[(sample, holding_mv)]: the MultiClamp 700B's holding potential in mV while it
+        was in voltage clamp, from meta.toml's [multiclamp] at the first sample, then from
+        each `multiclamp` line of events.tsv that changes it, from its sample on. None
+        where it is not known: no [multiclamp] table, the amplifier not answering, not in
+        voltage clamp, or its holding's scale not read. The holding is the amplifier's
+        holding DAC, which in voltage clamp has the pipette offset in it; no liquid
+        junction potential is taken off. The amplifier is read about once a second, so a
+        change made at its own software was up to about two seconds before its line; one
+        made from dimna's window, up to about half a second."""
+        amp = self.meta.get("multiclamp")
+        if amp is None:
+            return [(self.first_sample, None)]
+
+        def mv(text):
+            text = text.strip()
+            if not text.endswith(" mV"):
+                return None  # pA (current clamp), or "code N" (no scale)
+            try:
+                return float(text[:-3])
+            except ValueError:
+                return None
+
+        now = mv(amp.get("holding", "")) if amp.get("answering") and amp.get("mode") == "VC" else None
+        out = [(self.first_sample, now)]
+        before_lost = now
+        for sample, kind, text in self.events:
+            if kind != "multiclamp":
+                continue
+            words = text.split(" ", 1)
+            rest = words[1] if len(words) > 1 else ""
+            was = now
+            if rest.startswith("holding ") and " -> " in rest:
+                now = mv(rest.split(" -> ", 1)[1])
+            elif rest.startswith("set holding ") and " -> " in rest:
+                if ", reads back " in rest:
+                    now = mv(rest.split(", reads back ", 1)[1].rsplit(" (by dimna)", 1)[0])
+                else:
+                    now = mv(rest.split(" -> ", 1)[1].rsplit(" (by dimna)", 1)[0])
+            elif rest.startswith("mode "):
+                now = None  # the new mode's holding is the "now" line after it
+            elif rest.startswith("now "):
+                fields = rest[4:].split(", ")
+                hold = [f for f in fields if f.startswith("hold ")]
+                now = mv(hold[0][5:]) if fields[0] == "VC" and hold else None
+            elif rest.startswith("not answering"):
+                before_lost, now = now, None
+            elif rest.startswith("answering again"):
+                # As it was before: what changed meanwhile has lines of its own after this.
+                now = before_lost
+            elif rest.startswith("another amplifier") or rest.startswith("answering:"):
+                now = None  # its state is the "now" line after it
+            if now != was:
+                out.append((sample, now))
+        return out
+
+    def command_potential(self, channel=None):
+        """The potential at the cell in mV for every verified row: the command channel
+        (its signal, in mV at the cell from the holding: [ced1401.test_pulse] command
+        unless `channel` names another) plus the amplifier's holding, each piecewise
+        (scale_changes(), holding_changes()). NaN where the holding is not known. No
+        liquid junction potential is taken off."""
+        if channel is None:
+            channel = self.meta["ced1401"]["test_pulse"]["command"]
+        cmd = self.signal(channel)
+        numbers = self.sample_numbers()
+        hold = np.empty_like(cmd)
+        for sample, mv in self.holding_changes():
+            hold[numbers >= sample] = np.nan if mv is None else mv
+        return cmd + hold
 
     def sample_numbers(self):
         """Board sample number of every verified row (handles gaps via the index)."""
@@ -283,6 +357,13 @@ def main(argv):
         print(f"  scales followed the amplifier ({len(scales)} change(s)); signal() applies each from its sample:")
         for sample, kind, text in scales[:10]:
             print(f"    sample {sample}: {text}")
+    if "multiclamp" in r.meta:
+        hold = r.holding_changes()
+        said = lambda mv: "not known" if mv is None else f"{mv:g} mV"
+        print(f"  amplifier's holding (voltage clamp): {said(hold[0][1])} at the start"
+              + (f", {len(hold) - 1} change(s); command_potential() adds it:" if len(hold) > 1 else ""))
+        for sample, mv in hold[1:11]:
+            print(f"    sample {sample}: {said(mv)}")
     if r.events_dropped:
         print(f"  WARNING: {r.events_dropped} event(s) were never written (their queue was full): "
               f"events.tsv and the counts of settings changes may be short")
