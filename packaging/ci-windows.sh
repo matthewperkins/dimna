@@ -118,6 +118,7 @@ if [ "$#" -ge 1 ]; then
     cp LICENSE "$stage/licenses/dimna.LICENSE"
     cp vendor/liboni/LICENSE "$stage/licenses/liboni.LICENSE"
     cp vendor/stb/LICENSE "$stage/licenses/stb.LICENSE"
+    cp vendor/master8/LICENSE "$stage/licenses/master8.LICENSE"
     vk_licence=$(find zig-pkg -maxdepth 2 -name LICENSE -path '*vulkan*' | head -n 1)
     [ -n "$vk_licence" ] || fail "vulkan-zig's LICENSE was not found under zig-pkg/"
     cp "$vk_licence" "$stage/licenses/vulkan-zig.LICENSE"

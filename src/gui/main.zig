@@ -603,10 +603,34 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
             amp_poller = null;
         };
     }
+    // The Master-8 (master8_poll.zig): on a thread of its own from now until dimna ends,
+    // if the config has a [master8] table. On connecting it is sent read-backs only; a
+    // channel is set only at Apply in the patch display's Master-8 section.
+    // `DIMNA_TEST_MASTER8=fake` reads a fake one.
+    var stim_fake: ?dimna.master8_fake.FakeBox = if (init.environ_map.get("DIMNA_TEST_MASTER8")) |v| dimna.master8_fake.FakeBox.fromEnv(v) else null;
+    defer if (stim_fake) |*f| f.deinit();
+    var stim_poller: ?dimna.master8_poll.Poller = if (args.master8) |cfg| .init(cfg) else null;
+    defer if (stim_poller) |*p| p.stop();
+    var stim_snap: dimna.master8_poll.Snapshot = .{};
+    var stim_seen: u32 = 0;
+    // A script may press the section's Apply only with the fake box, or in a run started
+    // for the rig's check.
+    const stim_script_ok = stim_fake != null or std.mem.eql(u8, init.environ_map.get("DIMNA_RIG_CHECK_MASTER8_SET") orelse "", "1");
+    if (stim_poller) |*p| {
+        if (stim_fake) |*f| {
+            p.opener = f.opener();
+            log.info("the Master-8 is a fake one (DIMNA_TEST_MASTER8)", .{});
+        }
+        p.start() catch |e| {
+            log.err("the Master-8's reader could not be started: {t}; dimna runs without it", .{e});
+            stim_poller = null;
+        };
+    }
     var pl: Pipeline = .{
         .gpa = gpa,
         .io = io,
         .amp_events = if (amp_poller) |*p| &p.changes else null,
+        .stim_events = if (stim_poller) |*p| &p.changes else null,
         .source = source,
         .args = args,
         .env = env,
@@ -901,6 +925,19 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                 pt.takeAmpKeys(&input);
             }
         }
+        // The Master-8 as last read, for its section; the answer to a read or a set asked
+        // there; and Enter and Esc while a change of it is pending.
+        if (stim_poller) |*p| {
+            _ = p.read(&stim_snap, &stim_seen);
+            if (display.patch) |pt| {
+                pt.stim.config = args.master8;
+                pt.stim.gate = p;
+                pt.stim.script_ok = stim_script_ok;
+                pt.stim.setSnapshot(&stim_snap);
+                pt.stim.poll();
+                pt.stim.takeKeys(&input);
+            }
+        }
         if (display.patch) |pt| pt.clock_ms = @intCast(@divTrunc(nowNs(), std.time.ns_per_ms));
         // A protocol's value being typed takes every other key, as a note does.
         if (display.patch) |pt| pt.takeEntryKeys(&input);
@@ -971,7 +1008,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                         // Review of an earlier recording ends where a new one begins.
                         review.active = false;
                         alarms.seen.gaps = 0;
-                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null, amp_scales), &acq.events, nowNs())) alarms.recording_failed = true;
+                        if (!recording.roomToStart(disk.reserve) or !recording.start(gpa, io, ring, recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null, amp_scales, if (stim_poller != null) .{ .snap = stim_snap, .config = args.master8.? } else null), &acq.events, nowNs())) alarms.recording_failed = true;
                     } else if (!on) recording.requestStop();
                 },
                 .note_preset => |n| notes.stampPreset(n, note_stamp, recording.sessionPath()),
@@ -1219,7 +1256,7 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
                     const prev = prev_buf[0..resume_at.continues.path.len];
                     @memcpy(prev, resume_at.continues.path);
                     var text_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-                    var info = recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null, amp_scales);
+                    var info = recordInfo(layout, source, &display.set, &args.probes, if (amp_poller != null) &amp_snap else null, amp_scales, if (stim_poller != null) .{ .snap = stim_snap, .config = args.master8.? } else null);
                     info.continue_in = std.fs.path.dirname(prev) orelse prev;
                     info.continues = .{ .path = prev, .end_sample = resume_at.continues.end_sample, .last_wall_ns = resume_at.continues.last_wall_ns };
                     info.start_text = std.fmt.bufPrint(&text_buf, "after a read error ({t}); continues {s}", .{ reopen.read_error.?, prev }) catch "after a read error";
@@ -1438,8 +1475,11 @@ fn runDisplay(init: std.process.Init, env: *const Env, args: *const Args, config
 }
 
 /// What a recording of the source as it is now says about itself (meta.toml).
-fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes, amp: ?*const dimna.multiclamp_poll.Snapshot, scales: dimna.multiclamp_poll.Scales) dimna.record.Info {
+fn recordInfo(layout: *const dimna.types.Layout, source: dimna.source.Source, set: *const dimna.panels.Set, probes: *const dimna.probe.Probes, amp: ?*const dimna.multiclamp_poll.Snapshot, scales: dimna.multiclamp_poll.Scales, stim: ?dimna.master8_poll.ForRecord) dimna.record.Info {
     return .{
+        // The Master-8 as it was last read, with the config's port and wiring: with a
+        // [master8] table.
+        .master8 = stim,
         .multiclamp_scales = if (amp != null) scales else null,
         // The amplifier as it was last read (this turn): with a [multiclamp] table.
         .multiclamp = if (amp) |a| a.* else null,

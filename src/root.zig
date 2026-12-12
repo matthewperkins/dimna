@@ -51,6 +51,10 @@ pub const multiclamp = @import("multiclamp.zig");
 pub const multiclamp_fake = @import("multiclamp_fake.zig");
 pub const multiclamp_config = @import("multiclamp_config.zig");
 pub const multiclamp_poll = @import("multiclamp_poll.zig");
+pub const master8 = @import("master8.zig");
+pub const master8_fake = @import("master8_fake.zig");
+pub const master8_config = @import("master8_config.zig");
+pub const master8_poll = @import("master8_poll.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

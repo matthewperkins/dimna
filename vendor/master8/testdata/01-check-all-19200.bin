@@ -1,0 +1,22 @@
+A 1
+
+
+=>1 2 3 4 5 6 7 8 
+1                |
+2                |
+3                |
+4                |
+5           *    |
+6                |
+7                |
+8                |
+  - - - - - - - - 
+
+OF 1   ; D1 0001. -3; L1 FFFF. FF; I1 0020. -3; M1 1000.  0
+TR 2   ; D2 0008. -3; L2 0100. -4; I2 0050. -3; M2 0400.  0
+TG 3   ; D3 0008. -3; L3 FFFF. FF; I3 FFFF. FF; M3 FFFF. FF
+OF 4   ; D4 0001. -3; L4 FFFF. FF; I4 1666. -5; M4 FFFF. FF
+TG 5   ; D5 0200. -3; L5 FFFF. FF; I5 FFFF. FF; M5 FFFF. FF
+TG 6   ; D6 0200. -3; L6 FFFF. FF; I6 FFFF. FF; M6 FFFF. FF
+OF 7   ; D7 FFFF. FF; L7 FFFF. FF; I7 FFFF. FF; M7 FFFF. FF
+OF 8   ; D8 FFFF. FF; L8 FFFF. FF; I8 FFFF. FF; M8 FFFF. FF

@@ -151,6 +151,7 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = core.dimna });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(master8Tests(b, target, optimize)).step);
 
     if (!with_gui) {
         // Said plainly, rather than half-working.
@@ -283,6 +284,7 @@ pub fn build(b: *std.Build) void {
         b.path("LICENSE"),
         b.path("vendor/liboni/LICENSE"),
         b.path("vendor/stb/LICENSE"),
+        b.path("vendor/master8/LICENSE"),
         b.dependency("wayland", .{}).path("LICENSE"),
         vulkan_dep.path("LICENSE"),
     });
@@ -367,6 +369,11 @@ fn addCore(
         c_api.addIncludePath(shim.getDirectory());
     }
 
+    // The Master-8's protocol, read-back parser, simulator and serial port (MIT, vendored
+    // unmodified from master8, see vendor/master8/README.md). dimna sends through its own
+    // allowed list (src/master8.zig); nothing of the vendored device layer is used.
+    const master8 = master8Module(b, target, optimize);
+
     const dimna_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -375,11 +382,15 @@ fn addCore(
         .imports = &.{
             .{ .name = "c", .module = c_api.createModule() },
             .{ .name = "build_info", .module = build_info },
+            .{ .name = "master8", .module = master8 },
         },
     };
     // The normal build's module is also offered to packages that depend on this one.
     const dimna = if (system_dirs == null) b.addModule("dimna", dimna_options) else b.createModule(dimna_options);
     dimna.linkLibrary(liboni);
+    // The real box's whole paradigm, as it answered `H A E`: the fake Master-8 starts
+    // from it (src/master8_fake.zig), and the tests hold dimna's words against it.
+    dimna.addAnonymousImport("master8_fixture_all", .{ .root_source_file = b.path("vendor/master8/testdata/01-check-all-19200.bin") });
     // macOS: the power assertion that keeps the machine awake while acquiring
     // (src/os_darwin.zig, IOPMAssertionCreateWithName) and the strings it takes; and the
     // USB backend's IOKit calls (src/usb_darwin.zig calls src/usb_iokit.c).
@@ -399,6 +410,36 @@ fn addCore(
         }),
     });
     return .{ .dimna = dimna, .headless = headless };
+}
+
+/// vendor/master8 as a module: its library (root.zig) as master8 has it.
+fn master8Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("vendor/master8/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        // macOS has no stable syscall ABI: termios goes through libc there.
+        .link_libc = true,
+    });
+}
+
+/// vendor/master8's own tests, against the replies captured from the real box that it
+/// carries (vendor/master8/testdata), as master8's build runs them.
+fn master8Tests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const mod = master8Module(b, target, optimize);
+    if (target.result.os.tag == .windows) {
+        const win_lib: std.Build.Module.LinkSystemLibraryOptions = .{ .use_pkg_config = .no };
+        mod.linkSystemLibrary("setupapi", win_lib);
+        mod.linkSystemLibrary("advapi32", win_lib);
+    }
+    const fixtures = [_][2][]const u8{
+        .{ "fixture/check-all", "vendor/master8/testdata/01-check-all-19200.bin" },
+        .{ "fixture/check-ch1", "vendor/master8/testdata/02-check-ch1-19200.bin" },
+        .{ "fixture/check-conn", "vendor/master8/testdata/03-check-conn-19200.bin" },
+        .{ "fixture/check-modes", "vendor/master8/testdata/04-check-modes-19200.bin" },
+    };
+    for (fixtures) |f| mod.addAnonymousImport(f[0], .{ .root_source_file = b.path(f[1]) });
+    return b.addTest(.{ .name = "master8-test", .root_module = mod });
 }
 
 /// For Windows on x86_64: liboni's FT600 driver (vendor/liboni/drivers/ft600, the source
@@ -868,7 +909,7 @@ const build_info_sh =
 ;
 
 /// The licence files in a release, by the order addRelease is given them.
-const licence_names = [_][]const u8{ "dimna.LICENSE", "liboni.LICENSE", "stb.LICENSE", "zig-wayland.LICENSE", "vulkan-zig.LICENSE" };
+const licence_names = [_][]const u8{ "dimna.LICENSE", "liboni.LICENSE", "stb.LICENSE", "master8.LICENSE", "zig-wayland.LICENSE", "vulkan-zig.LICENSE" };
 
 const licences_readme =
     \\Licences of the code in these binaries
@@ -876,6 +917,7 @@ const licences_readme =
     \\dimna.LICENSE        dimna itself: the GNU General Public License, version 3
     \\liboni.LICENSE       liboni (MIT), vendor/liboni, built into both programs
     \\stb.LICENSE          stb_image and stb_image_write (public domain or MIT), in dimna
+    \\master8.LICENSE      master8 (MIT), vendor/master8, the Master-8's protocol, in both
     \\zig-wayland.LICENSE  zig-wayland (MIT), its Wayland bindings are in dimna
     \\vulkan-zig.LICENSE   vulkan-zig (MIT), its Vulkan bindings are in dimna
     \\

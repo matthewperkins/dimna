@@ -73,6 +73,7 @@ const testpulse = dimna.testpulse;
 const protocol = dimna.protocol;
 const mc = dimna.multiclamp;
 const mc_poll = dimna.multiclamp_poll;
+const m8_panel = @import("master8_panel.zig");
 const Colour = font.Colour;
 const log = std.log.scoped(.patch);
 
@@ -595,6 +596,9 @@ pub const Patch = struct {
     amp_message_buf: [300]u8 = undefined,
     amp_message_len: usize = 0,
     amp_message_bad: bool = false,
+    /// The Master-8 section, under the Amplifier (master8_panel.zig): main.zig gives it
+    /// the config's table, the poller and each snapshot.
+    stim: m8_panel.Panel = .{},
     /// The - and + of holding, gain, filter and command; the holding's value; Apply
     /// and discard. Zero where not drawn.
     amp_boxes: [4][2]Box = @splat(@splat(@splat(0))),
@@ -3819,6 +3823,7 @@ pub const Patch = struct {
                 ui.newline();
             }
             self.drawAmplifier(&ui, batch, x0, right, line_h);
+            self.drawStim(&ui, batch, x0, right, line_h, live);
             self.drawProtocol(&ui, batch, x0, right, line_h);
             self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
             return;
@@ -3897,6 +3902,7 @@ pub const Patch = struct {
             ui.newline();
         }
         self.drawAmplifier(&ui, batch, x0, right, line_h);
+        self.drawStim(&ui, batch, x0, right, line_h, live);
         self.drawProtocol(&ui, batch, x0, right, line_h);
         self.drawColumnNotes(&ui, batch, x0, right, line_h, notes);
     }
@@ -4203,6 +4209,20 @@ pub const Patch = struct {
                 break :blk mc.valueText(buf, &ps, .command_sensitivity, .screen);
             },
         };
+    }
+
+    /// The Master-8 section: as low in the column's order of giving way as the
+    /// Amplifier's, and its change pending never out of the window unseen.
+    fn drawStim(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32, live: bool) void {
+        self.stim.draw(ui, batch, x0, right, line_h, .{
+            .auto_open = self.autoShown(.amp),
+            .open_ok = self.autoShown(.amp_open),
+            .line_ok = self.autoShown(.amp_line),
+            .long_ok = self.autoShown(.long_warnings),
+            .frame_h = self.frame_h,
+            .live = live,
+            .running = self.protocolRunning(),
+        });
     }
 
     fn drawColumnNotes(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
@@ -9297,4 +9317,110 @@ test "pictures of segments families, the holding not the file's, and a refusal, 
     }
     try holdPng(dir, &face, &rig, "s4-recovery-sweeps", 1400, 870);
     try holdPng(dir, &face, &rig, "s4-recovery-sweeps", 1000, 700);
+}
+
+test "Master-8: folded to the wired channel; open, its rows; a change pending under the heading, sent by Apply only once drawn" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var m8: m8_panel.Rig = .{};
+    m8.init(m8_panel.rigConfig());
+    defer m8.deinit();
+    const p = &rig.patch;
+    p.stim = m8.panel;
+    var text = try rig.draw();
+    // Folded by itself or open: the heading, and channel 1 to ADC 2 in either.
+    try TestRig.expectSays(text, "Master-8");
+    try TestRig.expectSays(text, "TRIG");
+    try TestRig.expectSays(text, "ADC 2");
+    testing.allocator.free(text);
+    p.stim.fold = .open;
+    text = try rig.draw();
+    try TestRig.expectSays(text, "paradigm 1, read at 12:00:00");
+    try TestRig.expectSays(text, "links 5 -> 6");
+    try TestRig.expectHas(text, "read again");
+    testing.allocator.free(text);
+    // Channel 1's settings, and one step up of its duration.
+    try rig.press(&p.stim.row_boxes[0]);
+    try testing.expectEqual(@as(?u8, 1), p.stim.selected);
+    try rig.press(&p.stim.step_boxes[0][1]);
+    try testing.expectEqual(2 * std.time.ns_per_ms, p.stim.pending.?.ns);
+    m8.fake.written_len = 0;
+    // Folded, the pending line is still drawn, under the heading.
+    p.stim.fold = .closed;
+    text = try rig.draw();
+    try TestRig.expectSays(text, "ch1 duration: was 1 ms, will be 2 ms");
+    testing.allocator.free(text);
+    // Drawn whole in the window: Apply sends it and reads it back. (Out of the window it
+    // is not sent: master8_panel.zig's tests.)
+    try testing.expect(p.stim.visible != null);
+    try rig.press(&p.stim.apply_box);
+    try testing.expectEqualStrings("H1EHXED12E3EH1E", m8.fake.writtenText());
+    text = try rig.draw();
+    defer testing.allocator.free(text);
+    try TestRig.expectSays(text, "set: ch1 duration 1 ms -> 2 ms");
+}
+
+// Pictures of the Master-8's section as the window draws it, with a real font: written
+// when DIMNA_PATCH_HOLD_PNG names a folder.
+test "pictures of the Master-8's section, written as PNGs when DIMNA_PATCH_HOLD_PNG names a folder" {
+    const dir = std.mem.span(std.c.getenv("DIMNA_PATCH_HOLD_PNG") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var face = try font.Font.init(gpa, "sans-serif", 14);
+    defer face.deinit(gpa);
+    try face.addBig("sans-serif", 35);
+    try face.addMid("sans-serif", 22);
+    face.addMono("monospace") catch {};
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    testing.allocator.free(rig.vertices);
+    rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    rig.rest_pa = -52.3;
+    const p = &rig.patch;
+    p.stage = .whole_cell;
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    while (!p.amp.answering()) amp.step(p);
+    var m8: m8_panel.Rig = .{};
+    m8.init(m8_panel.rigConfig());
+    defer m8.deinit();
+    p.stim = m8.panel;
+    rig.feed(1.2);
+    amp.step(p);
+    try holdPng(dir, &face, &rig, "m8-a-auto", 1400, 870);
+    try holdPng(dir, &face, &rig, "m8-a-auto", 1000, 700);
+    p.stim.fold = .open;
+    try holdPng(dir, &face, &rig, "m8-b-open", 1400, 870);
+    try holdPng(dir, &face, &rig, "m8-b-open", 1000, 700);
+    p.stim.selected = 1;
+    p.stim.step(1, .duration, 1);
+    try holdPng(dir, &face, &rig, "m8-c-pending", 1400, 870);
+    try holdPng(dir, &face, &rig, "m8-c-pending", 1000, 700);
+    try holdPng(dir, &face, &rig, "m8-c-pending", 930, 561);
+    p.stim.fold = .closed;
+    try holdPng(dir, &face, &rig, "m8-d-pending-folded", 1000, 700);
+    p.stim.fold = .open;
+    p.stim.visible = p.stim.pending;
+    p.stim.apply();
+    try holdPng(dir, &face, &rig, "m8-e-set", 1400, 870);
+    // A family playing: channel 1 is wired, so it is not changed.
+    p.runProtocol();
+    rig.takeProtocol();
+    rig.feed(1.0);
+    amp.step(p);
+    // (Drawn once first: the section learns from the draw that a protocol runs.)
+    try holdPng(dir, &face, &rig, "m8-f-running", 1000, 700);
+    p.stim.selected = 1;
+    p.stim.step(1, .duration, 1);
+    try holdPng(dir, &face, &rig, "m8-f-running-refused", 1400, 870);
+    try holdPng(dir, &face, &rig, "m8-f-running-refused", 1000, 700);
+    // Not answering.
+    p.stim.snap.link = .lost;
+    p.stim.snap.lost_at = "12:03:10".*;
+    p.stim.message_len = 0;
+    try holdPng(dir, &face, &rig, "m8-g-lost", 1000, 700);
 }

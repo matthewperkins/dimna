@@ -69,6 +69,9 @@ pub const Args = struct {
     /// The config's `[multiclamp]` table: the amplifier is read. Null: there is none (or
     /// it has a mistake, which was warned of).
     multiclamp: ?dimna.multiclamp_config.Config = null,
+    /// The config's `[master8]` table: the Master-8 is read, and set at a press in the
+    /// window. Null: there is none (or it has a mistake).
+    master8: ?dimna.master8_config.Config = null,
     present: gpu_mod.PresentMode = present_default,
     /// Fixed margin before the refresh at which to draw; negative = adapt.
     margin_ms: f64 = -1,
@@ -285,7 +288,7 @@ pub const top_keys = [_]report_mod.Key{
 };
 
 /// The tables the config can have, as they are written.
-pub const table_names = [_][]const u8{ "panel", "board", "ttl", "probe", "notes", dimna.ced_config.table, dimna.ced_config.channel_table, dimna.ced_config.pulse_table, dimna.multiclamp_config.table };
+pub const table_names = [_][]const u8{ "panel", "board", "ttl", "probe", "notes", dimna.ced_config.table, dimna.ced_config.channel_table, dimna.ced_config.pulse_table, dimna.multiclamp_config.table, dimna.master8_config.table };
 
 const ttl_keys = blk: {
     var keys: [8]report_mod.Key = undefined;
@@ -449,6 +452,8 @@ pub fn parseArgs(args: []const [:0]const u8, doc: dimna.toml.Document) !Args {
             amp.primary_len = 0;
         }
     }
+    // The Master-8's table: there, the box is read; a mistake in it, and it is not.
+    a.master8 = dimna.master8_config.readLenient(doc, &report_mod.report);
     var probe_diag: dimna.probe.Diagnostics = .{};
     a.probes = dimna.probe.read(doc, &probe_diag) catch blk: {
         report_mod.report.warn("{s}" ++ report_mod.then ++ "The [[probe]] tables are not used at all: a recording will not say which channels belong together", .{probe_diag.message()});
@@ -888,7 +893,7 @@ test "what is wrong in the config is said with its line, key and value, and what
         // A table that there is no such thing as: once, with the one that may be meant.
         .{
             .text = "[[panels]]\nsource = \"A1\"\nrect = [0, 0, 1, 1]",
-            .says = "line 2: there is no table 'panels' (the table above this line) (did you mean 'panel'?); it can be: 'panel', 'board', 'ttl', 'probe', 'notes', 'ced1401', 'ced1401.channel', 'ced1401.test_pulse', 'multiclamp'. Everything in it is ignored: none of it is in force",
+            .says = "line 2: there is no table 'panels' (the table above this line) (did you mean 'panel'?); it can be: 'panel', 'board', 'ttl', 'probe', 'notes', 'ced1401', 'ced1401.channel', 'ced1401.test_pulse', 'multiclamp', 'master8'. Everything in it is ignored: none of it is in force",
         },
         // The tables nothing else reads key by key.
         .{ .text = "[ttl]\nline9 = \"x\"", .says = "line 2: [ttl] has no key 'line9' (it is given \"x\") (did you mean 'line1'?); it can be: 'line1', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7', 'line8'" ++ ignored },
