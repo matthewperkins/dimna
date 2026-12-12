@@ -707,3 +707,189 @@ test "the holding in a recording: meta.toml has it as the recording began, event
     try testing.expectEqualStrings("0", nums.next().?);
     try testing.expectEqualStrings("[]", nums.next().?);
 }
+
+test "a segments family in a recording, shuffled, from the amplifier's holding: meta.toml has the run and its segments, events.tsv a line a sweep, and the reader gives each sweep's place in the family and each segment's level, which the command and the holding together show" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const protocol = @import("protocol.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var diag: ced_config.Diagnostics = .{};
+    const config = try ced_config.read(try toml.parse(arena_state.allocator(),
+        \\[ced1401]
+        \\sample_rate = 20000
+        \\buffer_s = 1
+        \\poll_ms = 5
+        \\dac_limit_mv = 500
+        \\[[ced1401.channel]]
+        \\input = 0
+        \\name = "Im1"
+        \\units = "pA"
+        \\per_volt = 2000
+        \\[[ced1401.channel]]
+        \\input = 1
+        \\name = "Vcmd1"
+        \\units = "mV"
+        \\per_volt = 20
+        \\[ced1401.test_pulse]
+        \\amplitude_mv = 5
+        \\period_ms = 20
+        \\command_mv_per_v = 20
+        \\current = "Im1"
+        \\command = "Vcmd1"
+    , null), &diag);
+    var src: CedSource = .{ .gpa = gpa, .io = io, .config = config, .backend = .fake, .test_pulse_on = true, .interactive = true };
+    try src.open();
+    defer src.close();
+    const layout = src.layout();
+    const nch = layout.numChannels();
+    const bs = src.settings().block_samples;
+
+    var amp = FakeAmp.fromEnv("fake:hold=-70").?;
+    var poller: poll.Poller = .init(.{});
+    poller.opener = amp.opener();
+    poller.pace_ns = std.time.ns_per_ms / 2;
+    poller.round_gap_ns = 5 * std.time.ns_per_ms;
+    try poller.start();
+    defer poller.stop();
+    const at_start = try waitFor(&poller, struct {
+        fn f(s: *const poll.Snapshot) bool {
+            return s.answering();
+        }
+    }.f);
+
+    var tmp_buf: [200]u8 = undefined;
+    var root_buf: [300]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "{s}/dimna-segments-test-{d}", .{ os.tempDir(&tmp_buf), os.getpid() });
+    Io.Dir.cwd().deleteTree(io, root) catch {};
+    defer Io.Dir.cwd().deleteTree(io, root) catch {};
+    var ring = try BlockRing.init(gpa, 1024, nch, bs);
+    defer ring.deinit(gpa);
+    var health: types.Health = .{};
+    var acq: Acquisition = .{ .io = io, .source = .{ .ced = &src }, .ring = &ring, .health = &health, .scratch = try .init(gpa, nch, bs), .keep_awake = false };
+    defer acq.scratch.deinit(gpa);
+    acq.extra_events = &poller.changes;
+    var rec = try record.Recorder.create(gpa, io, &ring, root, .{
+        .layout = layout,
+        .board_kind = src.boardKind(),
+        .ced1401 = src.recordInfo(),
+        .multiclamp = at_start,
+    });
+    rec.events_in = &acq.events;
+    try rec.start();
+    var path_buf: [400]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}", .{rec.path});
+    try acq.start();
+
+    const text =
+        \\name = "shuffled pair"
+        \\kind = "segments"
+        \\holding_mv = -70
+        \\interval_ms = 350
+        \\order = "shuffled"
+        \\seed = 5
+        \\[[segment]]
+        \\name = "baseline"
+        \\level_mv = "hold"
+        \\duration_ms = 20
+        \\[[segment]]
+        \\name = "pre"
+        \\level_mv = -80
+        \\duration_ms = [10, 40, 20]
+        \\[[segment]]
+        \\name = "test"
+        \\level_mv = [-75, -65, -62]
+        \\duration_ms = 100
+        \\[[segment]]
+        \\name = "return"
+        \\level_mv = "hold"
+        \\duration_ms = 30
+    ;
+    var msg: protocol.Message = .{};
+    var req: protocol.Request = .{ .p = try protocol.parse(arena_state.allocator(), text, "pair", &msg) };
+    const file = "/somewhere/pair.toml";
+    @memcpy(req.path_buf[0..file.len], file);
+    req.path_len = file.len;
+    req.holding_mv = at_start.state.holding().?;
+    req.chooseSeed(0);
+    var plan = try protocol.Plan.init(gpa, &req.p, src.sampleRate(), req.holding_mv.?, req.seed);
+    defer plan.deinit();
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try acq.submit(.{ .protocol = .{ .run = req } });
+    try io.sleep(.fromMilliseconds(2000), .awake);
+    acq.join();
+    try testing.expectEqual(@as(?anyerror, null), acq.failure);
+    const sum = rec.finish();
+    try testing.expectEqual(@as(?anyerror, null), sum.failure);
+    try testing.expectEqual(0, amp.not_questions);
+
+    const meta_text = try readFile(path, "meta.toml");
+    defer gpa.free(meta_text);
+    for ([_][]const u8{ "kind = \"segments\"\n", "amplifier_holding_mv = -70.01\n", "holding_as_file = \"yes\"\n", "seed = 5\n", "[[ced1401.protocol_run.segment]]\nname = \"pre\"\nlevel_mv = -80\nduration_ms = [10, 40, 20]\n" }) |want| {
+        if (std.mem.indexOf(u8, meta_text, want) == null) {
+            const ev = try readFile(path, "events.tsv");
+            defer gpa.free(ev);
+            std.debug.print("meta.toml lacks:\n{s}\nevents.tsv:\n{s}\n", .{ want, ev });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // The reference reader: each sweep's place in the family, its levels and durations,
+    // and the command with the holding, in the middle of each segment, at those levels.
+    Io.Dir.cwd().access(io, "tools/dimna_read.py", .{}) catch return;
+    const script =
+        \\import sys
+        \\import numpy as np
+        \\sys.path.insert(0, "tools")
+        \\from dimna_read import Recording
+        \\r = Recording(sys.argv[1])
+        \\run = r.protocol_runs()[0]
+        \\s = r.segment_sweeps(0)
+        \\v = r.command_potential()
+        \\n = r.sample_numbers()
+        \\worst = 0.0
+        \\for k in range(len(s["first_samples"])):
+        \\    at = s["first_samples"][k]
+        \\    for i, (lv, ms) in enumerate(zip(s["levels_mv"][k], s["durations_ms"][k])):
+        \\        m = int(round(ms * r.sample_rate / 1000))
+        \\        a, b = at + m // 4, at + 3 * m // 4
+        \\        worst = max(worst, abs(float(np.mean(v[(n >= a) & (n < b)])) - lv))
+        \\        at += m
+        \\print([int(x) for x in s["family_sweep"]], [[float(y) for y in x] for x in s["levels_mv"]], [[float(y) for y in x] for x in s["durations_ms"]], run["family_sweeps_played"], len(run["segment"]), f"{worst:.2f}", r.verify()[0])
+    ;
+    const res = std.process.run(gpa, io, .{ .argv = &.{ "python3", "-I", "-c", script, path } }) catch return;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (std.mem.indexOf(u8, res.stderr, "No module named") != null) return;
+    if (!res.term.success()) {
+        std.debug.print("dimna_read.py:\n{s}\n{s}\n", .{ res.stdout, res.stderr });
+        return error.TestUnexpectedResult;
+    }
+    // What the plan played, in the reader's words.
+    var want_buf: [1200]u8 = undefined;
+    var w: Io.Writer = .fixed(&want_buf);
+    // "hold" is the amplifier's holding as read: -70 mV set is -70.01 mV.
+    const levels = [3][]const u8{ "[-70.01, -80.0, -75.0, -70.01]", "[-70.01, -80.0, -65.0, -70.01]", "[-70.01, -80.0, -62.0, -70.01]" };
+    const durations = [3][]const u8{ "[20.0, 10.0, 100.0, 30.0]", "[20.0, 40.0, 100.0, 30.0]", "[20.0, 20.0, 100.0, 30.0]" };
+    try w.writeAll("[");
+    for (plan.family, 0..) |j, k| try w.print("{s}{d}", .{ if (k > 0) ", " else "", j + 1 });
+    try w.writeAll("] [");
+    for (plan.family, 0..) |j, k| try w.print("{s}{s}", .{ if (k > 0) ", " else "", levels[j] });
+    try w.writeAll("] [");
+    for (plan.family, 0..) |j, k| try w.print("{s}{s}", .{ if (k > 0) ", " else "", durations[j] });
+    try w.writeAll("] [");
+    for (plan.family, 0..) |j, k| try w.print("{s}{d}", .{ if (k > 0) ", " else "", j + 1 });
+    try w.writeAll("] 4 ");
+    // The levels as the cell saw them: within a tenth of a mV.
+    if (!std.mem.startsWith(u8, res.stdout, w.buffered())) {
+        std.debug.print("reader: {s}\nwanted first: {s}\n", .{ res.stdout, w.buffered() });
+        return error.TestUnexpectedResult;
+    }
+    var rest = std.mem.tokenizeAny(u8, res.stdout[w.buffered().len..], " \n");
+    const worst = try std.fmt.parseFloat(f64, rest.next().?);
+    testing.expect(worst < 0.1) catch |e| {
+        std.debug.print("reader: {s}\n", .{res.stdout});
+        return e;
+    };
+    try testing.expectEqualStrings("[]", rest.next().?);
+}

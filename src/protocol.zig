@@ -964,6 +964,15 @@ pub fn summary(buf: []u8, p: *const Protocol) []const u8 {
     return w.buffered();
 }
 
+/// The amplifier's holding is the file's when they are this close: the 700B sets its
+/// holding in steps of about 0.033 mV, so -70 mV set reads back as -70.010 mV, say.
+pub const same_holding_mv = 0.05;
+
+/// The amplifier's holding `amp_mv` is the `holding_mv` the file is written for.
+pub fn holdingIsFiles(p: *const Protocol, amp_mv: f64) bool {
+    return @abs(amp_mv - p.holding_mv) < same_holding_mv;
+}
+
 /// A segment's level or duration as a file writes it, with no spaces (for a line of
 /// events.tsv): `-40`, `-110+10/sweep`, `[2,5,10]`, `log(2,1000)`. A list too long for
 /// the line is `list(40)`: the sweeps' own lines have every value.

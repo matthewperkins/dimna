@@ -218,6 +218,8 @@ class Recording:
         the channels' units. Only sweeps that were played to their end and are whole
         in the recording are returned (a run that was stopped leaves its last one out)."""
         r = self.protocol_runs()[run]
+        if r.get("kind") == "segments":
+            raise ValueError("protocol run %d is of kind \"segments\": segment_sweeps() gives its sweeps" % run)
         n = r["pre_samples"] + r["step_samples"] + r["post_samples"]
         numbers = self.sample_numbers()
         out, levels, firsts = [], [], []
@@ -233,6 +235,78 @@ class Recording:
             firsts.append(first)
         sweeps = np.stack(out) if out else np.empty((0, n, self.num_channels), dtype=np.int16)
         return sweeps, np.asarray(levels, dtype=np.float64), np.asarray(firsts, dtype=np.int64)
+
+    def protocol_sweep_lines(self, run_id):
+        """The `sweep` lines of events.tsv of the protocol run numbered `run_id` (its
+        `run` key), in the order played, each a dict of its words: "sweep" (from 1, the
+        order played), "family_sweep" (from 1: which of the family it is; a "segments"
+        run only), "levels_mv" and "durations_ms" (numpy arrays, one value a segment:
+        the potential at the cell and the time as played), "sweep_sample" (its first
+        sample); a "steps" run's have "level_mv" and "step_sample" instead. From
+        events.tsv, so a recording that was not closed has them too."""
+        out = []
+        for sample, kind, text in self.events:
+            if kind != "protocol" or not text.startswith("sweep "):
+                continue
+            words = event_words(text)
+            if words.get("run") != str(run_id):
+                continue
+            d = {"sample": sample}
+            for key, v in words.items():
+                if key in ("levels_mv", "durations_ms"):
+                    d[key] = np.asarray([float(x) for x in v.split(",")], dtype=np.float64)
+                elif key in ("level_mv", "dac_mv"):
+                    d[key] = float(v)
+                else:
+                    try:
+                        d[key] = int(v)
+                    except ValueError:
+                        d[key] = v
+            out.append(d)
+        return out
+
+    def segment_sweeps(self, run=0):
+        """The sweeps of a "segments" protocol run `run` (an index into protocol_runs()),
+        those played to their end and whole in the recording, as a dict of arrays, one
+        row a sweep in the order played:
+          "sweeps": int16 [sweep, sample, channel], each sweep_samples long from its first
+              sample (the longest sweep's length: a shorter one goes on at the holding);
+              multiply by bit_volts for the channels' units;
+          "family_sweep": which of the family each is (from 1), shuffled or not;
+          "levels_mv", "durations_ms": [sweep, segment], the potential at the cell and the
+              time of each segment as played (events.tsv's sweep lines);
+          "first_samples": each sweep's first sample.
+        Sort by family_sweep for the family in its own order."""
+        r = self.protocol_runs()[run]
+        if r.get("kind") != "segments":
+            raise ValueError("protocol run %d is of kind \"%s\": protocol_sweeps() gives its sweeps" % (run, r.get("kind")))
+        n = r["sweep_samples"]
+        lines = {d["sweep"]: d for d in self.protocol_sweep_lines(r["run"])}
+        numbers = self.sample_numbers()
+        out, fam, levels, durations, firsts = [], [], [], [], []
+        for k in range(r["sweeps_begun"]):
+            first = r["start_sample"] + k * r["interval_samples"]
+            if "end_sample" in r and first + n > r["end_sample"]:
+                continue
+            row = int(np.searchsorted(numbers, first))
+            if row + n > numbers.size or numbers[row] != first or numbers[row + n - 1] != first + n - 1:
+                continue
+            line = lines.get(k + 1)
+            if line is None:
+                continue
+            out.append(np.asarray(self.samples[row:row + n]))
+            fam.append(line["family_sweep"])
+            levels.append(line["levels_mv"])
+            durations.append(line["durations_ms"])
+            firsts.append(first)
+        segs = len(r.get("segment", []))
+        return {
+            "sweeps": np.stack(out) if out else np.empty((0, n, self.num_channels), dtype=np.int16),
+            "family_sweep": np.asarray(fam, dtype=np.int64),
+            "levels_mv": np.stack(levels) if levels else np.empty((0, segs)),
+            "durations_ms": np.stack(durations) if durations else np.empty((0, segs)),
+            "first_samples": np.asarray(firsts, dtype=np.int64),
+        }
 
     def ttl_line(self, line):
         """(sample, level) at each change of TTL input `line` (1..8)."""
@@ -292,6 +366,34 @@ def ch_headstage(r):
     """The headstage of every channel ("" for AUX and ADC)."""
     hs = r.meta["channels"].get("headstage", [])
     return list(hs) + [""] * (r.num_channels - len(hs))
+
+
+def event_words(text):
+    """The key=value words of an events.tsv line's text as a dict (a value in quotes may
+    hold spaces; the quotes are taken off). The first word, which has no =, is left out."""
+    out = {}
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i] == " ":
+            i += 1
+        start = i
+        while i < n and text[i] not in " =":
+            i += 1
+        key = text[start:i]
+        if i >= n or text[i] != "=":
+            continue
+        i += 1
+        if i < n and text[i] == '"':
+            close = text.find('"', i + 1)
+            close = n if close < 0 else close
+            out[key] = text[i + 1:close]
+            i = close + 1
+        else:
+            j = i
+            while i < n and text[i] != " ":
+                i += 1
+            out[key] = text[j:i]
+    return out
 
 
 def read_events(path):

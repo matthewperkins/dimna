@@ -1163,7 +1163,7 @@ pub const CedSource = struct {
             _ = self.proto_events.push(e);
         }
         self.protocolEvent(at, "protocol", "as_played run={d} sweeps={d} family_sweeps={d} amplifier_holding_mv={d} holding_as_file={s} seed={d} sweep_samples={d} interval_samples={d} command_mv_per_v={d} dac_limit_mv={d} test_pulse_was={s}{s}", .{
-            id,                                plan.n,   p.count, plan.holding_mv, if (plan.holding_mv == p.holding_mv) "yes" else "no", plan.seed, t.sweep(), t.interval, r.command_mv_per_v, r.dac_limit_mv,
+            id,                                plan.n,   p.count, protocol.roundTo(plan.holding_mv, 3), if (protocol.holdingIsFiles(p, plan.holding_mv)) "yes" else "no", plan.seed, t.sweep(), t.interval, r.command_mv_per_v, r.dac_limit_mv,
             if (pulse_was_on) "on" else "off", gap_text,
         });
     }

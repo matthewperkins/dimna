@@ -965,7 +965,7 @@ pub const ProtocolRuns = struct {
 
     pub const max = 64;
     const Text = struct {
-        buf: [240]u8 = undefined,
+        buf: [400]u8 = undefined,
         len: usize = 0,
         fn set(self: *Text, text: []const u8) void {
             self.len = @min(text.len, self.buf.len);
@@ -986,6 +986,11 @@ pub const ProtocolRuns = struct {
         end: Text = .{},
         end_sample: i64 = 0,
         sweeps_begun: u32 = 0,
+        /// A `segments` run's `segment` lines, and the family's sweep (from 1) of each
+        /// sweep begun, in the order played.
+        segments: [protocol.max_segments]Text = undefined,
+        n_segments: usize = 0,
+        order: [protocol.max_sweeps]u16 = undefined,
     };
 
     pub fn note(self: *ProtocolRuns, sample: i64, kind: []const u8, text: []const u8) void {
@@ -1011,7 +1016,14 @@ pub const ProtocolRuns = struct {
             run.file.set(text);
         } else if (std.mem.eql(u8, word, "file_values")) {
             run.file_values.set(text);
+        } else if (std.mem.eql(u8, word, "segment")) {
+            if (run.n_segments < run.segments.len) {
+                run.segments[run.n_segments] = .{};
+                run.segments[run.n_segments].set(text);
+                run.n_segments += 1;
+            }
         } else if (std.mem.eql(u8, word, "sweep")) {
+            if (run.sweeps_begun < run.order.len) run.order[run.sweeps_begun] = if (protocol.value(text, "family_sweep")) |v| std.fmt.parseInt(u16, v, 10) catch 0 else 0;
             run.sweeps_begun += 1;
         } else if (std.mem.eql(u8, word, "completed") or std.mem.eql(u8, word, "stopped")) {
             run.end.set(text);
@@ -1033,6 +1045,10 @@ pub const ProtocolRuns = struct {
             \\
         , .{self.total});
         for (self.runs[0..self.n]) |*run| {
+            if (std.mem.eql(u8, protocol.value(run.start.get(), "kind") orelse "", "segments")) {
+                try writeSegmentsRun(w, run);
+                continue;
+            }
             try w.print("[[ced1401.protocol_run]]\nstart_sample = {d}\n", .{run.start_sample});
             for ([_][]const u8{ "run", "name", "kind", "first_mv", "step_mv", "count", "repeats", "pre_ms", "step_ms", "post_ms", "interval_ms" }) |key| try writeValue(w, run.start.get(), key);
             for ([_][]const u8{ "sweeps", "pre_samples", "step_samples", "post_samples", "interval_samples", "command_mv_per_v", "dac_limit_mv", "test_pulse_was", "gap_samples" }) |key| try writeValue(w, run.played.get(), key);
@@ -1062,12 +1078,86 @@ pub const ProtocolRuns = struct {
         }
     }
 
+    /// A `segments` run: what its file says, how it was played (from which holding, in
+    /// which order), and a `segment` table for each segment as the file writes it. Each
+    /// sweep's levels and durations as played are in its line of events.tsv.
+    fn writeSegmentsRun(w: *Io.Writer, run: *const Run) !void {
+        try w.print("[[ced1401.protocol_run]]\nstart_sample = {d}\n", .{run.start_sample});
+        for ([_][]const u8{ "run", "name", "kind", "holding_mv", "repeats", "interval_ms", "order" }) |key| try writeValue(w, run.start.get(), key);
+        for ([_][]const u8{ "sweeps", "family_sweeps", "amplifier_holding_mv", "holding_as_file", "seed", "sweep_samples", "interval_samples", "command_mv_per_v", "dac_limit_mv", "test_pulse_was", "gap_samples" }) |key| try writeValue(w, run.played.get(), key);
+        try writeValue(w, run.file.get(), "sha256");
+        const path_at = std.mem.indexOf(u8, run.file.get(), " path=") orelse run.file.len;
+        try writeValue(w, run.file.get()[0..path_at], "edited");
+        if (std.mem.indexOf(u8, run.file.get(), " path=")) |at| {
+            try w.writeAll("file = ");
+            try tomlStr(w, run.file.get()[at + 6 ..]);
+            try w.writeAll("\n");
+        }
+        try w.print("sweeps_begun = {d}\n", .{run.sweeps_begun});
+        try w.writeAll("# The family's sweep (from 1) of each sweep begun, in the order played.\nfamily_sweeps_played = [");
+        for (run.order[0..@min(run.sweeps_begun, run.order.len)], 0..) |j, i| try w.print("{s}{d}", .{ if (i > 0) ", " else "", j });
+        try w.writeAll("]\nended = ");
+        if (run.end.len > 0) {
+            const end = run.end.get();
+            const cut = std.mem.indexOf(u8, end, " about_sample=") orelse end.len;
+            const about = if (protocol.value(end, "about_sample")) |v| std.fmt.parseInt(i64, v, 10) catch run.end_sample else run.end_sample;
+            try tomlStr(w, end[0..cut]);
+            try w.print("\nend_sample = {d}\n", .{about});
+        } else try w.writeAll("\"not in this recording\"\n");
+        for (run.segments[0..run.n_segments]) |*seg| {
+            const t = seg.get();
+            try w.writeAll("[[ced1401.protocol_run.segment]]\n");
+            try writeValue(w, t, "name");
+            try writeSpec(w, protocol.value(t, "level_mv") orelse "", "level_mv", "level_step_mv");
+            try writeSpec(w, protocol.value(t, "duration_ms") orelse "", "duration_ms", "duration_step_ms");
+        }
+    }
+
+    /// A segment's value as the `segment` line has it (`protocol.writeValues`), as TOML:
+    /// `-110+10/sweep` is a value and its step, `log(2,1000)` a spacing in { }, a list a
+    /// list; `hold`, and a list too long for the line (`list(40)`), a text.
+    fn writeSpec(w: *Io.Writer, v: []const u8, key: []const u8, step_key: []const u8) !void {
+        if (v.len == 0) return;
+        if (std.mem.startsWith(u8, v, "log(") and std.mem.endsWith(u8, v, ")")) {
+            const inner = v[4 .. v.len - 1];
+            const comma = std.mem.indexOfScalar(u8, inner, ',') orelse return;
+            try w.print("{s} = {{ log_from = {s}, log_to = {s} }}\n", .{ key, inner[0..comma], inner[comma + 1 ..] });
+            return;
+        }
+        if (v[0] == '[') {
+            try w.print("{s} = [", .{key});
+            var it = std.mem.splitScalar(u8, v[1 .. v.len - 1], ',');
+            var first = true;
+            while (it.next()) |x| : (first = false) try w.print("{s}{s}", .{ if (first) "" else ", ", x });
+            try w.writeAll("]\n");
+            return;
+        }
+        if (std.fmt.parseFloat(f64, v)) |_| {
+            try w.print("{s} = {s}\n", .{ key, v });
+            return;
+        } else |_| {}
+        if (std.mem.endsWith(u8, v, "/sweep")) {
+            // The step's sign begins it: the last + or - that is not the first character.
+            var at: usize = v.len - "/sweep".len;
+            while (at > 1) {
+                at -= 1;
+                if ((v[at] == '+' or v[at] == '-') and v[at - 1] != 'e') break;
+            }
+            const step = v[at .. v.len - "/sweep".len];
+            try w.print("{s} = {s}\n{s} = {s}\n", .{ key, v[0..at], step_key, if (step[0] == '+') step[1..] else step });
+            return;
+        }
+        try w.print("{s} = ", .{key});
+        try tomlStr(w, v);
+        try w.writeAll("\n");
+    }
+
     /// `key = value` for the word `key=value` of an event's text: a number as it is
     /// written there, anything else as a string. Nothing if the text has no such word.
     fn writeValue(w: *Io.Writer, text: []const u8, key: []const u8) !void {
         const v = protocol.value(text, key) orelse return;
         try w.print("{s} = ", .{key});
-        const text_key = for ([_][]const u8{ "name", "kind", "sha256", "test_pulse_was", "edited" }) |k| {
+        const text_key = for ([_][]const u8{ "name", "kind", "sha256", "test_pulse_was", "edited", "order", "holding_as_file" }) |k| {
             if (std.mem.eql(u8, k, key)) break true;
         } else false;
         if (!text_key and std.fmt.parseFloat(f64, v) != error.InvalidCharacter) try w.writeAll(v) else try tomlStr(w, v);
@@ -1308,5 +1398,79 @@ test "the protocols run in a recording, from their events.tsv lines, as tables o
             std.debug.print("not in:\n{s}\nis:\n{s}\n", .{ text, want });
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+test "a segments run in a recording: the file's values, how it was played, the order of its sweeps, and each segment as a table of its own" {
+    const runs = try std.testing.allocator.create(ProtocolRuns);
+    defer std.testing.allocator.destroy(runs);
+    runs.* = .{};
+    var buf: [6000]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    runs.note(1000, "protocol", "start run=4 name=\"T-type: recovery\" kind=segments holding_mv=-100 sweeps=3 repeats=1 interval_ms=3000 order=shuffled segments=4");
+    runs.note(1000, "protocol", "segment run=4 segment=1 name=\"baseline\" level_mv=hold duration_ms=50");
+    runs.note(1000, "protocol", "segment run=4 segment=2 name=\"pre\" level_mv=-110+10/sweep duration_ms=1000-100/sweep");
+    runs.note(1000, "protocol", "segment run=4 segment=3 name=\"gap\" level_mv=-100 duration_ms=log(2,1000)");
+    runs.note(1000, "protocol", "segment run=4 segment=4 name=\"\" level_mv=[-40,-45.5,-50] duration_ms=list(40)");
+    runs.note(1000, "protocol", "as_played run=4 sweeps=3 family_sweeps=3 amplifier_holding_mv=-90 holding_as_file=no seed=7 sweep_samples=33000 interval_samples=60000 command_mv_per_v=20 dac_limit_mv=5000 test_pulse_was=off");
+    runs.note(1000, "protocol", "file run=4 sha256=ab12 edited=no path=/data/protocols/ca-t-recovery.toml");
+    for ([_]u16{ 3, 1, 2 }, 0..) |j, k| {
+        var line: [200]u8 = undefined;
+        runs.note(@intCast(1000 + k * 60_000), "protocol", try std.fmt.bufPrint(&line, "sweep run=4 sweep={d} of=3 family_sweep={d} levels_mv=-90,-110,-100,-40 durations_ms=50,1000,2,100 sweep_sample={d}", .{ k + 1, j, 1000 + k * 60_000 }));
+    }
+    runs.note(200_000, "protocol", "completed run=4 sweeps=3");
+    try runs.write(&w);
+    const text = w.buffered();
+    const want =
+        \\[[ced1401.protocol_run]]
+        \\start_sample = 1000
+        \\run = 4
+        \\name = "T-type: recovery"
+        \\kind = "segments"
+        \\holding_mv = -100
+        \\repeats = 1
+        \\interval_ms = 3000
+        \\order = "shuffled"
+        \\sweeps = 3
+        \\family_sweeps = 3
+        \\amplifier_holding_mv = -90
+        \\holding_as_file = "no"
+        \\seed = 7
+        \\sweep_samples = 33000
+        \\interval_samples = 60000
+        \\command_mv_per_v = 20
+        \\dac_limit_mv = 5000
+        \\test_pulse_was = "off"
+        \\sha256 = "ab12"
+        \\edited = "no"
+        \\file = "/data/protocols/ca-t-recovery.toml"
+        \\sweeps_begun = 3
+        \\# The family's sweep (from 1) of each sweep begun, in the order played.
+        \\family_sweeps_played = [3, 1, 2]
+        \\ended = "completed run=4 sweeps=3"
+        \\end_sample = 200000
+        \\[[ced1401.protocol_run.segment]]
+        \\name = "baseline"
+        \\level_mv = "hold"
+        \\duration_ms = 50
+        \\[[ced1401.protocol_run.segment]]
+        \\name = "pre"
+        \\level_mv = -110
+        \\level_step_mv = 10
+        \\duration_ms = 1000
+        \\duration_step_ms = -100
+        \\[[ced1401.protocol_run.segment]]
+        \\name = "gap"
+        \\level_mv = -100
+        \\duration_ms = { log_from = 2, log_to = 1000 }
+        \\[[ced1401.protocol_run.segment]]
+        \\name = ""
+        \\level_mv = [-40, -45.5, -50]
+        \\duration_ms = "list(40)"
+        \\
+    ;
+    if (std.mem.indexOf(u8, text, want) == null) {
+        std.debug.print("not in:\n{s}\nwanted:\n{s}\n", .{ text, want });
+        return error.TestUnexpectedResult;
     }
 }
