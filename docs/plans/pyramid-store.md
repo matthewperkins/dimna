@@ -10,7 +10,7 @@ filter millions of samples. The store keeps, for every history column, the (min,
 every bucket of 64 samples and of coarser levels (x4 each), so any stretch is drawn from a
 few buckets per pixel column. The sister program has one in Rust; its header describes the
 same idea (read-only reference, do not copy code structure blindly):
-`/home/matthew/kalila/crates/engine/src/pyramid.rs`.
+`crates/engine/src/pyramid.rs` in kalila (github.com/matthewperkins/kalila).
 
 "History row", "history column", "slot": see the top of `src/feed.zig`. A history row is
 `width` int16: the `nch` channels as acquired, then every panel's slot (filtered,
