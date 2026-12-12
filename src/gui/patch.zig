@@ -548,6 +548,14 @@ pub const Patch = struct {
     amp_script_stopped: bool = false,
     /// The value stepped or typed to, not yet sent. One at a time.
     amp_pending: ?mc.Setting = null,
+    /// The pending value as the last frame drew its "was, will be" line, inside the
+    /// window; null: no such line was drawn. Enter sends only the value drawn so
+    /// (`ampApply`): a change is never sent that was not on the screen.
+    amp_pending_drawn: ?mc.Setting = null,
+    /// A value was stepped, typed or pending here since the last Run: an Amplifier
+    /// section left to fold itself keeps what can be set, and the pending line, before
+    /// the rest of the column (`amp_kept`).
+    amp_in_use: bool = false,
     amp_typing: bool = false,
     amp_typed_buf: [8]u8 = undefined,
     amp_typed_len: usize = 0,
@@ -729,18 +737,37 @@ pub const Patch = struct {
         self.amp_message_len = 0;
         const now = self.ampCurrent(which);
         self.amp_pending = if (now != null and std.meta.eql(now.?, what)) null else what;
+        // Not on the screen until the next frame draws it.
+        self.amp_pending_drawn = null;
+        if (self.amp_pending != null) self.amp_in_use = true;
     }
 
     pub fn ampDiscard(self: *Patch) void {
         self.amp_pending = null;
+        self.amp_pending_drawn = null;
         self.amp_typing = false;
         self.amp_message_len = 0;
     }
 
-    /// Apply: the pending value is sent to the amplifier and read back, and the section
-    /// says what came of it. This is the one place a setting of the amplifier is asked
-    /// to be changed: a press on Apply, or Enter while a value is pending.
+    /// Apply, as pressed or by Enter: the pending value is sent only if the last frame
+    /// drew its "was, will be" line in the window (`amp_pending_drawn`), so that what
+    /// will change has been seen before it does. Otherwise nothing is sent, the value
+    /// stays pending, and the section says so.
     pub fn ampApply(self: *Patch) void {
+        const want = self.amp_pending orelse return;
+        const seen = if (self.amp_pending_drawn) |d| std.meta.eql(d, want) else false;
+        if (!seen) {
+            log.warn("Apply: the pending change of the amplifier was not on the screen, so it was not sent", .{});
+            self.ampSay(true, "not sent: the change was not on the screen. Look at it, then Apply", .{});
+            return;
+        }
+        self.ampSend();
+    }
+
+    /// The pending value sent to the amplifier and read back, and the section says what
+    /// came of it. This is the one place a setting of the amplifier is asked to be
+    /// changed: Apply (`ampApply`), or a script's step (`ampScript`).
+    fn ampSend(self: *Patch) void {
         const want = self.amp_pending orelse return;
         const which = ampFieldOf(want);
         if (self.ampSetRefusal(which)) |why| {
@@ -757,6 +784,7 @@ pub const Patch = struct {
         const gate = self.amp_gate.?;
         const answer = gate.ask(.{ .set = want }, 1500);
         self.amp_pending = null;
+        self.amp_pending_drawn = null;
         self.amp_typing = false;
         self.ampSay(!answer.ok, "{s}{s}", .{ if (answer.ok) "set: " else "", answer.text() });
         // As the amplifier reads now, at once.
@@ -777,7 +805,7 @@ pub const Patch = struct {
             return self.ampSay(true, "a script may not set a real amplifier: nothing was sent", .{});
         }
         self.ampPend(what);
-        if (self.amp_pending != null) self.ampApply();
+        if (self.amp_pending != null) self.ampSend();
         log.info("script: amplifier: {s}", .{self.amp_message_buf[0..self.amp_message_len]});
         // A step refused, failed or read back otherwise: the script sets nothing more,
         // so that nothing is sent after something unexpected.
@@ -793,6 +821,8 @@ pub const Patch = struct {
         self.amp_typing = true;
         self.amp_typed_len = 0;
         self.amp_pending = null;
+        self.amp_pending_drawn = null;
+        self.amp_in_use = true;
     }
 
     /// Enter and Esc while a value of the amplifier is pending or typed, and the digits
@@ -1354,6 +1384,8 @@ pub const Patch = struct {
             req.chooseSeed(@as(u64, @bitCast(self.clock_ms)) *% 0x9e37_79b9_7f4a_7c15 +% self.chosen);
         }
         self.hold_mismatch = null;
+        // The protocol's section has the room again (`ampKept`).
+        self.amp_in_use = false;
         self.family_from_mv = req.holding_mv orelse 0;
         self.family_seed = req.seed;
         self.proto_message = .{};
@@ -3629,6 +3661,8 @@ pub const Patch = struct {
             .y = y0 + 12,
             .width = right,
         };
+        // What this frame draws of a pending value (`drawPendingLine`).
+        if (live) self.amp_pending_drawn = null;
         // The stop button is drawn later, over this: a press on it is its own.
         if (live and self.stopPressed()) {
             ui.clicked = false;
@@ -3783,18 +3817,21 @@ pub const Patch = struct {
             ui.x = ui.left;
             return;
         }
+        // Left to fold itself while in use (`ampKept`), it gives way as one opened by
+        // hand does, last of all, and what cannot be set gives way first.
+        const kept = self.amp_fold == .auto and self.ampKept();
         self.amp_shown = can_open and switch (self.amp_fold) {
-            .auto => self.autoShown(.amp),
+            .auto => self.autoShown(if (kept) .amp_open else .amp),
             .open => self.autoShown(.amp_open),
             .closed => false,
         };
-        const no_room = can_open and self.amp_fold == .open and !self.amp_shown;
+        const no_room = can_open and self.amp_fold != .closed and (self.amp_fold == .open or kept) and !self.amp_shown;
         self.amp_heading_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} Amplifier")) + 18, line_h + 8 };
         if (ui.heading("Amplifier", self.amp_shown) and can_open) self.amp_fold = if (self.amp_shown) .closed else .open;
         ui.indent = self.amp_heading_box[2] + 6;
         // Open in a window too low for all of it: what can be set here only, and the
         // summary (which those rows show) gives its line to saying so.
-        const compact = self.amp_shown and !self.autoShown(.amp_details);
+        const compact = self.amp_shown and !self.autoShown(if (kept) .amp else .amp_details);
         if (compact and a.link == .answering) ui.text("the rest folded: no room", theme.text_dim) else ui.text(a.statusLine(&text, .screen), switch (a.link) {
             .off, .absent => theme.text_dim,
             .lost => theme.text_warn,
@@ -3802,8 +3839,12 @@ pub const Patch = struct {
         });
         ui.newline();
         ui.indent = 0;
+        // Folded (by hand, or for want of room) with a value pending or being typed: it
+        // is said here, in a line of its own, with Apply. A pending change is always on
+        // the screen before it can be sent.
+        if (!self.amp_shown) self.drawPendingFolded(ui, line_h);
         // The config against the amplifier: said whether the section is open or not.
-        if (no_room) {
+        if (no_room and self.amp_pending == null and !self.amp_typing) {
             ui.text("no room for its settings in a window this low", theme.text_dim);
             ui.newline();
         }
@@ -3900,22 +3941,7 @@ pub const Patch = struct {
             if (ui.button("-", false)) by = -1;
             const typing = st.which == .holding and self.amp_typing;
             if (st.which == .holding) self.amp_value_box = .{ ui.x, ui.y, value_w, line_h + 8 };
-            var shown: []const u8 = val(&v[0], s, st.field);
-            if (pending) |p| {
-                var ps = s.*;
-                switch (p) {
-                    .holding_mv => |mv| shown = std.fmt.bufPrint(&v[0], "{d} mV", .{mv}) catch "",
-                    .primary_gain => |g| shown = std.fmt.bufPrint(&v[0], "{d}", .{g}) catch "",
-                    .primary_filter_hz => |hz| {
-                        ps.codes[@backingInt(mc.Field.primary_filter)] = mc.filterIndex(hz) orelse 0;
-                        shown = mc.valueText(&v[0], &ps, .primary_filter, .screen);
-                    },
-                    .command_index => |c| {
-                        ps.codes[@backingInt(mc.Field.command_sensitivity)] = c;
-                        shown = mc.valueText(&v[0], &ps, .command_sensitivity, .screen);
-                    },
-                }
-            }
+            const shown: []const u8 = if (pending) |p| pendingText(&v[0], s, p) else val(&v[0], s, st.field);
             if (typing) {
                 ui.fill(ui.x, ui.y, value_w, line_h + 8, theme.button_on);
                 ui.value_colour = theme.text_bright;
@@ -3950,20 +3976,10 @@ pub const Patch = struct {
             };
             ui.x = ui.left;
             ui.y += line_h + 10;
-            if (pending != null) {
+            if (pending) |p| {
                 ui.x = ui.left + label_w;
                 const line = std.fmt.bufPrint(&text, "was {s}, will be {s}", .{ val(&v[1], s, st.field), shown }) catch "";
-                ui.x = ui.textAt(ui.x, ui.y + 4, line, theme.text_warn) + 12;
-                ui.indent = label_w;
-                ui.fit(ui.buttonWidth("Apply   Enter"));
-                self.amp_apply_box = .{ ui.x, ui.y, ui.buttonWidth("Apply   Enter"), line_h + 8 };
-                if (ui.button("Apply   Enter", true)) self.ampApply();
-                ui.fit(ui.buttonWidth("discard   Esc"));
-                self.amp_discard_box = .{ ui.x, ui.y, ui.buttonWidth("discard   Esc"), line_h + 8 };
-                if (ui.button("discard   Esc", false)) self.ampDiscard();
-                ui.indent = 0;
-                ui.x = ui.left;
-                ui.y += line_h + 10;
+                self.drawPendingLine(ui, line_h, p, line, label_w);
             }
         }
         // In a low window, what cannot be set here gives way before the section folds.
@@ -3998,6 +4014,77 @@ pub const Patch = struct {
         dim.put("", std.fmt.bufPrint(&text, "s/n {s}{s}firmware {s}", .{ a.ident.serialNumber(), dot, a.ident.firmwareVersion() }) catch "");
         ui.indent = 0;
         ui.y += 4;
+    }
+
+    /// The Amplifier section, left to fold itself, keeps what can be set before the rest
+    /// of the column gives way: while a value is pending or typed, and once one was
+    /// stepped, typed or set here, until the next Run.
+    fn ampKept(self: *const Patch) bool {
+        return self.amp_pending != null or self.amp_typing or self.amp_in_use;
+    }
+
+    /// The pending value's line, `line` from `ui.x`, with Apply and discard after it
+    /// (a row on from `indent` where they do not fit). Noted as drawn
+    /// (`amp_pending_drawn`) when the line is inside the window: Enter sends only then.
+    fn drawPendingLine(self: *Patch, ui: *ui_mod.Ui, line_h: f32, p: mc.Setting, line: []const u8, indent: f32) void {
+        if (ui.y + line_h + 8 <= self.frame_h) self.amp_pending_drawn = p;
+        ui.x = ui.textAt(ui.x, ui.y + 4, line, theme.text_warn) + 12;
+        ui.indent = indent;
+        ui.fit(ui.buttonWidth("Apply   Enter"));
+        self.amp_apply_box = .{ ui.x, ui.y, ui.buttonWidth("Apply   Enter"), line_h + 8 };
+        if (ui.button("Apply   Enter", true)) self.ampApply();
+        ui.fit(ui.buttonWidth("discard   Esc"));
+        self.amp_discard_box = .{ ui.x, ui.y, ui.buttonWidth("discard   Esc"), line_h + 8 };
+        if (ui.button("discard   Esc", false)) self.ampDiscard();
+        ui.indent = 0;
+        ui.x = ui.left;
+        ui.y += line_h + 10;
+    }
+
+    /// With the section folded: the value pending ("holding: was 0 mV, will be -7 mV",
+    /// Apply, discard), or the one being typed, in a line under the heading.
+    fn drawPendingFolded(self: *Patch, ui: *ui_mod.Ui, line_h: f32) void {
+        const s = &self.amp.state;
+        if (self.amp.link != .answering or s.mode != .vc) return;
+        var text: [200]u8 = undefined;
+        if (self.amp_typing) {
+            ui.text(std.fmt.bufPrint(&text, "holding: {s}_ mV typed   Enter: pending   Esc: let go", .{self.amp_typed_buf[0..self.amp_typed_len]}) catch "", theme.text_warn);
+            ui.newline();
+            return;
+        }
+        const p = self.amp_pending orelse return;
+        var was_buf: [64]u8 = undefined;
+        var will_buf: [64]u8 = undefined;
+        const field = ampMcField(ampFieldOf(p));
+        const line = std.fmt.bufPrint(&text, "{t}: was {s}, will be {s}", .{ ampFieldOf(p), mc.valueText(&was_buf, s, field, .screen), pendingText(&will_buf, s, p) }) catch "";
+        ui.x = ui.left;
+        self.drawPendingLine(ui, line_h, p, line, 0);
+    }
+
+    fn ampMcField(which: AmpField) mc.Field {
+        return switch (which) {
+            .holding => .holding,
+            .gain => .primary_gain,
+            .filter => .primary_filter,
+            .command => .command_sensitivity,
+        };
+    }
+
+    /// A pending value as the section writes it ("-7 mV", "2", "1 kHz", "100 mV/V").
+    fn pendingText(buf: *[64]u8, s: *const mc.State, p: mc.Setting) []const u8 {
+        var ps = s.*;
+        return switch (p) {
+            .holding_mv => |mv| std.fmt.bufPrint(buf, "{d} mV", .{mv}) catch "",
+            .primary_gain => |g| std.fmt.bufPrint(buf, "{d}", .{g}) catch "",
+            .primary_filter_hz => |hz| blk: {
+                ps.codes[@backingInt(mc.Field.primary_filter)] = mc.filterIndex(hz) orelse 0;
+                break :blk mc.valueText(buf, &ps, .primary_filter, .screen);
+            },
+            .command_index => |c| blk: {
+                ps.codes[@backingInt(mc.Field.command_sensitivity)] = c;
+                break :blk mc.valueText(buf, &ps, .command_sensitivity, .screen);
+            },
+        };
     }
 
     fn drawColumnNotes(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
@@ -4189,7 +4276,8 @@ const View = struct {
     fn y(self: View, value: f64) f32 {
         const mid = (self.top + self.bottom) / 2;
         const at = mid - @as(f32, @floatCast((value - self.centre) / self.half)) * (self.bottom - self.top) / 2;
-        return std.math.clamp(at, self.top, self.bottom);
+        // (A panel with no height, in a window lower than its margins: at its top.)
+        return std.math.clamp(at, self.top, @max(self.top, self.bottom));
     }
 
     /// `values` as points `dx` pixels apart, the first at `x_first`, joined by straight
@@ -7618,9 +7706,12 @@ test "the Amplifier section sets: a step is pending as 'was, will be', Apply or 
     testing.allocator.free(text);
     ampKey(p, .enter);
     try testing.expectEqualStrings("<I1A-1792>", amp.fake.setCommand(1));
-    // The gain, by Enter.
+    // The gain, by Enter, once a frame has drawn what it will be.
     amp.step(p);
     try z.rig.press(&p.amp_boxes[1][1]);
+    ampKey(p, .enter);
+    try testing.expectEqual(2, amp.fake.sets);
+    try z.frame();
     ampKey(p, .enter);
     try testing.expectEqualStrings("<O1G1>", amp.fake.setCommand(2));
     // The command sensitivity while the pulse plays: refused, nothing pending or sent.
@@ -7904,6 +7995,123 @@ test "the Amplifier section opened with a change pending: whole at 1400 x 870; a
         }
     }
     try testing.expectEqual(0, amp.fake.not_questions);
+}
+
+/// A press at the middle of `box` in a frame of `w` by `h`, then one more frame of it.
+fn pressAt(rig: *TestRig, which: *const Box, w: u32, h: u32) !void {
+    testing.allocator.free(try rig.drawAt(w, h));
+    const box = which.*;
+    var in: Input = .{};
+    in.clicks = 1;
+    rig.patch.input(&in, box[0] + box[2] / 2, box[1] + box[3] / 2);
+    testing.allocator.free(try rig.drawAt(w, h));
+}
+
+test "a pending change of the amplifier is on the screen before it can be sent: the section left to fold itself, folded or open, at 1400 x 1100 with the values open and in lower windows; Enter sends nothing that was not drawn" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    const sizes = [_][2]u32{ .{ 1400, 1100 }, .{ 1400, 1000 }, .{ 1400, 900 }, .{ 1400, 870 }, .{ 1400, 800 }, .{ 1200, 760 }, .{ 1000, 700 } };
+    var sets: usize = 0;
+    for ([_]Screen{ .sealing, .steps }) |screen| {
+        for ([_]Fold{ .auto, .closed, .open }) |fold| {
+            for ([_]Fold{ .open, .auto }) |values| {
+                for (sizes) |size| {
+                    p.setView(screen);
+                    p.ampDiscard();
+                    p.amp_in_use = false;
+                    p.amp_fold = fold;
+                    p.values_fold = values;
+                    p.cell_fold = .auto;
+                    const w = size[0];
+                    const h = size[1];
+                    const bottom: f32 = @floatFromInt(h);
+                    testing.allocator.free(try z.rig.drawAt(w, h));
+                    // Typed where the holding's value is drawn: a click on it, -7, Enter.
+                    if (p.amp_shown and p.amp_value_box[2] > 0 and p.amp_value_box[1] + p.amp_value_box[3] <= bottom) {
+                        try pressAt(&z.rig, &p.amp_value_box, w, h);
+                        try testing.expect(p.amp_typing);
+                        var in: Input = .{};
+                        @memcpy(in.text[0..2], "-7");
+                        in.text_len = 2;
+                        in.keys[0] = .{ .named = .enter };
+                        in.num_keys = 1;
+                        p.takeAmpKeys(&in);
+                        try testing.expectEqual(mc.Setting{ .holding_mv = -7 }, p.amp_pending.?);
+                        // Enter before a frame has drawn it: nothing is sent.
+                        ampKey(p, .enter);
+                        try testing.expectEqual(sets, amp.fake.sets);
+                        try testing.expect(p.amp_pending != null);
+                        const text = try z.rig.drawAt(w, h);
+                        defer testing.allocator.free(text);
+                        testing.expect(p.amp_pending_drawn != null) catch |e| {
+                            std.debug.print("typed, {t}, amp {t}, values {t}, {d} x {d}: the pending line was not drawn\n", .{ screen, fold, values, w, h });
+                            return e;
+                        };
+                        try TestRig.expectSays(text, "will be -7 mV");
+                        try testing.expect(p.amp_apply_box[2] > 0 and p.amp_apply_box[1] + p.amp_apply_box[3] <= bottom);
+                        ampKey(p, .enter);
+                        sets += 1;
+                        try testing.expectEqual(sets, amp.fake.sets);
+                        // (The imitated amplifier keeps the first 64 sets' commands.)
+                        if (sets <= 64) try testing.expectEqualStrings("<I1A-196>", amp.fake.setCommand(sets - 1));
+                        // After the set the section is still there, with what came of it.
+                        const after = try z.rig.drawAt(w, h);
+                        defer testing.allocator.free(after);
+                        try TestRig.expectSays(after, "set: holding 0 mV -> -7 mV");
+                        if (fold == .auto) try testing.expect(p.amp_shown);
+                        amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(0));
+                        amp.step(p);
+                        p.ampDiscard();
+                        p.amp_in_use = false;
+                    }
+                    // Pending without a press in the section, as a segments protocol's
+                    // holding is offered: drawn in the next frame, folded or not.
+                    p.ampPend(.{ .holding_mv = -70 });
+                    ampKey(p, .enter);
+                    try testing.expectEqual(sets, amp.fake.sets);
+                    const text = try z.rig.drawAt(w, h);
+                    defer testing.allocator.free(text);
+                    testing.expect(p.amp_pending_drawn != null) catch |e| {
+                        std.debug.print("offered, {t}, amp {t}, values {t}, {d} x {d}: the pending line was not drawn\n", .{ screen, fold, values, w, h });
+                        return e;
+                    };
+                    try TestRig.expectSays(text, "will be -70 mV");
+                    try testing.expect(p.amp_apply_box[2] > 0 and p.amp_apply_box[1] + p.amp_apply_box[3] <= bottom);
+                    // Nothing of the column under the window's edge (but for values
+                    // opened by hand, which never give way: in a low window they run
+                    // under it, pending or not).
+                    if (values == .auto) testing.expect(p.column_end <= bottom) catch |e| {
+                        std.debug.print("{t}, amp {t}, values {t}, {d} x {d}: column ends at {d}, level {d}, shown {}\n{s}\n", .{ screen, fold, values, w, h, p.column_end, p.auto_level, p.amp_shown, text });
+                        return e;
+                    };
+                    try pressAt(&z.rig, &p.amp_apply_box, w, h);
+                    sets += 1;
+                    try testing.expectEqual(sets, amp.fake.sets);
+                    try testing.expectEqualStrings("set: holding 0 mV -> -70 mV", p.amp_message_buf[0..p.amp_message_len]);
+                    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(0));
+                    amp.step(p);
+                }
+            }
+        }
+    }
+    // A window too low for even the folded line: never drawn, and Enter sends nothing.
+    p.ampDiscard();
+    p.amp_fold = .auto;
+    p.setView(.sealing);
+    p.ampPend(.{ .holding_mv = -20 });
+    for (0..3) |_| {
+        testing.allocator.free(try z.rig.drawAt(1000, 160));
+        try testing.expect(p.amp_pending_drawn == null);
+        ampKey(p, .enter);
+    }
+    try testing.expectEqual(sets, amp.fake.sets);
+    try testing.expectEqual(mc.Setting{ .holding_mv = -20 }, p.amp_pending.?);
+    try testing.expectEqual(sets, amp.fake.not_questions);
 }
 
 test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is under the window's edge, answering, warned of, in current clamp or silent, folded, open or left to itself; its settings give way first and its line stays" {
@@ -8540,6 +8748,64 @@ test "pictures of the holding current and potential, and the family's levels, wr
     try holdPng(dir, &face, &rig, "i-amplifier-silent", 1400, 870);
 }
 
+// Pictures of what the rig's check of 2026-12-12 found and how it now is, with a real
+// font: written when DIMNA_PATCH_HOLD_PNG names a folder.
+test "pictures of the rig's findings, written as PNGs when DIMNA_PATCH_HOLD_PNG names a folder: a pending holding at 1400 x 1100 with the values open" {
+    const dir = std.mem.span(std.c.getenv("DIMNA_PATCH_HOLD_PNG") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var face = try font.Font.init(gpa, "sans-serif", 14);
+    defer face.deinit(gpa);
+    try face.addBig("sans-serif", 35);
+    try face.addMid("sans-serif", 22);
+    face.addMono("monospace") catch {};
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    testing.allocator.free(rig.vertices);
+    rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    const p = &rig.patch;
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    while (!p.amp.answering()) amp.step(p);
+    p.setOn(false);
+    _ = rig.take();
+    rig.feed(1.2);
+    amp.step(p);
+    // As on the rig: the values open, the Amplifier section left to fold itself; the
+    // holding typed, -7 and Enter: pending, and drawn.
+    p.values_fold = .open;
+    try holdPng(dir, &face, &rig, "p1-before-typing", 1400, 1100);
+    p.ampStartTyping();
+    {
+        var in: Input = .{};
+        @memcpy(in.text[0..2], "-7");
+        in.text_len = 2;
+        p.takeAmpKeys(&in);
+    }
+    try holdPng(dir, &face, &rig, "p2-typing", 1400, 1100);
+    ampKey(p, .enter);
+    // Lower windows first (what the last frame drew is what Enter may send).
+    try holdPng(dir, &face, &rig, "p3-pending-minus7", 1400, 860);
+    try holdPng(dir, &face, &rig, "p3-pending-minus7", 1000, 700);
+    try holdPng(dir, &face, &rig, "p3-pending-minus7", 1400, 1100);
+    try testing.expect(p.amp_pending_drawn != null);
+    ampKey(p, .enter);
+    try testing.expectEqual(1, amp.fake.sets);
+    amp.step(p);
+    rig.feed(1.0);
+    amp.step(p);
+    try holdPng(dir, &face, &rig, "p4-after-set", 1400, 1100);
+    // Folded by hand: the pending line under the heading.
+    p.amp_fold = .closed;
+    p.ampPend(.{ .holding_mv = -70 });
+    try holdPng(dir, &face, &rig, "p5-folded-by-hand-pending", 1400, 1100);
+    try holdPng(dir, &face, &rig, "p5-folded-by-hand-pending", 1000, 700);
+    p.ampDiscard();
+    p.amp_fold = .auto;
+}
+
 /// Segments protocols for the window's tests, on the tests' rig with a limit of 2500 mV
 /// at 20 mV/V (50 mV either way of the holding; 800 ms that play). An I-V after a prepulse, shuffled; and
 /// a recovery family, whose levels never change: no I-V.
@@ -8623,6 +8889,16 @@ test "a segments protocol in the window: refused while the amplifier's holding i
     try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "is written for a holding of -70 mV, and the amplifier holds -60 mV") != null);
     try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "Run again to play it from -60 mV") != null);
     try testing.expectEqual(mc.Setting{ .holding_mv = -70 }, p.amp_pending.?);
+    // What Apply would set is on the screen, with the section left to fold itself and
+    // the values open, in a tall window and a low one, before Apply can send it.
+    p.values_fold = .open;
+    for ([_][2]u32{ .{ 1400, 1100 }, .{ 1000, 700 } }) |size| {
+        const t = try rig.drawAt(size[0], size[1]);
+        defer testing.allocator.free(t);
+        try TestRig.expectSays(t, "was -60 mV, will be -70 mV");
+        try testing.expectEqual(mc.Setting{ .holding_mv = -70 }, p.amp_pending_drawn.?);
+    }
+    p.values_fold = .auto;
     // Run again, nothing changed: played from -60 mV, the levels as written.
     p.runProtocol();
     rig.takeProtocol();

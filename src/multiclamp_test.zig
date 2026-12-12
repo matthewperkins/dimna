@@ -325,15 +325,18 @@ test "one way to a set of the amplifier: a press in the Amplifier section; none 
     try testing.expectEqual(1, Count.of("mc.setSetting(amp, ch, what)", "multiclamp_poll.zig"));
     // `serve` runs only for an `ask`: when no thread runs, and on the thread when asked.
     try testing.expectEqual(2, Count.of("self.serve(", "multiclamp_poll.zig"));
-    // The `ask` with a set is in `ampApply`, which a press calls: Apply, Enter while a
-    // value is pending, and a script's step (only with the imitated amplifier, or in a
-    // run for the rig's check).
+    // The `ask` with a set is in `ampSend`, which `ampApply` calls (a press: Apply, or
+    // Enter while a value is pending, and only once its line was drawn) and a script's
+    // step (only with the imitated amplifier, or in a run for the rig's check).
     const patch = scanned_files[10][1];
-    const apply_at = std.mem.indexOf(u8, patch, "pub fn ampApply(self: *Patch) void {").?;
-    const next_fn = std.mem.indexOfPos(u8, patch, apply_at + 10, "\n    pub fn ").?;
+    const send_at = std.mem.indexOf(u8, patch, "fn ampSend(self: *Patch) void {").?;
+    const next_fn = std.mem.indexOfPos(u8, patch, send_at + 10, "\n    pub fn ").?;
     const ask_at = std.mem.indexOf(u8, patch, "ask(.{ .set").?;
-    try testing.expect(ask_at > apply_at and ask_at < next_fn);
-    try testing.expectEqual(3, Count.of("ampApply()", "gui/patch.zig"));
+    try testing.expect(ask_at > send_at and ask_at < next_fn);
+    try testing.expectEqual(2, Count.of("ampSend()", "gui/patch.zig"));
+    try testing.expectEqual(1, Count.of("self.ampSend();\n    }\n\n    /// The pending value sent", "gui/patch.zig"));
+    try testing.expectEqual(1, Count.of("if (self.amp_pending != null) self.ampSend();", "gui/patch.zig"));
+    try testing.expectEqual(2, Count.of("ampApply()", "gui/patch.zig"));
     try testing.expectEqual(1, Count.of("if (ui.button(\"Apply   Enter\", true)) self.ampApply();", "gui/patch.zig"));
     try testing.expect(std.mem.indexOf(u8, patch, "if (!self.amp_script_ok) {") != null);
     // Nothing else reaches it: not dimna-headless (which has no set at all), not the
