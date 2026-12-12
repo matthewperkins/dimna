@@ -150,6 +150,18 @@ all the same. In current clamp the band shows the primary output's mean in its o
 units, not as a holding current, and the holding current the amplifier injects; in I=0,
 "none in I=0".
 
+**The band against the amplifier's meter.** On the rig (2026-12-12, model cell, gain
+1, 2000 pA/V) the band read 2.0 to 3.3 pA more negative than the amplifier's own meter
+of the current, at every holding from -55 to +10 mV: an offset that stays, since the
+two agree on the slope (520 against 525 MΩ). About 1.8 pA of it is the 1401's: its ADC
+reads -0.92 mV with the input driven by nothing, and -0.92 mV at 2000 pA/V is -1.8 pA
+(at a gain of 20 it would be a tenth of that). The rest is an offset at or after the
+amplifier's output stage: the current at gain 1 and at gains 20 to 50 differs by
+2.3 pA, about -1.15 mV at the output. dimna takes nothing off: the band is the mean of
+the samples as recorded, so it agrees with the recording to 0.1 pA, and a change of
+the holding current is right while its absolute value carries these offsets. There is
+no "zero" for it yet.
+
 **Whether the holding is applied.** The amplifier cannot be asked whether its holding
 is switched on: Commander's "off" sends 0, and that reads as a holding of 0 mV. As a
 backstop, in voltage clamp with nothing playing, the amplifier's meter of the potential
