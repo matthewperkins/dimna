@@ -9065,6 +9065,52 @@ test "pictures of the rig's findings, written as PNGs when DIMNA_PATCH_HOLD_PNG 
     try holdPng(dir, &face, &rig, "p5-folded-by-hand-pending", 1000, 700);
     p.ampDiscard();
     p.amp_fold = .auto;
+    p.values_fold = .auto;
+    // The band with the pulse on, the means spreading by about a last digit: four
+    // frames a few seconds apart show the same figure; the Cell says the same.
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 5 };
+    rig.rest_pa = -0.75;
+    p.setOn(true);
+    _ = rig.take();
+    rig.feed(3.0);
+    for (0..4) |k| {
+        for (0..6) |_| {
+            rig.feed(0.5);
+            testing.allocator.free(try rig.draw());
+        }
+        var name: [32]u8 = undefined;
+        try holdPng(dir, &face, &rig, try std.fmt.bufPrint(&name, "b{d}-band-pulse-on", .{k + 1}), 1400, 870);
+    }
+    // The folded Amplifier line in the small window, kept whole by its parts.
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    amp.step(p);
+    amp.step(p);
+    p.amp_fold = .closed;
+    try holdPng(dir, &face, &rig, "w1-folded-line-small", 1000, 700);
+    p.amp_fold = .auto;
+    p.amp_in_use = false;
+    // Current clamp: the command's caption.
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    amp.step(p);
+    p.setOn(false);
+    _ = rig.take();
+    rig.feed(1.0);
+    try holdPng(dir, &face, &rig, "c1-current-clamp-caption", 1400, 870);
+    amp.fake.setInt("<M1C?>", 0);
+    amp.step(p);
+    amp.step(p);
+    // The sweeps' current axis, at round values, for a family on a large current.
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    rig.rest_pa = 1450;
+    rig.feed(1.0);
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..13) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try holdPng(dir, &face, &rig, "x1-sweeps-axis-round", 1400, 870);
 }
 
 /// Segments protocols for the window's tests, on the tests' rig with a limit of 2500 mV
