@@ -19,6 +19,7 @@ test {
     _ = @import("notes.zig");
     _ = @import("pacing.zig");
     _ = @import("patch.zig");
+    _ = @import("master8_panel.zig");
     _ = @import("timezoom.zig");
     _ = @import("view_history.zig");
     _ = @import("present_log.zig");

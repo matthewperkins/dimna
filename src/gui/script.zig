@@ -25,6 +25,12 @@
 //!                                   Amplifier section (the imitated amplifier only, or
 //!                                   with DIMNA_RIG_CHECK_MULTICLAMP_SET=1 for the rig's
 //!                                   check); after one that does not go as asked, none
+//!   m8=1:duration:2ms, m8=1:mode:trig, m8=apply, m8=read
+//!                                   a change of the Master-8 made pending as its section's
+//!                                   buttons make it (CH:FIELD:VALUE, FIELD one of mode,
+//!                                   duration, delay, interval, pulses), Apply (a later
+//!                                   step: the fake box only, or with
+//!                                   DIMNA_RIG_CHECK_MASTER8_SET=1), and "read again"
 //!   protocol=run, protocol=stop     its Protocol section's Run and Stop
 //!   protocol=next                   the next protocol file of the folder
 //!   protocol=revert                 the chosen protocol's values as its file has them
@@ -131,6 +137,11 @@ pub fn runScript(script: []const u8, pos: *usize, elapsed_s: f64, in: *Input, di
                     null;
                 if (setting) |st| pt.ampScript(st) else std.log.scoped(.script).err("script: '{s}' is not a setting of the amplifier that can be set", .{what});
             }
+        } else if (std.mem.startsWith(u8, what, "m8=")) {
+            // The Master-8 section: m8=1:duration:2ms (pending, as its buttons make it),
+            // m8=apply (Apply, in a later frame; the fake box only, or with
+            // DIMNA_RIG_CHECK_MASTER8_SET=1 for the rig's check), m8=read (read again).
+            if (display.patch) |pt| pt.stim.script(what[3..]);
         } else if (std.mem.eql(u8, what, "protocol=run")) {
             if (display.patch) |pt| pt.runProtocol();
         } else if (std.mem.eql(u8, what, "protocol=stop")) {
