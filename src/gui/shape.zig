@@ -1089,7 +1089,7 @@ test "dump: the vertices and atlas of strings in every language, for comparing b
 /// The quads of `batch` composited over `rgb` (`w` x `h`, 3 bytes a pixel) as the windows'
 /// renderers draw them: each quad's atlas texels, nearest, one to one; the colour's alpha
 /// times the coverage, blended over what is there in 8-bit values.
-fn composite(batch: *const font.Batch, rgb: []u8, w: usize, h: usize) void {
+pub fn composite(batch: *const font.Batch, rgb: []u8, w: usize, h: usize) void {
     const atlas = batch.font.atlas;
     const s: f32 = font.atlas_size;
     var q: usize = 0;

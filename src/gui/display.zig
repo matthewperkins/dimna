@@ -2254,6 +2254,7 @@ pub const Text = struct {
         // The patch display's large figures (patch.zig), in the same atlas.
         if (args.source == .ced1401 and args.ced.test_pulse != null) {
             f.addBig(family, args.displayFontPx() * 5 / 2) catch |e| log.warn("no large figures ({t}): the read-out is in the text's size", .{e});
+            f.addMid(family, args.displayFontPx() * 8 / 5) catch |e| log.warn("no middle figures ({t}): the holding potential is in the text's size", .{e});
         }
         // The key summary's fixed-width glyphs, in the same atlas (before it is uploaded).
         f.addMono("monospace") catch |e| log.warn("no fixed-width font ({t}): the key summary uses '{s}'", .{ e, args.font });

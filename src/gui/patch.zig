@@ -10,6 +10,9 @@
 //!   - the command, as the command channel reads it, in mV at the cell;
 //!   - the resistance of the last 90 s on a logarithmic scale, one point for every
 //!     measurement (every `average` pulses), with the notes as the panels draw notes.
+//! Over the three panels, on either screen, a band that is never folded or hidden: the
+//! holding current, large, and beside it the holding potential as the amplifier has it
+//! (`drawHold`).
 //! Right, a column that is always there, with the Cell section: bath | seal | whole cell,
 //! the numbers of that stage, and the test pulse's controls; under them the notes, when
 //! Notes is open. Along the top two rows across the whole display:
@@ -220,6 +223,54 @@ const ColumnPart = enum { amp, hints, prepost, amp_line, plot, cell, values, lon
 const auto_levels = 10;
 const field_count = std.enums.values(protocol.Field).len;
 
+/// Where the holding current shown was measured: before the test pulse's step, by the
+/// resistance's own measurement (`testpulse.Result.holding_pa`) or, until there is one,
+/// on the pulses kept for the panel; over the last half second with nothing playing;
+/// before the step of a protocol's sweep.
+pub const HoldSource = enum { pulse, pulse_kept, rest, sweep };
+
+/// The current channel's mean while the command rests.
+pub const Hold = struct {
+    /// In pA at the scale in force when it was measured.
+    pa: f64,
+    /// That scale, pA for a volt at the ADC, so that the mean can be read in other
+    /// units when the amplifier's primary output is not a current. 0: not known.
+    pa_per_v: f64 = 0,
+    source: HoldSource,
+    /// How many pulses, or tenths of a second, it is the mean of; or which sweep (from 0).
+    of: usize = 0,
+};
+
+/// With nothing playing the holding current is the mean of this many blocks, each a
+/// tenth of a second: a whole number of cycles of 50 Hz and of 60 Hz mains, so hum
+/// adds nothing to it. Half a second in all.
+pub const rest_blocks = 5;
+pub const rest_block_s = 0.1;
+/// Samples passed over when the command comes to rest, in seconds.
+const rest_skip_s = 0.02;
+
+/// The blocks of the current channel while nothing plays (`Patch.holdAtRest`).
+const Rest = struct {
+    sum: i64 = 0,
+    n: usize = 0,
+    /// The last blocks' means, in ADC counts; `count` of them, the oldest at `head`.
+    means: [rest_blocks]f64 = undefined,
+    count: usize = 0,
+    head: usize = 0,
+    /// Blocks since the command came to rest, and samples still to pass over.
+    total: usize = 0,
+    skip: usize = 0,
+};
+
+/// How far the amplifier's meter may be from its holding, in mV, before the band says
+/// so: 3 mV and 2 % (on the model cell the meter read 1.5 % under the holding, 1.3 mV
+/// at -90 mV), and for how long, in seconds (the meter and the holding are read at
+/// different moments of a round of about a second).
+fn holdMeterTolerance(holding_mv: f64) f64 {
+    return 3 + 0.02 * @abs(holding_mv);
+}
+const hold_meter_s = 3.0;
+
 /// A protocol's values as changed in the window: the file they belong to, the values,
 /// and the file's own when the first of them was changed.
 pub const ProtoEdit = struct {
@@ -303,6 +354,29 @@ pub const Patch = struct {
     sweep_count: usize = 0,
     mean: []f32,
     command: []f32,
+
+    /// The holding current: the current channel's mean while the command rests, as
+    /// last measured (`HoldSource`). Null before the first, and after a change of the
+    /// current's scale or a new run of sampling.
+    hold: ?Hold = null,
+    rest: Rest = .{},
+    /// Pulses cut since the test pulse was last off, and the sweeps of the family whose
+    /// time before the step has been looked at.
+    pulses_on: usize = 0,
+    hold_sweeps_seen: usize = 0,
+    /// The number on the screen: it moves only when the mean is more than three
+    /// quarters of its last digit from it, so that it does not flicker between two.
+    hold_drawn: ?f64 = null,
+    hold_drawn_unit: [24]u8 = undefined,
+    hold_drawn_unit_len: usize = 0,
+    /// The band as last drawn, and its large number.
+    hold_box: Box = @splat(0),
+    hold_number_box: Box = @splat(0),
+    /// The sample from which the amplifier's meter has been away from its holding, at
+    /// rest; whether the band says so; and whether the log has.
+    hold_differs_since: ?i64 = null,
+    hold_differs: bool = false,
+    hold_logged: bool = false,
 
     /// The last measurement; null before the first.
     result: ?testpulse.Result = null,
@@ -797,6 +871,9 @@ pub const Patch = struct {
         self.clean_from = self.next + @as(i64, @intFromFloat(0.05 * self.o.sample_rate));
         self.settling = true;
         self.scale_changes += 1;
+        // The holding current too: its mean was of volts at the old gain.
+        if (pa_changed) self.hold = null;
+        if (pa_changed) self.restClear();
     }
 
     fn setPulseNote(self: *Patch, comptime fmt: []const u8, args: anytype) void {
@@ -810,6 +887,18 @@ pub const Patch = struct {
     pub fn setAmplifier(self: *Patch, snap: *const mc_poll.Snapshot, expect: *const mc_poll.Expect) void {
         self.amp = snap.*;
         self.amp_expect = expect.*;
+        self.checkHoldMeter();
+    }
+
+    /// The amplifier's holding potential in mV, to a tenth: while it answers, is in
+    /// voltage clamp, and the scale of its holding was read. It is the amplifier's
+    /// holding DAC, which in voltage clamp is the holding and the pipette offset
+    /// together (multiclamp.zig). Null: not known.
+    pub fn holdingNow(self: *const Patch) ?f64 {
+        if (!self.amp.answering() or self.amp.state.mode != .vc) return null;
+        const h = self.amp.state.holding() orelse return null;
+        const r = @round(h * 10) / 10;
+        return if (r == 0) 0 else r;
     }
 
     /// The top row's instruments, " · " between them: as many, from the first, as are
@@ -1227,6 +1316,7 @@ pub const Patch = struct {
             .mv_per_count = self.o.mv_per_count,
         });
         self.scratch = scratch;
+        self.hold_sweeps_seen = 0;
     }
 
     fn dropFamily(self: *Patch) void {
@@ -1879,6 +1969,91 @@ pub const Patch = struct {
         }
     }
 
+    // ---- The holding current ----
+    //
+    // The mean of the current channel while the command rests, for the band over the
+    // panels. Which samples those are depends on what DAC 0 plays:
+    //   - the test pulse: the quarter period before each step. `windowDone` takes the
+    //     measurement's own (`Result.holding_pa`, of `average` pulses); until there is
+    //     one after a change, `holdFromPulses` takes the same stretch of the pulses
+    //     kept for the panel;
+    //   - nothing: every sample, `holdAtRest`, over the last half second;
+    //   - a protocol: the second half of the time before each sweep's step,
+    //     `holdFromSweeps`, the stretch its steady current is measured against.
+    // A value stays until the next of whichever kind: it is never a mix of two.
+
+    /// pA for a volt at the ADC, as the samples are read now. 0: not known.
+    fn paPerVolt(self: *const Patch) f64 {
+        return if (self.o.adc_v_per_bit > 0) self.o.pa_per_count / self.o.adc_v_per_bit else 0;
+    }
+
+    /// The command is at rest and will stay so: no pulse, no protocol, none asked for
+    /// and none being switched.
+    fn atRest(self: *const Patch) bool {
+        return !self.on and self.request == null and self.sent == self.seen and !self.settling and !self.protocolRunning() and self.proto_ask == null;
+    }
+
+    fn restClear(self: *Patch) void {
+        self.rest = .{ .skip = @intFromFloat(@round(rest_skip_s * self.o.sample_rate)) };
+    }
+
+    /// With nothing playing: the frames' current, in blocks of a tenth of a second, and
+    /// from every second block on (every block until there are five) the mean of the
+    /// last five as the holding current. Anything playing, or about to: begun again.
+    fn holdAtRest(self: *Patch, frames: []const i16, nch: usize) void {
+        if (!self.atRest()) return self.restClear();
+        const r = &self.rest;
+        const block: usize = @max(1, @as(usize, @intFromFloat(@round(rest_block_s * self.o.sample_rate))));
+        var i = self.o.current_index;
+        while (i < frames.len) : (i += nch) {
+            if (r.skip > 0) {
+                r.skip -= 1;
+                continue;
+            }
+            r.sum += frames[i];
+            r.n += 1;
+            if (r.n < block) continue;
+            r.means[(r.head + r.count) % rest_blocks] = @as(f64, @floatFromInt(r.sum)) / @as(f64, @floatFromInt(r.n));
+            if (r.count < rest_blocks) r.count += 1 else r.head = (r.head + 1) % rest_blocks;
+            r.sum = 0;
+            r.n = 0;
+            r.total += 1;
+            if (r.total > rest_blocks and r.total % 2 != 0) continue;
+            var sum: f64 = 0;
+            for (0..r.count) |k| sum += r.means[(r.head + k) % rest_blocks];
+            self.hold = .{ .pa = sum / @as(f64, @floatFromInt(r.count)) * self.o.pa_per_count, .pa_per_v = self.paPerVolt(), .source = .rest, .of = r.count };
+        }
+    }
+
+    /// With the pulse on and nothing measured of it (just switched on, or changed, or
+    /// no step on the command channel): the quarter period before the step of the
+    /// pulses kept for the panel, those cut since the pulse was switched on, but for
+    /// the two samples next to the step.
+    fn holdFromPulses(self: *Patch) void {
+        if (!self.on or measured(self.result) != null or self.pre < 4) return;
+        const k = @min(self.pulses_on, self.sweep_count);
+        if (k == 0) return;
+        var sum: f64 = 0;
+        for (self.sweep_count - k..self.sweep_count) |j| {
+            const row = self.sweeps[((self.sweep_head + j) % sweeps_shown) * self.period ..][0 .. self.pre - 2];
+            for (row) |v| sum += v;
+        }
+        self.hold = .{ .pa = sum / @as(f64, @floatFromInt(k * (self.pre - 2))), .pa_per_v = self.paPerVolt(), .source = .pulse_kept, .of = k };
+    }
+
+    /// While a protocol plays: each sweep's current before its step, as soon as the
+    /// step begins (`protocol.Sweep.baseline_pa`). A sweep with samples missing is
+    /// passed over.
+    fn holdFromSweeps(self: *Patch) void {
+        const f = &(self.family orelse return);
+        while (self.hold_sweeps_seen < f.begun) : (self.hold_sweeps_seen += 1) {
+            const sw = &f.sweeps[self.hold_sweeps_seen];
+            if (sw.baseline_known) {
+                self.hold = .{ .pa = sw.baseline_pa, .pa_per_v = if (self.o.adc_v_per_bit > 0) f.pa_per_count / self.o.adc_v_per_bit else 0, .source = .sweep, .of = self.hold_sweeps_seen };
+            } else if (!sw.broken and f.t.pre >= 2) return; // its step has not begun
+        }
+    }
+
     // ---- Samples in ----
 
     /// A block of frames as acquisition gave them, the first being sample `first`.
@@ -1891,7 +2066,9 @@ pub const Patch = struct {
             self.len = 0;
             self.buf_first = first;
             self.meter.reset();
+            self.restClear();
             if (first < self.next) self.history_len = 0;
+            if (first < self.next) self.hold = null;
         }
         if (self.settling and self.sent == self.seen and first >= self.clean_from) {
             // Past the change: measured afresh from here, as a step of the sign it has
@@ -1902,7 +2079,9 @@ pub const Patch = struct {
         }
         self.next = first + @as(i64, @intCast(n));
         if (self.family) |*f| _ = f.feed(first, samples[0 .. n * nch]);
+        self.holdFromSweeps();
         self.meter.feed(samples[0 .. n * nch], self, windowDone);
+        self.holdAtRest(samples[0 .. n * nch], nch);
         var i: usize = 0;
         while (i < n) {
             const take = @min(n - i, self.buf_cur.len - self.len);
@@ -1969,6 +2148,8 @@ pub const Patch = struct {
             mv.* = @floatCast(@as(f64, @floatFromInt(m)) * self.o.mv_per_count);
         }
         if (self.sweep_count < sweeps_shown) self.sweep_count += 1 else self.sweep_head = (self.sweep_head + 1) % sweeps_shown;
+        self.pulses_on = if (self.on) self.pulses_on + 1 else 0;
+        self.holdFromPulses();
         @memset(self.mean, 0);
         for (0..self.sweep_count) |k| {
             const s = self.sweeps[((self.sweep_head + k) % sweeps_shown) * self.period ..][0..self.period];
@@ -1991,6 +2172,9 @@ pub const Patch = struct {
         const r = &taken;
         self.result = r.*;
         self.windows += 1;
+        // The holding current with the pulse on: the current before the step, as the
+        // resistance is measured against it.
+        if (r.ok) self.hold = .{ .pa = r.holding_pa, .pa_per_v = self.paPerVolt(), .source = .pulse, .of = self.o.average };
         const point: Point = .{ .sample = self.next, .mohm = if (r.ok) @floatCast(r.resistance_mohm) else std.math.nan(f32) };
         self.history[(self.history_head + self.history_len) % self.history.len] = point;
         if (self.history_len < self.history.len) self.history_len += 1 else self.history_head = (self.history_head + 1) % self.history.len;
@@ -2083,19 +2267,26 @@ pub const Patch = struct {
         self.drawTop(batch, w, line_h, notes);
         batch.rect(0, bar_h - 1, w, 1, divider);
 
+        // The holding current and potential: a band over the panels, on either screen,
+        // whatever the column folds.
+        const hold_h = holdHeight(batch.font);
+        self.drawHold(batch, .{ 0, bar_h, col_x, hold_h }, line_h);
+        batch.rect(0, bar_h + hold_h - 1, col_x, 1, divider);
+
         // The three panels.
-        const left_h = h - bar_h;
+        const panels_y = bar_h + hold_h;
+        const left_h = h - panels_y;
         const cur_h = @round(left_h * 0.46);
         const cmd_h = @round(left_h * 0.17);
-        const current: Box = .{ 0, bar_h, col_x, cur_h };
-        const command: Box = .{ 0, bar_h + cur_h, col_x, cmd_h };
-        const strip: Box = .{ 0, bar_h + cur_h + cmd_h, col_x, left_h - cur_h - cmd_h };
+        const current: Box = .{ 0, panels_y, col_x, cur_h };
+        const command: Box = .{ 0, panels_y + cur_h, col_x, cmd_h };
+        const strip: Box = .{ 0, panels_y + cur_h + cmd_h, col_x, left_h - cur_h - cmd_h };
         self.current_box = current;
         if (self.view == .steps) {
             // A protocol's sweeps: the current over the whole height but the command's.
             const steps_cmd_h = @round(left_h * 0.26);
-            const cur: Box = .{ 0, bar_h, col_x, left_h - steps_cmd_h };
-            const cmd: Box = .{ 0, bar_h + cur[3], col_x, steps_cmd_h };
+            const cur: Box = .{ 0, panels_y, col_x, left_h - steps_cmd_h };
+            const cmd: Box = .{ 0, panels_y + cur[3], col_x, steps_cmd_h };
             self.current_box = cur;
             self.steps_boxes = .{ cur, cmd };
             self.stepsBoxInput(cur, cmd);
@@ -2148,6 +2339,199 @@ pub const Patch = struct {
         self.grab = null;
         self.middle_click = false;
         self.right_click = false;
+    }
+
+    /// The height of the band of the holding current, under the two rows along the top
+    /// and over the panels: a label, and under it a line of the large figures.
+    pub fn holdHeight(face: *const font.Font) f32 {
+        return @round(face.line_height) + 2 + @round(face.bigLineHeight()) + 12;
+    }
+
+    const HoldReading = struct {
+        label: []const u8,
+        value: ?f64,
+        unit: []const u8,
+    };
+
+    /// What the band's large number is, and what it is called. With the amplifier in
+    /// voltage clamp, or nothing known of it, the holding current in pA: the mean of the
+    /// current channel while the command rests. In current clamp or I=0, or with its
+    /// primary output not a current, that mean is not a holding current: it is shown
+    /// as what it is, the channel's mean, with the mode and the signal, in the primary
+    /// output's own units where the amplifier says them.
+    fn holdReading(self: *const Patch, buf: []u8) HoldReading {
+        const a = &self.amp;
+        const pa: ?f64 = if (self.hold) |h| h.pa else null;
+        const holding: HoldReading = .{ .label = "holding current", .value = pa, .unit = "pA" };
+        // Answering, or as it was last read.
+        if (!a.has_state or !(a.link == .answering or a.link == .lost)) return holding;
+        // The amplifier's word on the signal counts only where its primary output is
+        // this channel.
+        const primary_here = self.amp_expect.channel != null and self.amp_expect.channel.? == self.o.current_index;
+        const scale = if (primary_here) a.state.primaryScale() else null;
+        if (a.state.mode == .vc and (!primary_here or scale == null or scale.?.units == .pA)) return holding;
+        var signal: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(buf);
+        w.print("{s} mean \u{B7} {s}", .{ self.nameOf(0), a.state.mode.words() }) catch {};
+        if (primary_here) w.print(" \u{B7} {s}", .{mc.valueText(&signal, &a.state, .primary_signal, .screen)}) catch {};
+        const label = w.buffered();
+        const h = self.hold orelse return .{ .label = label, .value = null, .unit = if (scale) |k| @tagName(k.units) else "pA" };
+        // Back to volts at the ADC, and from there by the amplifier's scale; without
+        // it, in the config's units.
+        if (scale == null or !(h.pa_per_v > 0)) return .{ .label = label, .value = h.pa, .unit = "pA by the config" };
+        return .{ .label = label, .value = h.pa / h.pa_per_v * scale.?.per_volt, .unit = @tagName(scale.?.units) };
+    }
+
+    /// The mean as the band writes it: to 0.1 below 100, to 1 from there. The number
+    /// on the screen moves only when the mean is a whole last digit or more from it, so
+    /// that a mean that sits between two values does not flicker from one to the other
+    /// (what is shown is then within a last digit of the mean).
+    fn holdNumber(self: *Patch, buf: []u8, value: f64, unit: []const u8) []const u8 {
+        const step: f64 = if (@abs(value) < 99.95) 0.1 else 1;
+        const same_unit = std.mem.eql(u8, unit, self.hold_drawn_unit[0..self.hold_drawn_unit_len]);
+        var shown = self.hold_drawn orelse std.math.nan(f64);
+        if (!same_unit or std.math.isNan(shown) or !(@abs(value - shown) < step)) shown = @round(value / step) * step;
+        self.hold_drawn = shown;
+        self.hold_drawn_unit_len = @min(unit.len, self.hold_drawn_unit.len);
+        @memcpy(self.hold_drawn_unit[0..self.hold_drawn_unit_len], unit[0..self.hold_drawn_unit_len]);
+        return if (@abs(shown) < 99.95)
+            std.fmt.bufPrint(buf, "{d:.1}", .{unsigned0(shown, 0.05)}) catch ""
+        else
+            std.fmt.bufPrint(buf, "{d:.0}", .{shown}) catch "";
+    }
+
+    /// Whether the amplifier's meter of the potential is away from its holding, for
+    /// the band to say so (`holdMeterDiffers`); every turn, with the amplifier as last
+    /// read (`setAmplifier`). In voltage clamp with the command at rest (no pulse, no
+    /// protocol), the two more than `holdMeterTolerance` apart for `hold_meter_s` of
+    /// samples without a break. On the model cell the meter read the holding to within
+    /// 1.5 % at six holdings; what it reads when the holding does not reach the cell, or
+    /// with a pipette offset in the same DAC, was never captured.
+    fn checkHoldMeter(self: *Patch) void {
+        const m = &self.amp.meters;
+        const holding = self.holdingNow();
+        const differs = holding != null and m.valid and self.atRest() and @abs(m.v_mv - holding.?) > holdMeterTolerance(holding.?);
+        if (!differs or (self.hold_differs_since != null and self.next < self.hold_differs_since.?)) {
+            self.hold_differs_since = null;
+            self.hold_differs = false;
+            self.hold_logged = false;
+            return;
+        }
+        const since = self.hold_differs_since orelse self.next;
+        self.hold_differs_since = since;
+        self.hold_differs = @as(f64, @floatFromInt(self.next - since)) >= hold_meter_s * self.o.sample_rate;
+        if (self.hold_differs and !self.hold_logged) {
+            self.hold_logged = true;
+            log.warn("the amplifier's holding reads {d} mV and its meter {d:.1} mV, with nothing playing: the holding may not be what the cell sees (the holding's figure has the pipette offset in it). Check it at the amplifier", .{ holding.?, m.v_mv });
+        }
+    }
+
+    /// The meter's potential in mV when the band is to say that it is not the holding
+    /// (`checkHoldMeter`); null otherwise.
+    fn holdMeterDiffers(self: *const Patch) ?f64 {
+        return if (self.hold_differs and self.atRest() and self.amp.meters.valid) self.amp.meters.v_mv else null;
+    }
+
+    /// The band over the panels: the holding current, large, and beside it the holding
+    /// potential as the amplifier has it, or that it is not known and why. Drawn on
+    /// either screen, and no fold or lack of room takes it away.
+    fn drawHold(self: *Patch, batch: *font.Batch, box: Box, line_h: f32) void {
+        const f = batch.font;
+        var bufs: [5][200]u8 = undefined;
+        self.hold_box = box;
+        const x0 = box[0] + 12;
+        const right = box[0] + box[2] - 10;
+        const y_label = box[1] + 6;
+        const y_number = y_label + line_h + 2;
+        const big_h = @round(f.bigLineHeight());
+        const baseline = y_number + @round(if (f.has_big) f.big_ascent else f.ascent);
+        // Where ordinary text stands on the large number's baseline.
+        const y_text = baseline - @round(f.ascent);
+
+        // The mean: its label, and the number with its unit.
+        const reading = self.holdReading(&bufs[0]);
+        const label_end = batch.text(x0, y_label, reading.label, theme.text_dim);
+        var number_end = x0 + f.widthBig("-0000.0") + 6 + f.width(reading.unit);
+        if (reading.value) |v| {
+            const after = batch.textBig(x0, y_number, self.holdNumber(&bufs[1], v, reading.unit), theme.text_bright);
+            const end = batch.text(after + 6, y_text, reading.unit, theme.text_bright);
+            self.hold_number_box = .{ x0, y_number, end - x0, big_h };
+            number_end = @max(number_end, end);
+        } else {
+            self.hold_drawn = null;
+            const end = batch.text(x0, y_text, "\u{2013}", theme.text_dim);
+            self.hold_number_box = .{ x0, y_number, end - x0, big_h };
+        }
+
+        // The holding: a number where the amplifier gives one, else that there is none.
+        const a = &self.amp;
+        const x2 = @round(@max(label_end, number_end) + 28);
+        var label: []const u8 = "holding potential";
+        var number: ?[]const u8 = null;
+        var unit: []const u8 = "mV";
+        var plain: []const u8 = "not known";
+        // What is said after it, in full or in short, whichever there is room for.
+        var words: [2][]const u8 = .{ "", "" };
+        var words_colour = theme.text_dim;
+        const was: ?f64 = if (a.has_state and a.state.mode == .vc) a.state.holding() else null;
+        switch (a.link) {
+            .off => words = .{ "no amplifier is read: the config has no [multiclamp] table", "no amplifier is read" },
+            .absent => words = .{ "no amplifier was found", "no amplifier" },
+            .lost => words = .{
+                if (was) |h| std.fmt.bufPrint(&bufs[2], "the amplifier is not answering (it was {d} mV)", .{@round(h * 10) / 10}) catch "" else "the amplifier is not answering",
+                "amplifier not answering",
+            },
+            .answering => if (!a.has_state) {
+                plain = "not known yet";
+                words = .{ "the amplifier is being read", "" };
+            } else switch (a.state.mode) {
+                .vc => if (self.holdingNow()) |h| {
+                    number = std.fmt.bufPrint(&bufs[2], "{d}", .{h}) catch "";
+                    words = .{ "at the amplifier, pipette offset included", "at the amplifier" };
+                } else {
+                    words = .{ "the amplifier's scale for it was not read", "scale not read" };
+                },
+                .ic => {
+                    label = "holding (current clamp)";
+                    unit = "pA";
+                    if (a.state.holding()) |h| {
+                        number = std.fmt.bufPrint(&bufs[2], "{d}", .{@round(h * 10) / 10}) catch "";
+                        words = .{ "injected, at the amplifier", "" };
+                    } else words = .{ "its scale is known with the 500 M\u{3A9} resistor only", "scale not known" };
+                },
+                .i0 => {
+                    label = "holding: none in I=0";
+                    plain = "no command";
+                },
+            },
+        }
+        // Its meter is somewhere else than the holding: said in the words' place.
+        if (self.holdMeterDiffers()) |meter_mv| {
+            words = .{
+                std.fmt.bufPrint(&bufs[3], "but its meter reads {d:.1} mV: the holding may not be applied", .{unsigned0(meter_mv, 0.05)}) catch "",
+                std.fmt.bufPrint(&bufs[4], "meter {d:.1} mV: not applied?", .{unsigned0(meter_mv, 0.05)}) catch "",
+            };
+            words_colour = theme.text_warn;
+        }
+        const label2_end = batch.text(x2, y_label, label, theme.text_dim);
+        var x = x2;
+        if (number) |n| {
+            x = batch.textMid(x2, baseline, n, theme.text_bright);
+            x = batch.text(x + 5, y_text, unit, theme.text_bright) + 12;
+        } else x = batch.text(x2, y_text, plain, theme.text_bright) + 10;
+        for (words) |t| if (t.len > 0 and x + f.width(t) <= right) {
+            _ = batch.text(x, y_text, t, words_colour);
+            break;
+        };
+
+        // At the right, where the mean is from: left out where there is no room.
+        const from: []const u8 = if (self.hold) |h| switch (h.source) {
+            .pulse, .pulse_kept => std.fmt.bufPrint(&bufs[1], "before the pulse's step, {d} pulse{s}", .{ h.of, if (h.of == 1) "" else "s" }) catch "",
+            .rest => std.fmt.bufPrint(&bufs[1], "mean of the last {d:.1} s", .{@as(f64, @floatFromInt(h.of)) * rest_block_s}) catch "",
+            .sweep => std.fmt.bufPrint(&bufs[1], "before the step of sweep {d}", .{h.of + 1}) catch "",
+        } else "not measured yet";
+        const from_x = right - f.width(from);
+        if (from_x >= label2_end + 16) _ = batch.text(from_x, y_label, from, theme.text_dim);
     }
 
     /// The two rows along the top, but for the stop button (`drawStop`).
@@ -3705,6 +4089,11 @@ pub const TestRig = struct {
     /// the cell of its command input (a gain or a sensitivity changed: `setScales`).
     pa_per_v: f64 = 2000,
     cmd_mv_per_v: f64 = 20,
+    /// A current the cell draws at the holding potential, in pA, whatever plays; and
+    /// mains hum on it, its amplitude in pA and its frequency.
+    rest_pa: f64 = 0,
+    hum_pa: f64 = 0,
+    hum_hz: f64 = 60,
 
     const v_per_count = 5.0 / 32768.0;
 
@@ -3821,19 +4210,24 @@ pub const TestRig = struct {
         return .{ .jump_pa = (if (in_step) jump else -jump) * @exp(-since / tau) };
     }
 
+    /// The current at rest in frame `i`, in pA: the holding current, and the hum.
+    fn restAt(self: *const TestRig, i: i64) f64 {
+        return self.rest_pa + self.hum_pa * @sin(2 * std.math.pi * self.hum_hz * @as(f64, @floatFromInt(i)) / 20_000.0);
+    }
+
     /// Frame `i`: the current and the command, as the 1401's ADC would give them.
     fn frame(self: *const TestRig, i: i64) [2]i16 {
         const c = self.cell;
         if (self.protocolLevel(i)) |mv| {
             // A protocol's step, into the cell as a plain resistance; with a capacitance
             // behind an access resistance, the charging current on top of it.
-            var pa = mv / (c.ra + c.rm) * 1000 + c.noise * gaussian(@intCast(i));
+            var pa = mv / (c.ra + c.rm) * 1000 + c.noise * gaussian(@intCast(i)) + self.restAt(i);
             if (self.protocolEdge(i)) |e| pa += e.jump_pa;
             return .{ @intFromFloat(std.math.clamp(@round(pa / self.pa_per_v / v_per_count), -32768, 32767)), @intFromFloat(@round(mv / self.cmd_mv_per_v / v_per_count)) };
         }
         if (self.protocolEdge(i)) |e| {
             // After a protocol's step: the capacitance discharging (the tail).
-            const pa = e.jump_pa + c.noise * gaussian(@intCast(i));
+            const pa = e.jump_pa + c.noise * gaussian(@intCast(i)) + self.restAt(i);
             return .{ @intFromFloat(std.math.clamp(@round(pa / self.pa_per_v / v_per_count), -32768, 32767)), 0 };
         }
         const half = self.period / 2;
@@ -3850,7 +4244,7 @@ pub const TestRig = struct {
             const jump = step_mv * (1 / c.ra - 1 / (c.ra + c.rm)) * 1000 * @exp(-since / tau);
             pa = if (phase < half) step_mv / (c.ra + c.rm) * 1000 + jump else -jump;
         }
-        pa += c.noise * gaussian(@intCast(i));
+        pa += c.noise * gaussian(@intCast(i)) + self.restAt(i);
         return .{ @intFromFloat(std.math.clamp(@round(pa / self.pa_per_v / v_per_count), -32768, 32767)), if (up) self.step else 0 };
     }
 
@@ -7413,4 +7807,384 @@ test "frames of the Amplifier section, written out when DIMNA_PATCH_AMP_OUT name
     const file = try std.Io.Dir.cwd().createFile(testing.io, std.mem.span(path), .{});
     defer file.close(testing.io);
     try file.writeStreamingAll(testing.io, out.written());
+}
+
+test "the holding current over the panels: before the pulse's step with the pulse on, the mean of the last half second with nothing playing (hum of 50 or 60 Hz adds nothing), before each sweep's step in a protocol; the figure does not flicker" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const p = &rig.patch;
+    rig.cell = .{ .rm = 500, .noise = 3 };
+    rig.rest_pa = -37.45;
+    rig.hum_pa = 25;
+    // The pulse on: the current before its step, as the resistance is measured on it.
+    rig.feed(1.2);
+    try testing.expectEqual(HoldSource.pulse, p.hold.?.source);
+    try testing.expectApproxEqAbs(-37.45, p.hold.?.pa, 1.5);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "holding current");
+    try TestRig.expectHas(text, "before the pulse's step, 25 pulses");
+    try TestRig.expectHas(text, "holding potential");
+    try TestRig.expectHas(text, "not known");
+    testing.allocator.free(text);
+
+    // Off: the mean of every sample of the last half second, a whole number of cycles
+    // of 50 Hz and of 60 Hz, so that the hum (25 pA) adds nothing to it.
+    p.setOn(false);
+    _ = rig.take();
+    for ([_]f64{ 60, 50 }) |hz| {
+        rig.hum_hz = hz;
+        rig.feed(1.0);
+        const h = p.hold.?;
+        try testing.expectEqual(HoldSource.rest, h.source);
+        try testing.expectEqual(rest_blocks, h.of);
+        try testing.expectApproxEqAbs(-37.45, h.pa, 0.15);
+    }
+    // At the edge between -37.4 and -37.5 the figure stays one of them, frame after
+    // frame, while the mean is taken five times a second.
+    var first: ?f64 = null;
+    var updates: usize = 0;
+    var last_total = p.rest.total;
+    for (0..15) |_| {
+        rig.feed(0.1);
+        if (p.rest.total != last_total) updates += 1;
+        last_total = p.rest.total;
+        testing.allocator.free(try rig.draw());
+        if (first == null) first = p.hold_drawn.? else try testing.expectEqual(first.?, p.hold_drawn.?);
+    }
+    try testing.expect(updates >= 14);
+    // A change of the current is shown within the half second; from 100 pA, to 1 pA.
+    rig.rest_pa = -80;
+    rig.feed(0.6);
+    text = try rig.draw();
+    try testing.expectApproxEqAbs(-80, p.hold_drawn.?, 0.11);
+    try TestRig.expectHas(text, "mean of the last 0.5 s");
+    testing.allocator.free(text);
+    rig.rest_pa = -1234.4;
+    rig.feed(0.6);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "-1234");
+    try testing.expect(!TestRig.says(text, "-1234.4"));
+    testing.allocator.free(text);
+
+    // A protocol: each sweep's current before its step (its second half), sweep by
+    // sweep; the steps themselves are never in it.
+    rig.hum_pa = 0;
+    rig.rest_pa = -37.45;
+    rig.feed(0.6);
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    p.runProtocol();
+    rig.takeProtocol();
+    var sweeps_seen: usize = 0;
+    var last_of: ?usize = null;
+    for (0..30) |_| {
+        rig.feed(0.1);
+        const h = p.hold.?;
+        if (h.source != .sweep) continue;
+        try testing.expectApproxEqAbs(-37.45, h.pa, 1.0);
+        if (last_of == null or last_of.? != h.of) sweeps_seen += 1;
+        last_of = h.of;
+        try testing.expect(h.of < p.family.?.begun);
+    }
+    try testing.expect(sweeps_seen >= 5);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "before the step of sweep");
+    testing.allocator.free(text);
+    // Over: at rest again, the last half second.
+    rig.feed(4.0);
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    rig.feed(0.8);
+    try testing.expectEqual(HoldSource.rest, p.hold.?.source);
+    try testing.expectApproxEqAbs(-37.45, p.hold.?.pa, 0.2);
+}
+
+/// Whether a text run of the band over the panels is exactly `string`.
+fn bandHas(p: *const Patch, text: []const u8, string: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |l| {
+        if (!std.mem.startsWith(u8, l, "text ")) continue;
+        var words = std.mem.tokenizeScalar(u8, l, ' ');
+        _ = words.next();
+        const x = std.fmt.parseFloat(f32, words.next() orelse continue) catch continue;
+        const y = std.fmt.parseFloat(f32, words.next() orelse continue) catch continue;
+        if (!inBox(p.hold_box, .{ x, y + 1 })) continue;
+        const q = std.mem.indexOfScalar(u8, l, '"') orelse continue;
+        if (std.mem.eql(u8, l[q + 1 .. l.len - 1], string)) return true;
+    }
+    return false;
+}
+
+/// That the band's large number is wholly inside a window of `size`, under the two rows
+/// along the top and left of the column.
+fn expectHoldInWindow(p: *const Patch, size: [2]u32) !void {
+    const w: f32 = @floatFromInt(size[0]);
+    const h: f32 = @floatFromInt(size[1]);
+    const b = p.hold_number_box;
+    testing.expect(b[2] > 0 and b[3] > 0 and b[0] >= 0 and b[1] >= Patch.topHeight(16) and b[0] + b[2] <= @round(w * 0.66) and b[1] + b[3] <= h) catch |e| {
+        std.debug.print("the holding current's figure at {any} in {d} x {d}\n", .{ b, size[0], size[1] });
+        return e;
+    };
+    try testing.expect(p.hold_box[1] + p.hold_box[3] <= h);
+}
+
+test "the band of the holding current and potential is in the window at 1400 x 870 and 1000 x 700, on both screens, with the pulse on or off, the Amplifier section folded, open or left to itself, and the Cell folded" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    z.rig.rest_pa = -52.3;
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    while (!p.amp.answering()) amp.step(p);
+    for ([_]bool{ false, true }) |pulse| {
+        if (pulse) {
+            p.setOn(true);
+            _ = z.rig.take().?;
+        }
+        z.rig.feed(1.2);
+        try testing.expectEqual(@as(HoldSource, if (pulse) .pulse else .rest), p.hold.?.source);
+        try testing.expectApproxEqAbs(-52.3, p.hold.?.pa, 0.5);
+        for ([_]Fold{ .closed, .open, .auto }) |fold| {
+            p.amp_fold = fold;
+            for ([_]Fold{ .auto, .closed }) |cell_fold| {
+                p.cell_fold = cell_fold;
+                for ([_]Screen{ .sealing, .steps }) |screen| {
+                    p.setView(screen);
+                    for ([_][2]u32{ .{ 1400, 870 }, .{ 1000, 700 } }) |size| {
+                        const text = try z.rig.drawAt(size[0], size[1]);
+                        defer testing.allocator.free(text);
+                        try expectHoldInWindow(p, size);
+                        for ([_][]const u8{ "holding current", "holding potential", "-70", "pA", "mV" }) |string| {
+                            testing.expect(bandHas(p, text, string)) catch |e| {
+                                std.debug.print("the band has no \"{s}\" in:\n{s}\n", .{ string, text });
+                                return e;
+                            };
+                        }
+                        // The Protocol stays in the window as before.
+                        try TestRig.expectSays(text, "Run");
+                    }
+                }
+            }
+        }
+    }
+    try testing.expectEqual(0, amp.fake.not_questions);
+}
+
+test "the holding potential beside it: the amplifier's, plainly not known without one or while it is silent; in current clamp the mean is the channel's, not a holding current; a meter away from the holding at rest is said" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setView(.sealing);
+    z.rig.rest_pa = -20;
+    z.rig.feed(1.0);
+    // No [multiclamp] table: the current all the same, the potential not known.
+    var text = try z.rig.draw();
+    try TestRig.expectHas(text, "holding current");
+    try TestRig.expectHas(text, "-20.0");
+    try TestRig.expectHas(text, "not known");
+    try TestRig.expectHas(text, "no amplifier is read: the config has no [multiclamp] table");
+    testing.allocator.free(text);
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.fake.present = false;
+    amp.step(p);
+    text = try z.rig.draw();
+    try TestRig.expectHas(text, "no amplifier was found");
+    try TestRig.expectHas(text, "not known");
+    testing.allocator.free(text);
+
+    // Answering, in voltage clamp at -70 mV.
+    amp.fake.present = true;
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    amp.clock.now_ns += 3 * std.time.ns_per_s;
+    while (!p.amp.answering()) amp.step(p);
+    // The meter at the holding, nothing playing: nothing is said, however long.
+    for (0..10) |_| {
+        z.rig.feed(0.5);
+        amp.step(p);
+    }
+    text = try z.rig.draw();
+    try TestRig.expectHas(text, "-70");
+    try TestRig.expectHas(text, "at the amplifier, pipette offset included");
+    try testing.expect(!TestRig.has(text, "not known") and !TestRig.says(text, "not applied"));
+    testing.allocator.free(text);
+    // The holding does not reach the cell (the imitated amplifier's meters stay as at
+    // 0 mV): said after three seconds at rest, not before.
+    amp.fake.holding_dead = true;
+    z.rig.feed(0.5);
+    amp.step(p);
+    text = try z.rig.draw();
+    try testing.expect(!TestRig.says(text, "not applied"));
+    testing.allocator.free(text);
+    for (0..8) |_| {
+        z.rig.feed(0.5);
+        amp.step(p);
+    }
+    text = try z.rig.draw();
+    try TestRig.expectHas(text, "but its meter reads -0.2 mV: the holding may not be applied");
+    testing.allocator.free(text);
+    // With the pulse on the meter moves with it: not looked at.
+    p.setOn(true);
+    _ = z.rig.take().?;
+    for (0..8) |_| {
+        z.rig.feed(0.5);
+        amp.step(p);
+    }
+    text = try z.rig.draw();
+    try testing.expect(!TestRig.says(text, "not applied"));
+    testing.allocator.free(text);
+    p.setOn(false);
+    _ = z.rig.take().?;
+    amp.fake.holding_dead = false;
+
+    // Silent: the current still, the potential not known, and what it was.
+    amp.fake.present = false;
+    amp.step(p);
+    z.rig.feed(1.0);
+    text = try z.rig.draw();
+    try TestRig.expectHas(text, "holding current");
+    try TestRig.expectHas(text, "-20.0");
+    try TestRig.expectHas(text, "not known");
+    try TestRig.expectHas(text, "the amplifier is not answering (it was -70 mV)");
+    testing.allocator.free(text);
+
+    // Current clamp: the channel's mean in the primary output's units (membrane
+    // potential, 100 mV/V: -20 pA by the config's 2000 pA/V is 10 mV at the ADC, -1.0 mV),
+    // under what it is; no holding current is claimed.
+    amp.fake.present = true;
+    amp.fake.setInt("<M1C?>", 1);
+    amp.clock.now_ns += 3 * std.time.ns_per_s;
+    while (!p.amp.answering()) amp.step(p);
+    amp.step(p);
+    text = try z.rig.draw();
+    try testing.expect(!bandHas(p, text, "holding current"));
+    try TestRig.expectHas(text, "Im1 mean \u{B7} current clamp \u{B7} Membrane Potential");
+    try TestRig.expectHas(text, "-1.0");
+    try TestRig.expectHas(text, "mV");
+    try TestRig.expectHas(text, "holding (current clamp)");
+    testing.allocator.free(text);
+    try testing.expectEqual(0, amp.fake.not_questions);
+}
+
+/// A frame of `rig`'s display drawn with `face` (a real font, with its large and middle
+/// figures) and composited as the windows draw it, written as `dir`/`name`-WxH.png.
+fn holdPng(dir: []const u8, face: *const font.Font, rig: *TestRig, name: []const u8, w: u32, h: u32) !void {
+    const gpa = testing.allocator;
+    const shape = @import("shape.zig");
+    const scheme = @import("scheme.zig");
+    var batch: font.Batch = .{ .font = face, .vertices = rig.vertices };
+    rig.patch.mouse = .{ -1, -1 };
+    rig.patch.draw(&batch, w, h, &rig.notes, rig.n);
+    rig.patch.drawStop(&batch, w);
+    try testing.expect(batch.len + 6 <= rig.vertices.len);
+    const rgb = try gpa.alloc(u8, @as(usize, w) * h * 3);
+    defer gpa.free(rgb);
+    const bg: [3]u8 = .{
+        @intFromFloat(@round(theme.background[0] * 255)),
+        @intFromFloat(@round(theme.background[1] * 255)),
+        @intFromFloat(@round(theme.background[2] * 255)),
+    };
+    for (0..@as(usize, w) * h) |i| @memcpy(rgb[i * 3 ..][0..3], &bg);
+    shape.composite(&batch, rgb, w, h);
+    const png = try scheme.encodePng(gpa, rgb, w, h);
+    defer gpa.free(png);
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}-{d}x{d}.png", .{ dir, name, w, h });
+    const file = try std.Io.Dir.cwd().createFile(testing.io, path, .{});
+    defer file.close(testing.io);
+    try file.writeStreamingAll(testing.io, png);
+}
+
+// Pictures of the holding's band and the family's levels as the window draws them, with
+// a real font (sans-serif at 14 px, its large figures at 35 and middle ones at 22, as
+// the display has them): written when DIMNA_PATCH_HOLD_PNG names a folder.
+test "pictures of the holding current and potential, and the family's levels, written as PNGs when DIMNA_PATCH_HOLD_PNG names a folder" {
+    const dir = std.mem.span(std.c.getenv("DIMNA_PATCH_HOLD_PNG") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var face = try font.Font.init(gpa, "sans-serif", 14);
+    defer face.deinit(gpa);
+    try face.addBig("sans-serif", 35);
+    try face.addMid("sans-serif", 22);
+    face.addMono("monospace") catch {};
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    testing.allocator.free(rig.vertices);
+    rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    rig.rest_pa = -52.3;
+    const p = &rig.patch;
+    p.stage = .whole_cell;
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    // No amplifier read: the current, and the potential not known.
+    rig.feed(1.2);
+    try holdPng(dir, &face, &rig, "e-unknown-live-pulse-on", 1400, 870);
+    p.runProtocol();
+    rig.takeProtocol();
+    rig.feed(6.0);
+    try holdPng(dir, &face, &rig, "e-unknown-sweeps", 1400, 870);
+    // The amplifier at -70 mV in voltage clamp.
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    while (!p.amp.answering()) amp.step(p);
+    p.setOn(true);
+    _ = rig.take().?;
+    rig.feed(1.2);
+    amp.step(p);
+    try holdPng(dir, &face, &rig, "a-live-pulse-on", 1400, 870);
+    try holdPng(dir, &face, &rig, "a-live-pulse-on", 1000, 700);
+    p.setOn(false);
+    _ = rig.take().?;
+    rig.feed(1.0);
+    amp.step(p);
+    try holdPng(dir, &face, &rig, "b-live-pulse-off", 1400, 870);
+    p.amp_fold = .closed;
+    try holdPng(dir, &face, &rig, "c-amp-folded", 1000, 700);
+    p.amp_fold = .open;
+    try holdPng(dir, &face, &rig, "c-amp-open", 1000, 700);
+    p.amp_fold = .auto;
+    // A family played from -70 mV.
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..12) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try holdPng(dir, &face, &rig, "d-sweeps-holding-70", 1400, 870);
+    try holdPng(dir, &face, &rig, "d-sweeps-holding-70", 1000, 700);
+    p.setView(.sealing);
+    // The holding does not reach the cell (the meters stay as at 0 mV), at rest.
+    amp.fake.holding_dead = true;
+    for (0..8) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try holdPng(dir, &face, &rig, "g-meter-not-at-holding", 1400, 870);
+    amp.fake.holding_dead = false;
+    // The holding changed in a family.
+    p.runProtocol();
+    rig.takeProtocol();
+    rig.feed(1.5);
+    amp.step(p);
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-80));
+    for (0..10) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try holdPng(dir, &face, &rig, "h-sweeps-holding-changed", 1400, 870);
+    // Current clamp.
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    amp.step(p);
+    p.setView(.sealing);
+    rig.feed(1.0);
+    try holdPng(dir, &face, &rig, "f-current-clamp", 1400, 870);
+    try holdPng(dir, &face, &rig, "f-current-clamp", 1000, 700);
+    // Silent.
+    amp.fake.present = false;
+    amp.step(p);
+    try holdPng(dir, &face, &rig, "i-amplifier-silent", 1400, 870);
 }

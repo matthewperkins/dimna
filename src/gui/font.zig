@@ -68,6 +68,11 @@ pub const Font = struct {
     has_big: bool = false,
     big_ascent: f32 = 0,
     big_line_height: f32 = 0,
+    /// The same characters between the two sizes (`addMid`), for a read-out's second
+    /// number. Without them `Batch.textMid` draws with the ordinary glyphs.
+    mid: [big_chars.len]Glyph = @splat(.{}),
+    has_mid: bool = false,
+    mid_ascent: f32 = 0,
     /// Where the next glyph goes in the atlas.
     pen: Pen = .{},
     /// Shaping, font fallback and glyphs on demand; null (a font made by hand, or one
@@ -170,6 +175,22 @@ pub const Font = struct {
     /// Adds `big_chars` of the font fontconfig picks for `family` at `px` pixels, into the
     /// same atlas (upload the atlas after this). All or nothing, as `addMono`.
     pub fn addBig(self: *Font, family: [:0]const u8, px: u32) !void {
+        const f = try self.addFigures(family, px);
+        self.big = f.glyphs;
+        self.big_ascent = f.ascent;
+        self.big_line_height = f.line_height;
+        self.has_big = true;
+    }
+
+    /// The same at a size between the text's and the large figures'.
+    pub fn addMid(self: *Font, family: [:0]const u8, px: u32) !void {
+        const f = try self.addFigures(family, px);
+        self.mid = f.glyphs;
+        self.mid_ascent = f.ascent;
+        self.has_mid = true;
+    }
+
+    fn addFigures(self: *Font, family: [:0]const u8, px: u32) !struct { glyphs: [big_chars.len]Glyph, ascent: f32, line_height: f32 } {
         var path_buf: [std.fs.max_path_bytes:0]u8 = undefined;
         const path = try backend.findFont(family, &path_buf);
         const lib = try backend.Library.init();
@@ -185,12 +206,9 @@ pub const Font = struct {
                 error.AtlasFull => return e,
             };
         }
-        self.big = glyphs;
-        self.big_ascent = face.ascent();
-        self.big_line_height = face.lineHeight();
-        self.has_big = true;
         self.pen = pen;
         if (self.engine) |e| e.pen = pen;
+        return .{ .glyphs = glyphs, .ascent = face.ascent(), .line_height = face.lineHeight() };
     }
 
     /// The height of a line of large figures (an ordinary line without them).
@@ -322,6 +340,23 @@ pub const Font = struct {
         return self.widthOf(text, true);
     }
 
+    /// Width of `text` drawn with `Batch.textBig`, and with `Batch.textMid`.
+    pub fn widthBig(self: *const Font, text: []const u8) f32 {
+        return if (self.has_big) self.widthFigures(&self.big, text) else self.width(text);
+    }
+    pub fn widthMid(self: *const Font, text: []const u8) f32 {
+        return if (self.has_mid) self.widthFigures(&self.mid, text) else self.width(text);
+    }
+
+    fn widthFigures(self: *const Font, figures: *const [big_chars.len]Glyph, text: []const u8) f32 {
+        var w: f32 = 0;
+        for (text) |c| {
+            const k = std.mem.indexOfScalar(u8, big_chars, c);
+            w += @round(if (k != null and figures[k.?].advance > 0) figures[k.?].advance else self.glyphOf(c, false).advance);
+        }
+        return w;
+    }
+
     fn widthOf(self: *const Font, text: []const u8, mono: bool) f32 {
         if (!mono) if (self.shaped(text)) |s| return s.width;
         var w: f32 = 0;
@@ -419,11 +454,21 @@ pub const Batch = struct {
     /// ordinary glyphs on the same baseline. Returns the x after it.
     pub fn textBig(self: *Batch, x: f32, y: f32, string: []const u8, colour: Colour) f32 {
         if (!self.font.has_big) return self.text(x, y, string, colour);
+        return self.textFigures(x, @round(y) + @round(self.font.big_ascent), string, colour, &self.font.big);
+    }
+
+    /// A number in the figures between the two sizes (`Font.addMid`), standing on
+    /// `baseline`; with the ordinary glyphs without them. Returns the x after it.
+    pub fn textMid(self: *Batch, x: f32, baseline: f32, string: []const u8, colour: Colour) f32 {
+        if (!self.font.has_mid) return self.text(x, baseline - @round(self.font.ascent), string, colour);
+        return self.textFigures(x, baseline, string, colour, &self.font.mid);
+    }
+
+    fn textFigures(self: *Batch, x: f32, baseline: f32, string: []const u8, colour: Colour, figures: *const [Font.big_chars.len]Glyph) f32 {
         var pen = @round(x);
-        const baseline = @round(y) + @round(self.font.big_ascent);
         for (string) |c| {
             const g: *const Glyph = if (std.mem.indexOfScalar(u8, Font.big_chars, c)) |k|
-                (if (self.font.big[k].advance > 0) &self.font.big[k] else self.font.glyphOf(c, false))
+                (if (figures[k].advance > 0) &figures[k] else self.font.glyphOf(c, false))
             else
                 self.font.glyphOf(c, false);
             if (g.w > 0 and g.h > 0) self.glyphQuad(pen + @as(f32, @floatFromInt(g.left)), baseline - @as(f32, @floatFromInt(g.top)), g.*, colour);
