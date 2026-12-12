@@ -271,6 +271,14 @@ fn holdMeterTolerance(holding_mv: f64) f64 {
 }
 const hold_meter_s = 3.0;
 
+/// The band's figure: how many of its last values are kept to judge their spread
+/// (8 s with the pulse on), and how many times that spread the median of the last
+/// three must be from the figure before it moves (`Patch.holdNumber`).
+const hold_recent_n = 16;
+const hold_band_spreads = 3.0;
+/// A newest mean this many spreads from the figure is taken at once, not the median.
+const hold_jump_spreads = 6.0;
+
 /// What is known of the amplifier's holding while a family was played.
 pub const FamilyHold = union(enum) {
     /// Not known when the run began: no amplifier, not answering, not in voltage clamp,
@@ -387,6 +395,14 @@ pub const Patch = struct {
     hold_drawn: ?f64 = null,
     hold_drawn_unit: [24]u8 = undefined,
     hold_drawn_unit_len: usize = 0,
+    /// The last holding currents measured (pA), the newest last, for steadying the
+    /// band's figure (`setHold`, `holdNumber`).
+    hold_recent: [hold_recent_n]f64 = undefined,
+    hold_recent_len: usize = 0,
+    /// The band's figure as last drawn, when it is the holding current in pA: the
+    /// Cell's "holding current" says the same.
+    hold_text_buf: [24]u8 = undefined,
+    hold_text_len: usize = 0,
     /// The band as last drawn, and its large number.
     hold_box: Box = @splat(0),
     hold_number_box: Box = @splat(0),
@@ -2172,7 +2188,7 @@ pub const Patch = struct {
             if (r.total > rest_blocks and r.total % 2 != 0) continue;
             var sum: f64 = 0;
             for (0..r.count) |k| sum += r.means[(r.head + k) % rest_blocks];
-            self.hold = .{ .pa = sum / @as(f64, @floatFromInt(r.count)) * self.o.pa_per_count, .pa_per_v = self.paPerVolt(), .source = .rest, .of = r.count };
+            self.setHold(.{ .pa = sum / @as(f64, @floatFromInt(r.count)) * self.o.pa_per_count, .pa_per_v = self.paPerVolt(), .source = .rest, .of = r.count });
         }
     }
 
@@ -2189,7 +2205,7 @@ pub const Patch = struct {
             const row = self.sweeps[((self.sweep_head + j) % sweeps_shown) * self.period ..][0 .. self.pre - 2];
             for (row) |v| sum += v;
         }
-        self.hold = .{ .pa = sum / @as(f64, @floatFromInt(k * (self.pre - 2))), .pa_per_v = self.paPerVolt(), .source = .pulse_kept, .of = k };
+        self.setHold(.{ .pa = sum / @as(f64, @floatFromInt(k * (self.pre - 2))), .pa_per_v = self.paPerVolt(), .source = .pulse_kept, .of = k });
     }
 
     /// While a protocol plays: each sweep's current before its step, as soon as the
@@ -2200,7 +2216,7 @@ pub const Patch = struct {
         while (self.hold_sweeps_seen < f.begun) : (self.hold_sweeps_seen += 1) {
             const sw = &f.sweeps[self.hold_sweeps_seen];
             if (sw.baseline_known) {
-                self.hold = .{ .pa = sw.baseline_pa, .pa_per_v = if (self.o.adc_v_per_bit > 0) f.pa_per_count / self.o.adc_v_per_bit else 0, .source = .sweep, .of = self.hold_sweeps_seen };
+                self.setHold(.{ .pa = sw.baseline_pa, .pa_per_v = if (self.o.adc_v_per_bit > 0) f.pa_per_count / self.o.adc_v_per_bit else 0, .source = .sweep, .of = self.hold_sweeps_seen });
             } else if (!sw.broken and sw.base[1] > sw.base[0]) return; // its step has not begun
         }
     }
@@ -2220,6 +2236,7 @@ pub const Patch = struct {
             self.restClear();
             if (first < self.next) self.history_len = 0;
             if (first < self.next) self.hold = null;
+            if (first < self.next) self.hold_recent_len = 0;
         }
         if (self.settling and self.sent == self.seen and first >= self.clean_from) {
             // Past the change: measured afresh from here, as a step of the sign it has
@@ -2325,7 +2342,7 @@ pub const Patch = struct {
         self.windows += 1;
         // The holding current with the pulse on: the current before the step, as the
         // resistance is measured against it.
-        if (r.ok) self.hold = .{ .pa = r.holding_pa, .pa_per_v = self.paPerVolt(), .source = .pulse, .of = self.o.average };
+        if (r.ok) self.setHold(.{ .pa = r.holding_pa, .pa_per_v = self.paPerVolt(), .source = .pulse, .of = self.o.average });
         const point: Point = .{ .sample = self.next, .mohm = if (r.ok) @floatCast(r.resistance_mohm) else std.math.nan(f32) };
         self.history[(self.history_head + self.history_len) % self.history.len] = point;
         if (self.history_len < self.history.len) self.history_len += 1 else self.history_head = (self.history_head + 1) % self.history.len;
@@ -2502,6 +2519,8 @@ pub const Patch = struct {
         label: []const u8,
         value: ?f64,
         unit: []const u8,
+        /// The value's units in a pA of the mean.
+        per_pa: f64 = 1,
     };
 
     /// What the band's large number is, and what it is called. With the amplifier in
@@ -2530,18 +2549,77 @@ pub const Patch = struct {
         // Back to volts at the ADC, and from there by the amplifier's scale; without
         // it, in the config's units.
         if (scale == null or !(h.pa_per_v > 0)) return .{ .label = label, .value = h.pa, .unit = "pA by the config" };
-        return .{ .label = label, .value = h.pa / h.pa_per_v * scale.?.per_volt, .unit = @tagName(scale.?.units) };
+        return .{ .label = label, .value = h.pa / h.pa_per_v * scale.?.per_volt, .unit = @tagName(scale.?.units), .per_pa = scale.?.per_volt / h.pa_per_v };
     }
 
-    /// The mean as the band writes it: to 0.1 below 100, to 1 from there. The number
-    /// on the screen moves only when the mean is a whole last digit or more from it, so
-    /// that a mean that sits between two values does not flicker from one to the other
-    /// (what is shown is then within a last digit of the mean).
-    fn holdNumber(self: *Patch, buf: []u8, value: f64, unit: []const u8) []const u8 {
-        const step: f64 = if (@abs(value) < 99.95) 0.1 else 1;
+    /// A holding current measured anew: shown, and kept among the last for steadying
+    /// the band's figure (`holdNumber`).
+    fn setHold(self: *Patch, h: Hold) void {
+        self.hold = h;
+        if (self.hold_recent_len == hold_recent_n) {
+            std.mem.copyForwards(f64, self.hold_recent[0 .. hold_recent_n - 1], self.hold_recent[1..]);
+            self.hold_recent_len -= 1;
+        }
+        self.hold_recent[self.hold_recent_len] = h.pa;
+        self.hold_recent_len += 1;
+    }
+
+    /// How far apart the band's last values are, as the standard deviation of one of
+    /// them: the median of the differences between one and the next, over 0.954 (what
+    /// that median is for values with a normal spread). A real change is one large
+    /// difference among many and moves it little. 0: fewer than four values.
+    fn holdSpread(self: *const Patch) f64 {
+        const n = self.hold_recent_len;
+        if (n < 4) return 0;
+        var d: [hold_recent_n - 1]f64 = undefined;
+        for (0..n - 1) |i| d[i] = @abs(self.hold_recent[i + 1] - self.hold_recent[i]);
+        std.mem.sort(f64, d[0 .. n - 1], {}, std.sort.asc(f64));
+        const m = n - 1;
+        const median = if (m % 2 == 1) d[m / 2] else (d[m / 2 - 1] + d[m / 2]) / 2;
+        return median / 0.954;
+    }
+
+    /// The median of the band's last three values (fewer, at first).
+    fn holdMedian3(self: *const Patch) f64 {
+        const n = self.hold_recent_len;
+        const r = self.hold_recent[n - @min(n, 3) .. n];
+        if (r.len < 3) return r[r.len - 1];
+        return @max(@min(r[0], r[1]), @min(@max(r[0], r[1]), r[2]));
+    }
+
+    /// The mean as the band writes it: to 0.1 below 100, to 1 from there, steadied so
+    /// that it does not flicker with the noise of the mean. With the pulse on (and in a
+    /// protocol) the figure follows the median of the last three means; at rest, the
+    /// newest (each is of the last half second already). It moves only when that is
+    /// `hold_band_spreads` times the means' spread (`holdSpread`), and at least a last
+    /// digit, from what is shown. On the rig the 25-pulse means spread by 0.08 to
+    /// 0.13 pA, a last digit, and the figure moved nearly every half second; with these
+    /// rules a figure of normal noise moves about once a minute. A newest mean six
+    /// spreads or more from the figure is shown at once: a step of the holding (20 pA
+    /// for 10 mV on the model cell) shows in part at the first mean after it and whole
+    /// at the next, within a second with the pulse. A change smaller than three
+    /// spreads is not shown until it grows.
+    /// `reading`: the value in the band's units, and how many of them a pA is (the
+    /// last values are kept in pA).
+    fn holdNumber(self: *Patch, buf: []u8, reading: HoldReading) []const u8 {
+        const unit = reading.unit;
+        const k = reading.per_pa;
         const same_unit = std.mem.eql(u8, unit, self.hold_drawn_unit[0..self.hold_drawn_unit_len]);
+        // The means of 25 pulses, or of sweeps, are each of their own samples: the
+        // median of three. At rest each is of the last half second, taken five times a
+        // second, and so already a mean over the last two: the newest.
+        // A newest mean far from the figure (`hold_jump_spreads`) is a real change: it
+        // is taken as it is, at once.
+        const independent = if (self.hold) |h| h.source == .pulse or h.source == .sweep else false;
+        const newest = reading.value.?;
+        const spread = self.holdSpread() * @abs(k);
         var shown = self.hold_drawn orelse std.math.nan(f64);
-        if (!same_unit or std.math.isNan(shown) or !(@abs(value - shown) < step)) shown = @round(value / step) * step;
+        const step_newest: f64 = if (@abs(newest) < 99.95) 0.1 else 1;
+        const jump = !std.math.isNan(shown) and !(@abs(newest - shown) < @max(step_newest, hold_jump_spreads * spread));
+        const at = if (independent and !jump and self.hold_recent_len > 0 and std.math.isFinite(k)) self.holdMedian3() * k else newest;
+        const step: f64 = if (@abs(at) < 99.95) 0.1 else 1;
+        const band = @max(step, hold_band_spreads * spread);
+        if (!same_unit or std.math.isNan(shown) or !(@abs(at - shown) < band)) shown = @round(at / step) * step;
         self.hold_drawn = shown;
         self.hold_drawn_unit_len = @min(unit.len, self.hold_drawn_unit.len);
         @memcpy(self.hold_drawn_unit[0..self.hold_drawn_unit_len], unit[0..self.hold_drawn_unit_len]);
@@ -2603,8 +2681,14 @@ pub const Patch = struct {
         const reading = self.holdReading(&bufs[0]);
         const label_end = batch.text(x0, y_label, reading.label, theme.text_dim);
         var number_end = x0 + f.widthBig("-0000.0") + 6 + f.width(reading.unit);
-        if (reading.value) |v| {
-            const after = batch.textBig(x0, y_number, self.holdNumber(&bufs[1], v, reading.unit), theme.text_bright);
+        self.hold_text_len = 0;
+        if (reading.value != null) {
+            const figure = self.holdNumber(&bufs[1], reading);
+            if (std.mem.eql(u8, reading.label, "holding current") and figure.len <= self.hold_text_buf.len) {
+                @memcpy(self.hold_text_buf[0..figure.len], figure);
+                self.hold_text_len = figure.len;
+            }
+            const after = batch.textBig(x0, y_number, figure, theme.text_bright);
             const end = batch.text(after + 6, y_text, reading.unit, theme.text_bright);
             self.hold_number_box = .{ x0, y_number, end - x0, big_h };
             number_end = @max(number_end, end);
@@ -3729,7 +3813,9 @@ pub const Patch = struct {
         }
         // Smaller: what holds at every stage.
         y += 6;
-        const hold: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[0], "{d:.1}", .{unsigned0(m.holding_pa, 0.05)}) catch "", "pA") else .none;
+        // The holding current as the band over the panels shows it, the same figure
+        // (with the pulse off too: the mean at rest).
+        const hold: Value = if (self.hold_text_len > 0) .init(self.hold_text_buf[0..self.hold_text_len], "pA") else .none;
         const noise: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[1], "{d:.2}", .{m.noise_pa}) catch "", "pA") else .none;
         const yb = readout(batch, x, y, "holding current", hold, false);
         _ = readout(batch, x + col_w, y, "noise, rms", noise, false);
@@ -8372,6 +8458,67 @@ fn expectHoldInWindow(p: *const Patch, size: [2]u32) !void {
         return e;
     };
     try testing.expect(p.hold_box[1] + p.hold_box[3] <= h);
+}
+
+test "the band's holding current with the pulse on does not flicker with the noise of its 25-pulse means (spread about a last digit, as on the rig), and a step of 20 pA shows within a second" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const p = &rig.patch;
+    // Noise of 5 pA rms: the mean of 25 pulses' 100 samples before the step spreads
+    // by about 0.1 pA, as on the rig. The current sits between two last digits.
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 5 };
+    rig.rest_pa = -0.75;
+    _ = rig.take();
+    rig.feed(2.0);
+    testing.allocator.free(try rig.draw());
+    var means: [120]f64 = undefined;
+    var moves: usize = 0;
+    var last = p.hold_drawn.?;
+    for (&means) |*m| {
+        rig.feed(0.5);
+        testing.allocator.free(try rig.draw());
+        try testing.expectEqual(HoldSource.pulse, p.hold.?.source);
+        m.* = p.hold.?.pa;
+        if (p.hold_drawn.? != last) moves += 1;
+        last = p.hold_drawn.?;
+    }
+    // The means did spread by about a last digit (so a figure that followed them would
+    // move nearly every time), and the figure moved a few times in the minute at most.
+    var sum: f64 = 0;
+    for (means) |m| sum += m;
+    const mean = sum / means.len;
+    var sq: f64 = 0;
+    for (means) |m| sq += (m - mean) * (m - mean);
+    const sd = @sqrt(sq / (means.len - 1));
+    try testing.expect(sd > 0.06 and sd < 0.2);
+    testing.expect(moves <= 4) catch |e| {
+        std.debug.print("the figure moved {d} times in a minute (means spread by {d:.3} pA)\n", .{ moves, sd });
+        return e;
+    };
+    try testing.expect(@abs(last - mean) < 0.35);
+    // A step of the holding current of 20 pA (10 mV on the model cell): within a second
+    // the figure is at the new current, drawn as the window draws, ten times a second.
+    rig.rest_pa = -0.75 + 20;
+    for (0..10) |_| {
+        rig.feed(0.1);
+        testing.allocator.free(try rig.draw());
+    }
+    try testing.expectApproxEqAbs(-0.75 + 20, p.hold_drawn.?, 0.4);
+    // The Cell's "holding current" is the band's figure, with the pulse on and off.
+    for ([_]bool{ true, false }) |on| {
+        if (!on) {
+            p.setOn(false);
+            _ = rig.take();
+            rig.feed(1.0);
+        }
+        const text = try rig.draw();
+        defer testing.allocator.free(text);
+        try testing.expect(p.cell_shown and p.hold_text_len > 0);
+        var nb: [40]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&nb, " \"{s}\"\n", .{p.hold_text_buf[0..p.hold_text_len]});
+        try testing.expectEqual(2, std.mem.count(u8, text, needle));
+    }
 }
 
 test "the band of the holding current and potential is in the window at 1400 x 870 and 1000 x 700, on both screens, with the pulse on or off, the Amplifier section folded, open or left to itself, and the Cell folded" {
