@@ -1,0 +1,84 @@
+name        = "T-type / LVA Ca2+: recovery from inactivation (two pulses, growing gap)"
+kind        = "segments"
+purpose     = "Fraction of T-type current recovered after a gap at -100 mV; the gap lengthens by 200 ms each sweep"
+holding_mv  = -100
+sweeps      = 16
+interval_ms = 5000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name        = "P1"
+level_mv    = -40        # fully inactivates T and gives the reference peak
+duration_ms = 150
+
+[[segment]]
+name             = "gap"
+level_mv         = -100  # the recovery potential
+duration_ms      = 20
+duration_step_ms = 200   # sweeps give gaps of 20, 220, 420 ... 3020 ms
+
+[[segment]]
+name        = "P2"
+level_mv    = -40        # identical to P1
+duration_ms = 150
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+The time course of recovery of T-type current from inactivation at -100 mV. Plot the ratio \
+of the P2 peak to the P1 peak against gap duration. DO NOT EXPECT A SINGLE EXPONENTIAL: \
+in rat thalamocortical relay neurones recovery was explicitly not exponential, with a \
+major component of 70-80 percent of the total that was not very voltage sensitive negative \
+to -90 mV (tau 251 ms at -92 mV and 225 ms at -112 mV at 23 C) plus a smaller, \
+voltage-sensitive component (Coulter et al. 1989). Fit two exponentials, or report the \
+time to half recovery as well as the fit. The 3 s gap range covers about twelve time \
+constants of the fast component, which is why this family needs nearly the whole available \
+sweep length.
+"""
+block = [
+  "TTA-P2, 1-5 uM bath: selective T-type block (IC50 22 nM; 1 uM blocks 96 percent, no HVA or Na+ action; Dreyfus et al. 2010). Use it to prove the P1 and P2 transients are T.",
+  "Ni2+ - SUBTYPE DEPENDENT (Cav3.2 IC50 13 uM; Cav3.3 216 uM; Cav3.1 250 uM, and those higher concentrations hit HVA current too; Lee et al. 1999). 100 uM reduced T with little effect on N and L in chick sensory neurones (Fox et al. 1987).",
+  "Mibefradil - NOT SELECTIVE and strongly state dependent, with block promoted by channel opening and inactivation and enhanced by stimulation frequency (Bezprozvanny & Tsien 1995). In a two-pulse protocol that is exactly the wrong property: drug block itself recovers with its own time course and will be read as channel recovery.",
+  "TTX, 0.5-1 uM bath (Hille 2001)."
+]
+solutions = "As for ca-t-activation.toml, unchanged across the family."
+watch_for = """
+THE GAPS ARE LINEAR. As written they grow by a fixed 200 ms a sweep, giving 20, 220, 420 ... \
+3020 ms. With a fast component near 250 ms (Coulter et al. 1989) only the first two or \
+three sweeps sample the rising phase. For a trustworthy tau, run a second family with a \
+short increment (for example 20 ms start, 40 ms step, 16 sweeps, covering 20-620 ms) and \
+fit it together with this coarse family. Logarithmic spacing, which is what this \
+measurement really wants, is the gap's duration_ms = { log_from = 20, log_to = 3020 } in \
+place of its duration_ms and duration_step_ms.
+The recovery tau belongs to the gap potential, not to the cell. At -100 mV recovery is \
+near its voltage-insensitive plateau (Coulter et al. 1989); at -70 or -80 mV it is far \
+slower and more voltage sensitive. Changing holding_mv changes the answer.
+P1 must inactivate T completely: 150 ms at -40 mV is roughly five to seven inactivation \
+time constants (tau 50 to 20 ms over this range; Coulter et al. 1989), which is adequate, \
+but verify by checking that a second pulse at the 20 ms gap gives almost no transient.
+RUNDOWN AND THIS PROTOCOL INTERACT BADLY: the gap grows monotonically across the family, \
+so any monotonic rundown of P2 masquerades as incomplete recovery at long gaps - exactly \
+the signature of a slow recovery component. Normalising each sweep to its own P1 removes \
+most of this, which is why the P2/P1 ratio, not the P2 amplitude, is the measurement. \
+Still bracket the family and check P1 is stable.
+Temperature: Q10 greater than 2.5 (Coulter et al. 1989). Report the bath temperature.
+"""
+references = [
+  "Coulter DA, Huguenard JR, Prince DA (1989) J Physiol 414:587-604. DOI 10.1113/jphysiol.1989.sp017705 (PMID 2607443)",
+  "Huguenard JR (1996) Annu Rev Physiol 58:329-348. DOI 10.1146/annurev.ph.58.030196.001553 (PMID 8815798)",
+  "Perez-Reyes E (2003) Physiol Rev 83:117-161. DOI 10.1152/physrev.00018.2002 (PMID 12506128)",
+  "Lee JH, Gomora JC, Cribbs LL, Perez-Reyes E (1999) Biophys J 77:3034-3042. DOI 10.1016/S0006-3495(99)77134-1 (PMID 10585925)",
+  "Dreyfus FM, Tscherter A, Errington AC, Renger JJ, Shin HS, Uebele VN, Crunelli V, Lambert RC, Leresche N (2010) J Neurosci 30:99-109. DOI 10.1523/JNEUROSCI.4305-09.2010 (PMID 20053892)",
+  "Bezprozvanny I, Tsien RW (1995) Mol Pharmacol 48:540-549 (PMID 7565636)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

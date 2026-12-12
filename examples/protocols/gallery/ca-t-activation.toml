@@ -1,0 +1,83 @@
+name        = "T-type / LVA Ca2+: activation I-V"
+kind        = "segments"
+purpose     = "Low-threshold Ca2+ current I-V from a hyperpolarised holding, 5 mV steps through the activation range"
+holding_mv  = -100       # about 93 percent availability on the Coulter et al. 1989 Boltzmann
+sweeps      = 15
+interval_ms = 5000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 100
+
+[[segment]]
+name          = "test"
+level_mv      = -85      # sweeps run -85 to -15 mV in 5 mV steps
+level_step_mv = 5
+duration_ms   = 200      # T inactivates with tau 50 to 20 ms over this range (Coulter et al. 1989)
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+Low-voltage-activated (T-type, Cav3) Ca2+ current. In rat thalamocortical relay neurones \
+the transient low-threshold current activated near -65 mV and inactivated completely for \
+command steps up to -35 mV, with activation tau falling from 8 to 2 ms and inactivation \
+tau from 50 to 20 ms between -60 and -10 mV at 23 C (Coulter et al. 1989). The 5 mV \
+increment is deliberate: the activation range is only about 40 mV wide and 10 mV steps \
+give too few points for a Boltzmann. Analyse as peak current against test potential; \
+convert to conductance with a driving-force term and fit a Boltzmann, or fit the raw I-V \
+with an m-cubed-h model as in Coulter et al. 1989. Above about -30 mV the trace is no \
+longer pure T: high-threshold current appears and inactivation stops being a single \
+exponential (Coulter et al. 1989), which is why the family stops at -15 mV.
+"""
+block = [
+  "Ni2+, blocks T-type, but THE CONCENTRATION DEPENDS ENTIRELY ON SUBTYPE. Cav3.2 (alpha-1H) is half-blocked at 13 uM, while Cav3.3 (alpha-1I) needs 216 uM and Cav3.1 (alpha-1G) 250 uM (Lee et al. 1999). Low micromolar Ni2+ is therefore a Cav3.2 test, not a T-type test, and the concentrations needed for Cav3.1 and Cav3.3 also affect high-voltage-activated Ca2+ current (Lee et al. 1999). In chick sensory neurones 100 uM Ni2+ strongly reduced T while leaving N and L little changed (Fox et al. 1987) - a useful but preparation-specific result. Block is also voltage dependent, with less block positive to -30 mV (Lee et al. 1999).",
+  "TTA-P2, 1-5 uM bath, selective T-type blocker: IC50 22 nM in thalamocortical and reticular thalamic neurones, 1 uM blocked 96 percent of T current with no action on high-voltage-activated Ca2+ currents, Na+ currents, action potentials or glutamatergic and GABAergic synaptic currents (Dreyfus et al. 2010). This is the cleanest pharmacological identification available and the right default where budget allows.",
+  "Mibefradil - NOT SELECTIVE, do not use it as a T-type definition. In the micromolar range it inhibited L-, N-, P/Q- and R-type channels as well, with the NON-L types more sensitive than L under fixed conditions, and block was far stronger at depolarised holding potentials (30- to 70-fold higher affinity for the inactivated state) and enhanced by stimulation frequency (Bezprozvanny & Tsien 1995). Historical T-type work using mibefradil should be read with that in mind.",
+  "Cd2+, 20-50 uM bath, is a negative control for T: it blocks more than 90 percent of N and L but less than 50 percent of T; 200 uM blocks everything (Fox et al. 1987). A current spared by 50 uM Cd2+ but lost to 200 uM is behaving like T.",
+  "TTX, 0.5-1 uM bath (Hille 2001). Mandatory: the test range overlaps Na+ channel activation and the holding potential has Na+ channels fully available."
+]
+solutions = """
+External: ACSF with TTX; Ca2+ 2 mM (T-type channels are about equally permeable to Ca2+ \
+and Ba2+, so there is less to gain from Ba2+ here than for L, and Ba2+ distorts the T to \
+HVA ratio; Fox et al. 1987); TEA 10-20 mM; synaptic blockers in slice. Internal: K+-free, \
+Cs+- and TEA-based as for ca-hva-iv.toml, with Mg-ATP 2-5 mM, Na-GTP 0.3-0.5 mM and a \
+phosphocreatine regenerating system against rundown (Forscher & Oxford 1985), EGTA 5-10 mM.
+"""
+watch_for = """
+TEMPERATURE. Every T-current kinetic property - activation, inactivation, recovery and \
+amplitude - has a Q10 greater than 2.5 (Coulter et al. 1989). A tau or a V_half measured \
+at 23 C is roughly a factor of two from the same cell at 35 C. Record and report the bath \
+temperature with every number; do not compare families recorded at different temperatures.
+A 200 ms step is comfortably long for T but the peak arrives within 10-20 ms, so sample \
+fast (at least 20-50 kHz) and set the amplifier filter wide enough not to clip the peak; \
+a 2 kHz Bessel filter on a current peaking in 8 ms already costs amplitude.
+THE HOLDING POTENTIAL IS THE PROTOCOL. At -100 mV about 93 percent of T is available on \
+the Coulter et al. (1989) Boltzmann (V_half -83.5 mV, slope 6.3 mV); at -80 mV it would be \
+roughly half, and the whole I-V would scale down. If the amplifier is not actually at \
+-100 mV, the family is not this family.
+Space clamp and the T-type window current: because activation and inactivation overlap, a \
+poorly clamped dendritic compartment sits in the window region and contributes a standing \
+current that is not part of the step response (Dreyfus et al. 2010 demonstrated the window \
+component directly). Rundown applies as for HVA - bracket the family.
+Subtype composition varies strongly by cell type and the three Cav3 isoforms differ in \
+kinetics as well as Ni2+ sensitivity (Perez-Reyes 2003), so the fitted parameters are a \
+property of your preparation.
+"""
+references = [
+  "Coulter DA, Huguenard JR, Prince DA (1989) J Physiol 414:587-604. DOI 10.1113/jphysiol.1989.sp017705 (PMID 2607443)",
+  "Huguenard JR (1996) Annu Rev Physiol 58:329-348. DOI 10.1146/annurev.ph.58.030196.001553 (PMID 8815798)",
+  "Huguenard JR, Prince DA (1992) J Neurosci 12:3804-3817. DOI 10.1523/JNEUROSCI.12-10-03804.1992 (PMID 1403085)",
+  "Perez-Reyes E (2003) Physiol Rev 83:117-161. DOI 10.1152/physrev.00018.2002 (PMID 12506128)",
+  "Lee JH, Gomora JC, Cribbs LL, Perez-Reyes E (1999) Biophys J 77:3034-3042. DOI 10.1016/S0006-3495(99)77134-1 (PMID 10585925)",
+  "Dreyfus FM, Tscherter A, Errington AC, Renger JJ, Shin HS, Uebele VN, Crunelli V, Lambert RC, Leresche N (2010) J Neurosci 30:99-109. DOI 10.1523/JNEUROSCI.4305-09.2010 (PMID 20053892)",
+  "Bezprozvanny I, Tsien RW (1995) Mol Pharmacol 48:540-549 (PMID 7565636)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Forscher P, Oxford GS (1985) J Gen Physiol 85:743-763. DOI 10.1085/jgp.85.5.743 (PMID 2582078)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

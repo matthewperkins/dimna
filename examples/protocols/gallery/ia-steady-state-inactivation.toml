@@ -1,0 +1,78 @@
+name        = "A-type K+: steady-state inactivation"
+kind        = "segments"
+purpose     = "Availability of I_A after 500 ms at each conditioning potential, read by a fixed test step"
+holding_mv  = -70
+sweeps      = 10
+interval_ms = 3000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name          = "conditioning"
+level_mv      = -110     # sweeps run -110 to -20 mV
+level_step_mv = 10
+duration_ms   = 500
+
+[[segment]]
+name        = "test"
+level_mv    = 40         # fixed; well above the activation range so the peak is maximal
+duration_ms = 150
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 200
+
+[hints]
+isolates = """
+The availability (h-infinity) curve of I_A. Measure the peak transient current during the \
+fixed +40 mV test step in each sweep, subtract the sustained current at the end of the \
+step (or better, subtract the matching sweep from a run with 4-AP, or use the companion \
+inactivating-prepulse subtraction), normalise to the largest peak and fit a Boltzmann \
+in the form h = 1/(1 + exp((V - V_half)/k)). Published values differ by preparation: \
+V_half -81.6 mV with k -6.7 mV in nucleated patches from rat layer 5 pyramidal neurones \
+at 22-25 C (Bekkers 2000), against an inactivation midpoint near -85 mV in dissociated \
+mouse tuberomammillary neurones (Jackson & Bean 2007). Expect your own number, not theirs.
+"""
+block = [
+  "4-aminopyridine, 3-5 mM bath, blocks I_A (IC50 about 1 mM for peak step-evoked I_A; Jackson & Bean 2007; 5 mM in Bekkers 2000). NOT SELECTIVE, and it enhances rather than blocks subthreshold ramp-evoked I_A (Jackson & Bean 2007) - harmless here because this is a step protocol, but it means a 4-AP difference current is not proof of identity.",
+  "TEA, 10-30 mM bath, for the delayed rectifier background (Bekkers 2000). NOT SELECTIVE: blocks BK, and the M-current at 0.7-1.4 mM (Shah et al. 2002).",
+  "TTX, 0.5-1 uM bath, blocks Na+ current (Hille 2001) - essential here, since the conditioning potentials span the range over which Na+ channels recover and inactivate and an escaped spike ruins the sweep.",
+  "Cd2+, 100-200 uM bath, removes Ca2+ and Ca2+-activated K+ current (Fox et al. 1987). NOT SELECTIVE; divalents can shift gating, which matters directly for a curve whose whole output is a V_half."
+]
+solutions = """
+As for ia-activation.toml. For parameters you intend to quote, prefer a preparation in \
+which the clamp controls the whole cell: nucleated patch, outside-out patch, or acutely \
+dissociated neurone.
+"""
+watch_for = """
+The 500 ms conditioning step is a compromise. It is long enough for I_A inactivation to \
+settle but also starts the slow inactivation of the delayed rectifier (fast component \
+tau about 460 ms; Bekkers 2000), so the sustained current used as a baseline is not \
+identical across sweeps - conditioning steps near -20 mV lose more I_K than steps near \
+-110 mV. Keep the duration fixed and compare only like with like.
+Kv4 channels inactivate from closed states and their apparent V_half depends on how long \
+you condition them and on auxiliary subunits (KChIP, DPP6/DPP10), which shift both the \
+availability curve and recovery kinetics (Jerng et al. 2004; Birnbaum et al. 2004). A \
+V_half from a dissociated cell and one from a slice are not the same measurement.
+Space clamp again: a dendritic I_A population sitting at an uncontrolled potential during \
+the conditioning step is partly conditioned by its own local potential, which flattens the \
+curve (Bar-Yehuda & Korngreen 2008; Williams & Mitchell 2008). Watch for drift: re-run the \
+most hyperpolarised sweep at the end; if its peak has fallen by more than about 10 percent, \
+the curve is contaminated by rundown rather than voltage dependence.
+"""
+references = [
+  "Bekkers JM (2000) J Physiol 525:593-609. DOI 10.1111/j.1469-7793.2000.t01-1-00593.x (PMID 10856115)",
+  "Jackson AC, Bean BP (2007) J Neurosci 27:10785-10796. DOI 10.1523/JNEUROSCI.0935-07.2007 (PMID 17913912)",
+  "Jerng HH, Pfaffinger PJ, Covarrubias M (2004) Mol Cell Neurosci 27:343-369. DOI 10.1016/j.mcn.2004.06.011 (PMID 15555915)",
+  "Birnbaum SG, Varga AW, Yuan LL, Anderson AE, Sweatt JD, Schrader LA (2004) Physiol Rev 84:803-833. DOI 10.1152/physrev.00039.2003 (PMID 15269337)",
+  "Shah M, Mistry M, Marsh SJ, Brown DA, Delmas P (2002) J Physiol 544:29-37. DOI 10.1113/jphysiol.2002.028571 (PMID 12356878)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

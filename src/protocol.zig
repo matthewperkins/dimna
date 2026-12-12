@@ -2322,3 +2322,35 @@ test "a family of segments: every sweep measured at its own times, the I-V of th
     try testing.expect(!fam2.iv);
     try testing.expect(fam2.fit() == null);
 }
+
+test "the gallery (examples/protocols/gallery): every template is read as a protocol, and each passes the limits at its own holding on a 1401 at 20 kHz with wave_s = 4, at 100 mV/V and dac_limit_mv = 1500; those within 100 mV of their holding at 20 mV/V and 5000 too" {
+    const io = testing.io;
+    const dir = "examples/protocols/gallery";
+    Io.Dir.cwd().access(io, dir, .{}) catch return error.SkipZigTest;
+    const lib = try testing.allocator.create(Library);
+    defer testing.allocator.destroy(lib);
+    lib.* = .{};
+    lib.scan(testing.allocator, io, dir);
+    try testing.expectEqual(14, lib.n);
+    for (lib.slice()) |*e| {
+        if (!e.usable) {
+            std.debug.print("{s}: {s}\n", .{ e.file(), e.message.get() });
+            return error.TestUnexpectedResult;
+        }
+        const p = &e.request.p;
+        try testing.expectEqual(Kind.segments, p.kind);
+        try testing.expect(p.purpose().len > 0);
+        var msg: Message = .{};
+        const fast: Rig = .{ .sample_rate = 20_000, .region_samples = 80_000, .dac_limit_mv = 1500, .command_mv_per_v = 100 };
+        _ = check(p, fast, &msg) orelse {
+            std.debug.print("{s}: {s}\n", .{ e.file(), msg.get() });
+            return error.TestUnexpectedResult;
+        };
+        var furthest: f64 = 0;
+        for (0..p.count) |j| for (0..p.n_segments) |i| if (p.segmentLevel(i, j)) |v| {
+            furthest = @max(furthest, @abs(v - p.holding_mv));
+        };
+        const slow: Rig = .{ .sample_rate = 20_000, .region_samples = 80_000, .dac_limit_mv = 5000, .command_mv_per_v = 20 };
+        try testing.expectEqual(furthest <= 100, check(p, slow, &msg) != null);
+    }
+}

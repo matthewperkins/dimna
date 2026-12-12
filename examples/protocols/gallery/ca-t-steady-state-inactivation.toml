@@ -1,0 +1,83 @@
+name        = "T-type / LVA Ca2+: steady-state inactivation"
+kind        = "segments"
+purpose     = "Availability of T-type current after 1 s at each conditioning potential, read by a fixed -40 mV test"
+holding_mv  = -100
+sweeps      = 13
+interval_ms = 5000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 100
+
+[[segment]]
+name          = "conditioning"
+level_mv      = -110     # sweeps run -110 to -50 mV in 5 mV steps
+level_step_mv = 5
+duration_ms   = 1000
+
+[[segment]]
+name        = "test"
+level_mv    = -40        # fixed; near the peak of the T-type I-V and still below HVA threshold
+duration_ms = 200
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+The availability (h-infinity) curve of T-type current. Measure the peak inward current \
+during the fixed -40 mV test step, normalise to the largest peak and fit \
+h = 1/(1 + exp((V - V_half)/k)). In rat thalamocortical relay neurones steady-state \
+inactivation of T-current was well fitted by a Boltzmann with V_half -83.5 mV and slope \
+factor 6.3 mV (Coulter et al. 1989) - a good sanity target for a thalamic cell and a \
+starting guess elsewhere. The 1 s conditioning step is the conventional compromise: long \
+enough for inactivation to settle at the potentials that matter, short enough that the \
+whole sweep fits and that rundown within a sweep stays small. The -40 mV test is chosen \
+because the T-type I-V peaks near -40 to -30 mV while high-threshold current is still \
+small there (Coulter et al. 1989; Fox et al. 1987).
+"""
+block = [
+  "TTA-P2, 1-5 uM bath: selective T-type block, IC50 22 nM in thalamic neurones, 1 uM gives 96 percent block with no effect on HVA or Na+ currents (Dreyfus et al. 2010). Running this family before and after TTA-P2 and subtracting is the cleanest way to be sure the test current is T.",
+  "Ni2+ - SUBTYPE DEPENDENT, not a generic T-type blocker: IC50 13 uM for Cav3.2 (alpha-1H) but 216 uM for Cav3.3 (alpha-1I) and 250 uM for Cav3.1 (alpha-1G), and the higher concentrations also affect HVA current (Lee et al. 1999). 100 uM strongly reduced T with little effect on N and L in chick sensory neurones (Fox et al. 1987).",
+  "Mibefradil - NOT SELECTIVE (blocks L, N, P/Q and R in the micromolar range, non-L types more potently, with 30- to 70-fold higher affinity for the inactivated state; Bezprozvanny & Tsien 1995). Its state dependence makes it especially misleading in THIS protocol, where the conditioning step deliberately sweeps the cell through the inactivated state: apparent block will vary with conditioning potential.",
+  "Cd2+, 20-50 uM bath, as a negative control (spares T, blocks N and L; Fox et al. 1987).",
+  "TTX, 0.5-1 uM bath (Hille 2001). The conditioning range is exactly where Na+ channels recover, so without TTX the test step can trigger an escaped spike at hyperpolarised conditioning potentials and not at depolarised ones - a voltage-dependent artefact that mimics an availability curve."
+]
+solutions = "As for ca-t-activation.toml, unchanged across the family."
+watch_for = """
+ANY STATE-DEPENDENT DRUG CORRUPTS THIS CURVE. Mibefradil and, to a lesser degree, Ni2+ \
+bind preferentially to inactivated channels, so their apparent potency changes along the \
+conditioning axis and the measured V_half shifts. If you must fit a V_half under drug, use \
+TTA-P2 or report the shift as apparent.
+The 1 s conditioning step is not infinite time. At conditioning potentials near the foot \
+of the curve, inactivation is still developing, so the hyperpolarised end of the curve is \
+slightly over-estimated and the fitted V_half comes out marginally positive of the true \
+steady-state value. Keep the duration fixed; it is a systematic offset, not noise.
+RUNDOWN IS WORSE HERE than in the activation family because each sweep is 1.6 s long and \
+thirteen sweeps at 5 s intervals take over a minute. Bracket with the most hyperpolarised \
+conditioning sweep at the start and end; if the test peak has fallen more than about \
+10 percent, the apparent V_half is contaminated. Interleaving sweeps from both ends of the \
+range would be better: order = "shuffled" plays them in an order of its own, which the \
+recording keeps.
+Temperature: Q10 greater than 2.5 for T-current properties (Coulter et al. 1989). \
+Series-resistance error shifts the effective test potential and so scales the whole curve. \
+Space clamp means dendritic T channels are conditioned by their local potential, not the \
+command, which flattens the slope factor (Bar-Yehuda & Korngreen 2008). Cav3 subtype \
+composition sets both V_half and kinetics (Perez-Reyes 2003).
+"""
+references = [
+  "Coulter DA, Huguenard JR, Prince DA (1989) J Physiol 414:587-604. DOI 10.1113/jphysiol.1989.sp017705 (PMID 2607443)",
+  "Huguenard JR, Prince DA (1992) J Neurosci 12:3804-3817. DOI 10.1523/JNEUROSCI.12-10-03804.1992 (PMID 1403085)",
+  "Huguenard JR (1996) Annu Rev Physiol 58:329-348. DOI 10.1146/annurev.ph.58.030196.001553 (PMID 8815798)",
+  "Perez-Reyes E (2003) Physiol Rev 83:117-161. DOI 10.1152/physrev.00018.2002 (PMID 12506128)",
+  "Lee JH, Gomora JC, Cribbs LL, Perez-Reyes E (1999) Biophys J 77:3034-3042. DOI 10.1016/S0006-3495(99)77134-1 (PMID 10585925)",
+  "Dreyfus FM, Tscherter A, Errington AC, Renger JJ, Shin HS, Uebele VN, Crunelli V, Lambert RC, Leresche N (2010) J Neurosci 30:99-109. DOI 10.1523/JNEUROSCI.4305-09.2010 (PMID 20053892)",
+  "Bezprozvanny I, Tsien RW (1995) Mol Pharmacol 48:540-549 (PMID 7565636)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

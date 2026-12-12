@@ -1,0 +1,90 @@
+name        = "I_h (HCN): activation and tail"
+kind        = "segments"
+purpose     = "Hyperpolarising family with a fixed tail step, for the I_h activation curve"
+holding_mv  = -40        # depolarised enough that I_h is almost fully deactivated
+sweeps      = 9
+interval_ms = 6000       # start to start; lets I_h deactivate fully at the holding
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 100
+
+[[segment]]
+name             = "activate"
+level_mv         = -50   # sweeps run -50 to -130 mV
+level_step_mv    = -10
+duration_ms      = 2500  # see watch_for: NOT steady state near the foot of the curve
+duration_step_ms = 0
+
+[[segment]]
+name        = "tail"
+level_mv    = -70        # fixed; the instantaneous jump here scales with the open fraction
+duration_ms = 800
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+Hyperpolarisation-activated cyclic-nucleotide-gated (HCN) current, I_h. Slow, \
+non-inactivating inward current activated by hyperpolarisation, carried by Na+ and K+, \
+reversal near -43 mV in thalamic relay neurones (McCormick & Pape 1990) and typically \
+-20 to -40 mV elsewhere. The activation curve is read from the amplitude of the \
+instantaneous jump at the start of the fixed -70 mV tail, normalised to the largest \
+jump, and fitted with a Boltzmann.
+"""
+block = [
+  "ZD7288, 10-100 uM bath, blocks HCN channels. Half-maximal near 2 uM with full block after 10-15 min at 50 uM in guinea-pig substantia nigra; essentially irreversible on washout, so it is a one-way control (Harris & Constanti 1995). Acts from the inside and prefers the closed state. Originally characterised on cardiac I_f (BoSmith et al. 1993); voltage-independent block of I_h in CA1 over 1-1000 uM (Gasparini & DiFrancesco 1997).",
+  "External Cs+, 1-5 mM bath, blocks HCN. 1-2 mM abolished I_h over -60 to -110 mV in thalamic relay neurones (McCormick & Pape 1990); 3-5 mM in substantia nigra (Harris & Constanti 1995). NOT SELECTIVE: Cs+ also blocks inward rectifier and other K+ channels (Hille 2001), so it is a weaker identification than ZD7288.",
+  "Ba2+, 0.3-2 mM bath, removes Kir (inward rectifier K+) without taking much I_h with it: 0.3-0.5 mM bath Ba2+ had only weak suppressive effects on I_h, though it did produce a steady inward current and reduce the instantaneous currents (McCormick & Pape 1990). 2 mM was used with Co2+ and TTX in entorhinal layer II (Dickson et al. 2000). NOT SELECTIVE at the top of that range: Ba2+ blocks other K+ conductances too.",
+  "TTX, 0.5-1 uM bath, blocks voltage-gated Na+ current (Hille 2001). 1 uM used in the entorhinal I_h protocol (Dickson et al. 2000).",
+  "Co2+ 2 mM or Cd2+ 100-200 uM bath, removes Ca2+ current and the Ca2+-activated K+ currents that would otherwise ride on long steps. 2 mM Co2+ in Dickson et al. 2000; 200 uM Cd2+ blocks all three neuronal Ca2+ current components (Fox et al. 1987). NOT SELECTIVE: divalents also screen surface charge and can shift gating."
+]
+solutions = """
+External: normal ACSF plus TTX, Ba2+ and Co2+ or Cd2+ as above, plus synaptic blockers \
+if the cell is in a slice. Internal: a K+-based pipette solution (K-gluconate or \
+KMeSO4 130-140 mM, HEPES 10 mM, EGTA 0.1-1 mM, Mg-ATP 2-4 mM, Na-GTP 0.3-0.5 mM, \
+phosphocreatine 10-14 mM, pH 7.2-7.3) - I_h is a cation current and does not need an \
+exotic internal. Entorhinal layer II work used 1 uM TTX, 2 mM Co2+ and 2 mM Ba2+ with a \
+ZD7288 subtraction (Dickson et al. 2000). The definitive isolation is a ZD7288 \
+(or Cs+) subtraction: run this family, apply the blocker, run it again, subtract.
+"""
+watch_for = """
+WHAT THE 2.5 s STEP COSTS: I_h activation is strongly voltage dependent, with time \
+constants greater than 1-2 s near the activation threshold falling to about 229 ms at \
+-95 mV (McCormick & Pape 1990). The strongly hyperpolarised sweeps therefore reach \
+steady state, but the sweeps near -60 to -75 mV do not. The normalised curve is \
+compressed at its foot, so the fitted V_half comes out more negative and the slope \
+steeper than the true steady-state values. Treat the fit as a protocol-specific \
+comparison, not an absolute V_half, and keep the step duration fixed when comparing \
+cells or conditions. The error is worse for slow HCN isoforms (HCN1 is the fastest, \
+HCN4 the slowest; Biel et al. 2009) and at room temperature. If you need the true \
+steady state, a 5-10 s step is required and will not fit this format.
+Also: cAMP shifts HCN activation to more positive potentials (Biel et al. 2009), so \
+pipette nucleotides and neuromodulator tone move V_half; an exhausted or dialysed cell \
+drifts negative. Deactivation at the -70 mV tail is slow (about 1000 ms at -80 mV and \
+347 ms at -55 mV; McCormick & Pape 1990), so read the jump by back-extrapolating the \
+tail, not by taking a late point. Steps to -130 mV stress the seal and recruit other \
+conductances; stop if the leak grows. Space clamp: in a cell with dendritic I_h the \
+somatic clamp does not control dendritic potential, and the apparent activation curve \
+is a weighted mixture over an unknown voltage profile (Bar-Yehuda & Korngreen 2008; \
+Williams & Mitchell 2008). I_h density and V_half are strongly region- and \
+age-dependent - do not carry a V_half from one preparation to another.
+"""
+references = [
+  "McCormick DA, Pape HC (1990) J Physiol 431:291-318. DOI 10.1113/jphysiol.1990.sp018331 (PMID 1712843)",
+  "Harris NC, Constanti A (1995) J Neurophysiol 74:2366-2378. DOI 10.1152/jn.1995.74.6.2366 (PMID 8747199)",
+  "BoSmith RE, Briggs I, Sturgess NC (1993) Br J Pharmacol 110:343-349. DOI 10.1111/j.1476-5381.1993.tb13815.x (PMID 7693281)",
+  "Gasparini S, DiFrancesco D (1997) Pflugers Arch 435:99-106. DOI 10.1007/s004240050488 (PMID 9359908)",
+  "Dickson CT, Magistretti J, Shalinsky MH, Fransen E, Hasselmo ME, Alonso A (2000) J Neurophysiol 83:2562-2579. DOI 10.1152/jn.2000.83.5.2562 (PMID 10805658)",
+  "Biel M, Wahl-Schott C, Michalakis S, Zong X (2009) Physiol Rev 89:847-885. DOI 10.1152/physrev.00029.2008 (PMID 19584315)",
+  "Robinson RB, Siegelbaum SA (2003) Annu Rev Physiol 65:453-480. DOI 10.1146/annurev.physiol.65.092101.142734 (PMID 12471170)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

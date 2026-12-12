@@ -115,8 +115,16 @@ recording; the samples themselves are always volts at the 1401 and never rewritt
   `command_potential()` the command channel with the holding added: the potential at
   the cell, NaN where the holding is not known.
 
-A protocol's command is recorded from the holding, as its file has it. No junction
-potential is taken off anywhere. A line is stamped when dimna saw the change: up to
+A `steps` protocol's command is recorded from the holding, as its file has it. A
+`segments` protocol's levels are potentials at the cell: its run in meta.toml
+(`[[ced1401.protocol_run]]`, with a `[[ced1401.protocol_run.segment]]` table for each
+segment as its file writes it) has the amplifier's holding it was played from
+(`amplifier_holding_mv`, and `holding_as_file`), the seed of a shuffled order, and
+`family_sweeps_played`, which sweep of the family each sweep was, in the order played;
+each sweep's `protocol` line in events.tsv has every segment's level at the cell and
+duration as played. `Recording.segment_sweeps(i)` gives them with the sweeps
+([ced1401.md](ced1401.md#in-the-recording)). No junction potential is taken off
+anywhere. A line is stamped when dimna saw the change: up to
 about two seconds after it was made at the amplifier's own software, about half a
 second after a set from dimna. See [multiclamp.md](multiclamp.md#in-the-recording).
 

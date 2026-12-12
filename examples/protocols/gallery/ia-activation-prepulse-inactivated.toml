@@ -1,0 +1,79 @@
+name        = "A-type K+: same family with I_A inactivated (for subtraction)"
+kind        = "segments"
+purpose     = "Companion to ia-activation.toml: identical test steps, but a brief depolarised step first removes I_A"
+holding_mv  = -70
+sweeps      = 11
+interval_ms = 2500
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name        = "prepulse"
+level_mv    = -100       # same conditioning as the control family, so the histories match
+duration_ms = 300
+
+[[segment]]
+name        = "inactivate"
+level_mv    = -20        # I_A inactivates in a few ms here; kept short to spare I_K
+duration_ms = 60
+
+[[segment]]
+name          = "test"
+level_mv      = -60      # sweeps run -60 to +40 mV, as in the control family
+level_step_mv = 10
+duration_ms   = 150
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 200
+
+[hints]
+isolates = """
+The delayed rectifier and other slowly or non-inactivating K+ current, with I_A removed. \
+Subtract this family from ia-activation.toml, trace by trace at matched test potentials, \
+to get I_A. The 60 ms step to -20 mV is more than eight inactivation time constants for \
+I_A (tau about 7 ms in layer 5 nucleated patches; Bekkers 2000) but only about an eighth \
+of the fast inactivation time constant of I_K (about 460 ms, with a second component \
+near 4.2 s; Bekkers 2000), which is the whole basis of the separation.
+"""
+block = [
+  "Same agents as ia-activation.toml - run the pharmacology on the pair, never on one half.",
+  "TEA, 10-30 mM bath, blocks the delayed rectifier isolated here: 30 mM defined I_K in layer 5 nucleated patches (Bekkers 2000). NOT SELECTIVE: also blocks BK, and the M-current at 0.7-1.4 mM (Shah et al. 2002).",
+  "4-aminopyridine, 3-5 mM bath, should leave most of what this family measures: the current remaining after the inactivating step is the 4-AP-resistant fraction (Bekkers 2000; Jackson & Bean 2007)."
+]
+solutions = """
+Identical to ia-activation.toml, down to the divalent and the K+ concentrations. Any \
+difference between the two families other than the inactivating segment ends up in the \
+subtracted trace.
+"""
+watch_for = """
+THE SUBTRACTION IS APPROXIMATE, and the two known errors push in opposite directions. \
+(1) The 60 ms step to -20 mV also inactivates roughly 10-15 percent of I_K, taking the \
+Bekkers (2000) fast time constant of about 460 ms at face value, so the subtracted I_A \
+is overestimated by that fraction of I_K. Shortening the step reduces this but risks \
+leaving I_A partly available; lengthening it does the reverse. (2) The delayed rectifier \
+activated during the -20 mV step has not fully decayed when the test step begins, so the \
+test current starts from a non-zero, sweep-independent pedestal; measure I_A as a peak \
+above the local baseline immediately before the test step, not above zero.
+A current whose inactivation is slower than I_A but faster than I_K - the D-type current, \
+Kv1-based and alpha-dendrotoxin sensitive (Metz et al. 2007) - will be partly removed by \
+the conditioning step and will contaminate the difference. If the difference current \
+decays with a time constant much slower than about 10 ms, suspect D-current or Kv1.4-like \
+channels rather than Kv4 (Jerng et al. 2004; Birnbaum et al. 2004).
+Run the two families interleaved, not one after the other, so rundown and seal drift \
+affect both equally. The same space-clamp and series-resistance caveats as the control \
+family apply and are not cancelled by the subtraction.
+"""
+references = [
+  "Bekkers JM (2000) J Physiol 525:593-609. DOI 10.1111/j.1469-7793.2000.t01-1-00593.x (PMID 10856115)",
+  "Jackson AC, Bean BP (2007) J Neurosci 27:10785-10796. DOI 10.1523/JNEUROSCI.0935-07.2007 (PMID 17913912)",
+  "Metz AE, Spruston N, Martina M (2007) J Physiol 581:175-187. DOI 10.1113/jphysiol.2006.127068 (PMID 17317746)",
+  "Jerng HH, Pfaffinger PJ, Covarrubias M (2004) Mol Cell Neurosci 27:343-369. DOI 10.1016/j.mcn.2004.06.011 (PMID 15555915)",
+  "Birnbaum SG, Varga AW, Yuan LL, Anderson AE, Sweatt JD, Schrader LA (2004) Physiol Rev 84:803-833. DOI 10.1152/physrev.00039.2003 (PMID 15269337)",
+  "Shah M, Mistry M, Marsh SJ, Brown DA, Delmas P (2002) J Physiol 544:29-37. DOI 10.1113/jphysiol.2002.028571 (PMID 12356878)"
+]

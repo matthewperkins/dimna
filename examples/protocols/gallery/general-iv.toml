@@ -1,0 +1,70 @@
+name        = "General: plain I-V step family"
+kind        = "segments"
+purpose     = "Unbiased voltage-step family from -110 to +30 mV; the first thing to run on a new cell"
+holding_mv  = -70
+sweeps      = 15
+interval_ms = 2500
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 100
+
+[[segment]]
+name          = "step"
+level_mv      = -110     # sweeps run -110 to +30 mV in 10 mV steps
+level_step_mv = 10
+duration_ms   = 500      # long enough to see both instantaneous and steady-state current
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+Nothing - that is the point. This is the survey family: it shows what the cell has before \
+any drug is in the bath, and it is the right first family on an unfamiliar cell type. \
+Analyse as two I-V curves from the same traces: the instantaneous current just after the \
+capacity transient has settled (the leak and whatever is already open at the holding \
+potential) and the steady-state current at the end of the 500 ms step. The difference \
+between them is the time-dependent, voltage-gated part. Look for the signatures: a slow \
+inward relaxation on hyperpolarising steps (I_h; see ih-activation.toml), an inward \
+transient near -40 mV (T-type; ca-t-activation.toml), a fast outward transient on \
+depolarising steps (I_A; ia-activation.toml), a sustained outward current (delayed \
+rectifier; k-delayed-rectifier.toml), a slow outward relaxation on small depolarising \
+steps (M-current; m-current-deactivation.toml). Then pick the specific family.
+"""
+block = [
+  "None by design. Run this family in plain external solution first, then again after each addition, so the pharmacology is a comparison against the cell's own baseline.",
+  "If you want the family to be interpretable rather than merely descriptive, the usual first addition is TTX 0.5-1 uM to remove Na+ current and stop escaped spikes (Hille 2001); unclamped spikes on depolarising steps are the commonest reason a survey I-V looks strange."
+]
+solutions = """
+Whatever the experiment calls for: normal ACSF and a K+-based internal (K-gluconate or \
+KMeSO4 130-140 mM, HEPES 10 mM, EGTA 0.1-1 mM, Mg-ATP 2-4 mM, Na-GTP 0.3-0.5 mM, \
+phosphocreatine 10-14 mM, pH 7.2-7.3) is the default. Record the solutions with the data; \
+a survey I-V is only comparable to another survey I-V in the same solutions.
+"""
+watch_for = """
+Steps to +30 mV in a neurone with K+ inside and no blockers give large outward currents, \
+so SERIES-RESISTANCE ERROR IS AT ITS WORST at the positive end: 2 nA through 10 MOhm of \
+uncompensated access resistance is a 20 mV error, and the cell is not where the command \
+says. Compensate, and read the positive end of the I-V as qualitative.
+Escaped action potentials are the classic artefact: a notch or a fast biphasic blip on the \
+rising phase of an outward current, usually at the first step positive to about -40 mV. \
+They mean the clamp lost the axon, not that the cell has an odd conductance. TTX removes \
+them.
+At -110 mV check that the leak is stable across the family; a growing leak means the seal \
+is failing and every later sweep is suspect. Re-running the first sweep at the end costs \
+one sweep and settles the question.
+Space clamp: in a cell with extensive dendrites the somatic I-V is a weighted average over \
+an uncontrolled voltage profile, and the error grows with the size of the current \
+(Bar-Yehuda & Korngreen 2008; Williams & Mitchell 2008). A survey I-V is still worth \
+having; just do not fit biophysical parameters to it.
+"""
+references = [
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)"
+]

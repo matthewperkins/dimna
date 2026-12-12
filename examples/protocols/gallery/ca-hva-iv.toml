@@ -1,0 +1,94 @@
+name        = "HVA / L-type Ca2+: I-V from a depolarised holding"
+kind        = "segments"
+purpose     = "High-voltage-activated Ca2+ current I-V with T-type (and much of N-type) held inactivated"
+holding_mv  = -40        # Fox et al. 1987 used this holding to inactivate T and N and leave L
+sweeps      = 12
+interval_ms = 5000       # long, to limit cumulative inactivation; see watch_for on rundown
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 100
+
+[[segment]]
+name          = "test"
+level_mv      = -50      # sweeps run -50 to +60 mV
+level_step_mv = 10
+duration_ms   = 200      # L shows little inactivation over 200 ms (Fox et al. 1987)
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+High-voltage-activated Ca2+ current, biased towards L-type. The logic is the holding \
+potential, not a drug: T-type inactivation is complete at holdings positive to about \
+-60 mV, while L is completely reprimed at -60 mV and can be isolated by holding at -40 mV \
+to inactivate the other components; N-type inactivation is removed only over a very broad \
+range from -40 to -110 mV, so a -40 mV holding leaves N partly available \
+(Fox et al. 1987). What remains at -40 mV is therefore L plus a reduced N plus P/Q and R, \
+and the dihydropyridine-sensitive fraction is the L-type part. Analyse as peak (or \
+late, 180-200 ms) current against test potential; for an activation curve, divide by \
+driving force or fit the I-V with a Boltzmann times a Goldman-Hodgkin-Katz or linear \
+driving-force term rather than normalising raw current, because the reversal potential \
+is far positive and the I-V is strongly curved.
+"""
+block = [
+  "Nifedipine, 1-10 uM bath, blocks L-type. 10 uM gave about 60 percent block of L at a holding potential that inactivated half the L channels (Fox et al. 1987). Dihydropyridine block is STATE DEPENDENT - high affinity for the inactivated state (Bean 1984) - so potency rises with depolarised holding and the same concentration gives very different block at -80 and -40 mV. Nifedipine is LIGHT SENSITIVE: make it fresh, keep it dark, and protect the perfusion line.",
+  "Nimodipine, 1-10 uM bath, blocks L-type; same state dependence and light sensitivity as nifedipine. Reported as the more convenient dihydropyridine for neurones (Lipscombe et al. 2004).",
+  "Bay K 8644, L-TYPE AGONIST, used to confirm rather than remove L current: it strongly increases the opening probability of L-type but not T- or N-type channels (Nowycky et al. 1985; mode-shifting action described in Hess et al. 1984). Typical working concentration about 1 uM - see the README, that number is general practice here and is not taken from a reference we checked. It is supplied as a racemate or as single enantiomers, which do not act alike, so check which you have.",
+  "Cd2+, 20-50 uM bath, removes high-threshold current: more than 90 percent block of N and L with less than 50 percent block of T, and 200 uM blocks all three components (Fox et al. 1987). Useful as the 'is any of this Ca2+ current' control.",
+  "omega-conotoxin GVIA (N-type) and omega-agatoxin IVA (P/Q-type) separate the non-L high-threshold current; omega-Aga-IVA blocked P-type current with a K_D near 2 nM and had no effect on identified T-, L- or N-type currents (Mintz et al. 1992). A substantial fraction of neuronal high-threshold current resists both dihydropyridines and omega-conotoxin (Regan et al. 1991), so do not assume the dihydropyridine-resistant current is N-type. Working concentrations are preparation-specific; see the README.",
+  "TTX, 0.5-1 uM bath, blocks Na+ current (Hille 2001). Without it the test steps are uninterpretable.",
+  "Ba2+ substituted for external Ca2+ as the charge carrier, typically 2-10 mM (3-10 mM Ca2+ or Ba2+ in Fox et al. 1987): it gives larger currents through L and N, removes Ca2+-dependent inactivation and starves the Ca2+-activated K+ currents. CAUTION: Ba2+ is not a neutral substitute - T-type channels are about equally permeable to Ca2+ and Ba2+ while L and N are much more permeable to Ba2+ (Fox et al. 1987), so Ba2+ changes the apparent proportion of T to HVA current, and it also blocks K+ channels."
+]
+solutions = """
+External: ACSF with TTX; Ca2+ 2 mM, or Ba2+ 2-10 mM as charge carrier; TEA 10-20 mM to \
+block K+ current from the outside; 4-AP if a transient K+ current survives; synaptic \
+blockers in slice. Internal: K+-FREE, Cs+- and TEA-based, e.g. CsCl or Cs-methanesulfonate \
+100-130 mM plus TEA-Cl 10-20 mM, HEPES 10 mM, EGTA 5-10 mM (or BAPTA), Mg-ATP 2-5 mM, \
+Na-GTP 0.3-0.5 mM, phosphocreatine 10-14 mM, pH 7.2-7.3. The nucleotides are not optional: \
+Ca2+ conductance runs down markedly during dialysis, 2-5 mM Mg-ATP greatly retarded the \
+rundown, and adding a creatine phosphate / creatine phosphokinase regenerating system \
+stabilised the channels enough to record for up to 3 h (Forscher & Oxford 1985). Ca2+ \
+currents were isolated in that work with TTX, K+-impermeant internal cations (Cs+), \
+external TEA and internal EGTA - the same recipe still in use.
+"""
+watch_for = """
+RUNDOWN is the main enemy. A 12-sweep family at 5 s intervals takes a minute, during which \
+the current can fall several percent or more. Bracket the family: run the test potential \
+that gives peak current as a single sweep before and after, and either correct or discard. \
+Interleave drug and control families rather than running all control then all drug.
+SERIES RESISTANCE. Ca2+ currents are large and activate steeply, so an uncompensated access \
+resistance both shifts the effective potential and can make the I-V appear to have a \
+negative-slope instability near the foot. Compensate as hard as the amplifier allows, keep \
+the current below a nanoamp or two if you can, and report the access resistance with the \
+data.
+THE HOLDING POTENTIAL IS THE ISOLATION, SO IT MUST BE REAL. If the amplifier holding and \
+the protocol's holding_mv disagree, the family measures a different mixture of channels. \
+A -40 mV holding also means standing Ca2+ entry and some channels in the inactivated state \
+that dihydropyridines bind preferentially (Bean 1984) - which is why drug potency measured \
+here does not transfer to a cell held at -80 mV.
+Space clamp: with Ba2+ and K+ blockers the cell is electrically long and poorly clamped at \
+the dendrites; the I-V foot is the part most distorted (Bar-Yehuda & Korngreen 2008; \
+Williams & Mitchell 2008). Finally, the subtype mixture is strongly preparation dependent \
+(Catterall 2011; Lipscombe et al. 2004): L-type fraction in a cultured neurone, a \
+dissociated cell and a slice neurone of the same nominal type can differ severalfold.
+"""
+references = [
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Nowycky MC, Fox AP, Tsien RW (1985) Nature 316:440-443. DOI 10.1038/316440a0 (PMID 2410796)",
+  "Hess P, Lansman JB, Tsien RW (1984) Nature 311:538-544. DOI 10.1038/311538a0 (PMID 6207437)",
+  "Bean BP (1984) Proc Natl Acad Sci USA 81:6388-6392. DOI 10.1073/pnas.81.20.6388 (PMID 6093100)",
+  "Regan LJ, Sah DW, Bean BP (1991) Neuron 6:269-280. DOI 10.1016/0896-6273(91)90362-4 (PMID 1847065)",
+  "Mintz IM, Adams ME, Bean BP (1992) Neuron 9:85-95. DOI 10.1016/0896-6273(92)90223-z (PMID 1321648)",
+  "Forscher P, Oxford GS (1985) J Gen Physiol 85:743-763. DOI 10.1085/jgp.85.5.743 (PMID 2582078)",
+  "Lipscombe D, Helton TD, Xu W (2004) J Neurophysiol 92:2633-2641. DOI 10.1152/jn.00486.2004 (PMID 15486420)",
+  "Catterall WA (2011) Cold Spring Harb Perspect Biol 3:a003947. DOI 10.1101/cshperspect.a003947 (PMID 21746798)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

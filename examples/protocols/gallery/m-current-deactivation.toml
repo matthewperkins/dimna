@@ -1,0 +1,90 @@
+name        = "M-current (Kv7/KCNQ): deactivation relaxations"
+kind        = "segments"
+purpose     = "Standard M-current protocol: hold depolarised, step to a range of more negative potentials, measure the deactivating relaxation"
+holding_mv  = -25        # M-channels are substantially activated here; see watch_for, this is a hard holding
+sweeps      = 6
+interval_ms = 4000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 200
+
+[[segment]]
+name          = "deactivate"
+level_mv      = -30      # sweeps run -30 to -80 mV in 10 mV steps
+level_step_mv = -10
+duration_ms   = 1500     # long enough for the relaxation to run to completion
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 500
+
+[hints]
+isolates = """
+The M-current: a non-inactivating, slowly gating, muscarinic-sensitive K+ current carried \
+by Kv7/KCNQ channels (Brown & Adams 1980; KCNQ2 and KCNQ3 identified as its molecular \
+correlates by Wang et al. 1998, with KCNQ2, KCNQ3 and KCNQ5 contributing in cultured \
+hippocampal pyramidal neurones; Shah et al. 2002). The measurement is a DEACTIVATION \
+relaxation, not an activation step: from a depolarised holding where M-channels are open, \
+each step to a more negative potential produces an inward (outward-current-decreasing) \
+relaxation as the channels close. The amplitude of the relaxation, taken as the difference \
+between the instantaneous current just after the capacity transient and the steady current \
+at the end of the step, is proportional to the M conductance that was open at the holding \
+potential; plot it against step potential for the deactivation curve, and fit each \
+relaxation with a single exponential for the deactivation time constant. M-current has no \
+inactivation, so there is no availability curve to measure - this family and a drug \
+subtraction are the whole standard interrogation.
+"""
+block = [
+  "Linopirdine, 3-10 uM bath, blocks M-current: it fully inhibited I_K(M) with an IC50 of 3.6 +/- 1.5 uM in perforated-patch recordings from cultured rat hippocampal pyramidal neurones (Shah et al. 2002). A linopirdine-sensitive relaxation is the standard positive identification.",
+  "XE991 (10,10-bis(4-pyridinylmethyl)-9(10H)-anthracenone), a more potent analogue of linopirdine from the same series (Zaczek et al. 1998, where it was about an order of magnitude more potent than linopirdine at enhancing transmitter release, EC50 490 nM against 4.2 uM). Commonly used at 3-10 uM on M-current - see the README: that working concentration is general practice here and is not taken from a reference we checked.",
+  "TEA - a PROBLEM, NOT A TOOL, in this protocol: TEA fully suppressed I_K(M) with an IC50 of 0.7 +/- 0.1 mM in 70 percent of cultured hippocampal pyramidal neurones, and reduced it by about 60 percent with an IC50 of 1.4 mM in the rest, the residual being abolished by linopirdine (Shah et al. 2002). Any background TEA intended for the delayed rectifier will have removed much of the M-current first. Keep TEA out of this family entirely.",
+  "A muscarinic agonist (for example oxotremorine-M or muscarine) suppresses M-current and is the pharmacology the current is named for (Brown & Adams 1980); useful as a functional confirmation, but it also engages the rest of the muscarinic cascade, so it identifies the pathway rather than the channel.",
+  "TTX, 0.5-1 uM bath (Hille 2001). ESSENTIAL at this holding potential.",
+  "Cd2+, 100-200 uM bath, removes Ca2+ current and Ca2+-activated K+ current (Fox et al. 1987) - without it, the steady current at -25 mV includes standing Ca2+ entry and the K+ currents it activates. NOT SELECTIVE."
+]
+solutions = """
+External: ACSF with TTX and Cd2+, NO TEA (see above), plus synaptic blockers in slice. \
+Internal: K+-based, K-gluconate or KCl 130-140 mM, HEPES 10 mM, EGTA 0.1-1 mM, Mg-ATP \
+2-4 mM, Na-GTP 0.3-0.5 mM, pH 7.2-7.3. Keep the GTP: muscarinic suppression of M-current \
+is G-protein mediated and will wash out without it. M-current is also PIP2 dependent and \
+runs down in whole-cell recordings; the classical work used perforated patch for exactly \
+this reason (Shah et al. 2002 recorded in perforated patch), and perforated patch remains \
+the better configuration if the amplitude matters.
+"""
+watch_for = """
+THE HOLDING POTENTIAL IS HARSH. -25 mV is far positive of rest; the cell sits there for \
+the whole family and between sweeps, with standing Ca2+ entry, every Na+ channel \
+inactivated, and delayed rectifier and Ca2+-activated K+ currents contributing to a large \
+holding current. Cells do not tolerate it indefinitely. Many preparations are run at -20 \
+to -30 mV; some tolerate only -30 mV, which activates less M-current and gives smaller \
+relaxations. Check the holding current is stable over the family and abandon the cell if it \
+drifts. If the cell will not hold at -25 mV, raise holding_mv to -30 or -35 and accept the \
+smaller signal rather than forcing it.
+RUNDOWN. M-current depends on membrane PIP2 and declines in whole-cell recordings over \
+minutes, so the relaxation amplitude falls across the family and a monotonic step sequence \
+turns rundown into apparent voltage dependence. Bracket: re-run the -80 mV sweep at the \
+end. Perforated patch largely solves this.
+CONTAMINATION. At these potentials the relaxations can include deactivating delayed \
+rectifier, I_h (which runs the other way and will partly cancel the M relaxation at the \
+most negative steps - note the -80 mV step is already in the I_h activation range; see \
+ih-activation.toml), and h-current-like relaxations from Kir. The drug subtraction, not the \
+shape of the relaxation, is what makes it M-current: run the family, apply linopirdine or \
+XE991, run it again, subtract.
+Molecular composition varies: KCNQ2, KCNQ3 and KCNQ5 all contribute in hippocampal \
+pyramidal neurones, and the variation in TEA sensitivity between cells was attributed to \
+differential subunit expression (Shah et al. 2002), so neither the TEA sensitivity nor the \
+exact kinetics transfer between preparations.
+"""
+references = [
+  "Brown DA, Adams PR (1980) Nature 283:673-676. DOI 10.1038/283673a0 (PMID 6965523)",
+  "Wang HS, Pan Z, Shi W, Brown BS, Wymore RS, Cohen IS, Dixon JE, McKinnon D (1998) Science 282:1890-1893. DOI 10.1126/science.282.5395.1890 (PMID 9836639)",
+  "Shah M, Mistry M, Marsh SJ, Brown DA, Delmas P (2002) J Physiol 544:29-37. DOI 10.1113/jphysiol.2002.028571 (PMID 12356878)",
+  "Zaczek R, Chorvat RJ, Saye JA, Pierdomenico ME, Maciag CM, Logue AR, Fisher BN, Rominger DH, Earl RA (1998) J Pharmacol Exp Ther 285:724-730 (PMID 9580619)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Coetzee WA, Amarillo Y, Chiu J, Chow A, Lau D, McCormack T, Moreno H, Nadal MS, Ozaita A, Pountney D, Saganich M, Vega-Saenz de Miera E, Rudy B (1999) Ann N Y Acad Sci 868:233-285. DOI 10.1111/j.1749-6632.1999.tb11293.x (PMID 10414301)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

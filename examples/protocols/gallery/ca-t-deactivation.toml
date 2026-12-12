@@ -1,0 +1,81 @@
+name        = "T-type / LVA Ca2+: deactivation tails"
+kind        = "segments"
+purpose     = "Tail currents at a range of repolarising potentials after a brief activating step, for deactivation time constants"
+holding_mv  = -100
+sweeps      = 8
+interval_ms = 3000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name        = "activate"
+level_mv    = -40        # near the T-type peak; 20 ms is about 5 activation time constants
+duration_ms = 20
+
+[[segment]]
+name          = "tail"
+level_mv      = -120     # sweeps run -120 to -50 mV in 10 mV steps
+level_step_mv = 10
+duration_ms   = 100
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+Deactivation (channel closing) of T-type current. The 20 ms step to -40 mV opens T \
+channels close to their peak: activation tau is 8 to 2 ms between -60 and -10 mV at 23 C, \
+so 20 ms at -40 mV is several time constants of activation while inactivation (tau 50 to \
+20 ms over the same range) has removed only part of the current (Coulter et al. 1989). \
+Repolarising to each tail potential then gives a decaying inward tail whose single \
+exponential time constant is the deactivation tau at that potential. Plot tau against \
+tail potential; it should fall steeply with hyperpolarisation. The tail amplitude \
+extrapolated to the moment of repolarisation is also a measure of the open fraction at the \
+end of the activating step, which gives a second, independent route to an activation curve.
+"""
+block = [
+  "TTA-P2, 1-5 uM bath: selective T-type block (IC50 22 nM; Dreyfus et al. 2010). Subtraction against TTA-P2 is the only reliable way to be sure a fast tail is T and not a capacitive or HVA tail.",
+  "Ni2+ - SUBTYPE DEPENDENT (Cav3.2 IC50 13 uM, Cav3.3 216 uM, Cav3.1 250 uM; Lee et al. 1999), and block is itself voltage dependent (Lee et al. 1999), so it distorts tails rather than simply scaling them.",
+  "Mibefradil - NOT SELECTIVE and an open-channel blocker: the time course of decay of Ca2+ channel current was accelerated in its presence (Bezprozvanny & Tsien 1995). It will produce a fake deactivation tau. Do not use it in this protocol.",
+  "Cd2+, 20-50 uM bath, as the negative control that spares T (Fox et al. 1987).",
+  "TTX, 0.5-1 uM bath (Hille 2001)."
+]
+solutions = "As for ca-t-activation.toml, unchanged across the family."
+watch_for = """
+THIS IS THE MOST DEMANDING FAMILY IN THE GALLERY AND THE FIRST TO BE WRONG. T-type \
+deactivation at -120 mV is a few milliseconds or less. Three things have to be right or \
+the taus are instrument properties, not channel properties:
+(1) SAMPLING AND FILTERING. Sample at 50 kHz or faster and set the amplifier's low-pass \
+filter at least five times the expected rate constant. A 2 kHz filter has a step response \
+of roughly 0.2 ms and will visibly lengthen a 1 ms tail.
+(2) CAPACITY TRANSIENT. The tail step is a 20 to 80 mV jump, so the first part of every \
+tail is the pipette and cell capacity transient. Compensate pipette and whole-cell \
+capacitance carefully, start the exponential fit after the transient has settled, and do \
+not fit through it. If the transient and the tail overlap in time, the measurement cannot \
+be made in this cell - the tail is faster than the clamp.
+(3) SERIES RESISTANCE. The clamp settles with a time constant of access resistance times \
+cell capacitance; for 10 MOhm and 50 pF that is 0.5 ms uncompensated. Fast deactivation \
+taus are directly limited by it. Report the access resistance and the compensation used, \
+and treat any tau within a factor of three of Rs times Cm as a lower bound only.
+Temperature matters doubly here: Q10 greater than 2.5 (Coulter et al. 1989) means tails at \
+35 C are at the edge of what the clamp can resolve, while 23 C recordings are slower but \
+not physiological. Choose deliberately and state it.
+Residual inactivation during the 20 ms activating step means the tail reports the channels \
+still open at that instant, not all channels that opened; keep the activating step fixed.
+"""
+references = [
+  "Coulter DA, Huguenard JR, Prince DA (1989) J Physiol 414:587-604. DOI 10.1113/jphysiol.1989.sp017705 (PMID 2607443)",
+  "Perez-Reyes E (2003) Physiol Rev 83:117-161. DOI 10.1152/physrev.00018.2002 (PMID 12506128)",
+  "Lee JH, Gomora JC, Cribbs LL, Perez-Reyes E (1999) Biophys J 77:3034-3042. DOI 10.1016/S0006-3495(99)77134-1 (PMID 10585925)",
+  "Dreyfus FM, Tscherter A, Errington AC, Renger JJ, Shin HS, Uebele VN, Crunelli V, Lambert RC, Leresche N (2010) J Neurosci 30:99-109. DOI 10.1523/JNEUROSCI.4305-09.2010 (PMID 20053892)",
+  "Bezprozvanny I, Tsien RW (1995) Mol Pharmacol 48:540-549 (PMID 7565636)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

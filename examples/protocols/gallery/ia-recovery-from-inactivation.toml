@@ -1,0 +1,84 @@
+name        = "A-type K+: recovery from inactivation (two pulses, growing gap)"
+kind        = "segments"
+purpose     = "Fraction of I_A recovered after a gap at -90 mV; the gap lengthens by 20 ms each sweep"
+holding_mv  = -70
+sweeps      = 16
+interval_ms = 3000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name        = "P1"
+level_mv    = 40         # inactivates I_A completely and gives the reference peak
+duration_ms = 100
+
+[[segment]]
+name             = "gap"
+level_mv         = -90   # the recovery potential: recovery rate is read AT this potential
+duration_ms      = 2
+duration_step_ms = 20    # sweeps give gaps of 2, 22, 42 ... 302 ms
+
+[[segment]]
+name        = "P2"
+level_mv    = 40         # identical to P1
+duration_ms = 100
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 200
+
+[hints]
+isolates = """
+The time course of recovery of I_A from inactivation at -90 mV. For each sweep take the \
+ratio of the P2 transient peak to the P1 transient peak (peaks measured above the \
+sustained current at the end of each pulse), plot against gap duration and fit a single \
+exponential, or a rising exponential of the form 1 - exp(-t/tau) if the shortest gap is \
+near zero recovery. Recovery of I_A was mono-exponential and strongly voltage dependent \
+in rat layer 5 nucleated patches (Bekkers 2000), so the tau you get belongs to -90 mV \
+alone; change the gap level and you get a different number. Kv4-based I_A recovers far \
+faster than the Kv1-based D-type current, which takes tens of seconds (Storm 1988) - a \
+useful discriminator built into this protocol.
+"""
+block = [
+  "4-aminopyridine, 3-5 mM bath, blocks I_A (IC50 about 1 mM; Jackson & Bean 2007; 5 mM in Bekkers 2000). NOT SELECTIVE. In this protocol a cleaner route is to subtract the 4-AP-insensitive current from each trace rather than rely on 4-AP alone.",
+  "TEA, 10-30 mM bath, suppresses the delayed rectifier background (Bekkers 2000). NOT SELECTIVE: BK, and the M-current at 0.7-1.4 mM (Shah et al. 2002).",
+  "TTX, 0.5-1 uM bath (Hille 2001).",
+  "Cd2+, 100-200 uM bath, removes Ca2+ and Ca2+-activated K+ current (Fox et al. 1987). NOT SELECTIVE."
+]
+solutions = "As for ia-activation.toml, unchanged across the family."
+watch_for = """
+THE GAPS ARE LINEAR, WHICH IS WRONG FOR A TIME CONSTANT. As written they grow by a fixed \
+20 ms a sweep, so the gaps are 2, 22, 42 ... 302 ms. A recovery tau of a few tens of \
+ms is therefore sampled by only two or three points on its rising phase and over-sampled \
+on its plateau, which biases the fit. If recovery in your cell is fast, shorten the \
+duration step (for example 2 ms start, 5 ms step) and run a second family with a coarse \
+step to pin the plateau; fit the two together. Or space the gaps in equal ratios in one \
+family: the gap's duration_ms = { log_from = 2, log_to = 302 } in place of its duration_ms \
+and duration_step_ms. Do not read a tau off a single family whose first informative point \
+is already half recovered.
+At a 3 s interval the Kv1-based D-type current stays inactivated throughout (it needs tens \
+of seconds; Storm 1988), which helps isolation but means a long pause mid-family changes \
+what you are measuring. Keep the interval constant and do not pause.
+P1 must inactivate I_A completely or the ratio has no meaning: check that the P1 transient \
+is absent when P1 is immediately repeated with a 2 ms gap. Recovery kinetics of Kv4 \
+channels are set by auxiliary subunits as much as by the pore subunit (Jerng et al. 2004; \
+Birnbaum et al. 2004), so tau is a property of the preparation. Series-resistance error at \
+the +40 mV pulses affects P1 and P2 equally only if the current amplitudes are equal - \
+which they are not, by construction - so the ratio is slightly compressed at short gaps.
+"""
+references = [
+  "Bekkers JM (2000) J Physiol 525:593-609. DOI 10.1111/j.1469-7793.2000.t01-1-00593.x (PMID 10856115)",
+  "Storm JF (1988) Nature 336:379-381. DOI 10.1038/336379a0 (PMID 3194020)",
+  "Storm JF (1990) Prog Brain Res 83:161-187. DOI 10.1016/s0079-6123(08)61248-0 (PMID 2203097)",
+  "Jackson AC, Bean BP (2007) J Neurosci 27:10785-10796. DOI 10.1523/JNEUROSCI.0935-07.2007 (PMID 17913912)",
+  "Jerng HH, Pfaffinger PJ, Covarrubias M (2004) Mol Cell Neurosci 27:343-369. DOI 10.1016/j.mcn.2004.06.011 (PMID 15555915)",
+  "Birnbaum SG, Varga AW, Yuan LL, Anderson AE, Sweatt JD, Schrader LA (2004) Physiol Rev 84:803-833. DOI 10.1152/physrev.00039.2003 (PMID 15269337)",
+  "Shah M, Mistry M, Marsh SJ, Brown DA, Delmas P (2002) J Physiol 544:29-37. DOI 10.1113/jphysiol.2002.028571 (PMID 12356878)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

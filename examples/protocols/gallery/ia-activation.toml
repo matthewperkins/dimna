@@ -1,0 +1,93 @@
+name        = "A-type K+: activation after a hyperpolarising prepulse"
+kind        = "segments"
+purpose     = "Total K+ current with I_A fully available; pair with ia-activation-prepulse-inactivated for subtraction"
+holding_mv  = -70
+sweeps      = 11
+interval_ms = 2500
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name        = "prepulse"
+level_mv    = -100       # removes I_A inactivation; confirm 300 ms is enough with the recovery family
+duration_ms = 300
+
+[[segment]]
+name          = "test"
+level_mv      = -60      # sweeps run -60 to +40 mV
+level_step_mv = 10
+duration_ms   = 150      # I_A decays with tau near 7 ms, so 150 ms also shows the sustained I_K
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 200
+
+[hints]
+isolates = """
+Nothing on its own: this is the CONTROL half of a pair. It gives the total voltage-gated \
+K+ current (transient I_A plus delayed rectifier I_K) with I_A fully recovered from \
+inactivation by the -100 mV prepulse. Run ia-activation-prepulse-inactivated.toml with \
+the same test steps and subtract it from this family trace by trace; the difference is \
+I_A. The peak of the difference current against test potential, divided by driving force \
+(E_K from the solutions) and normalised, gives the activation curve for a Boltzmann fit. \
+Reported Boltzmann parameters vary with preparation: peak activation V_half -18.8 mV, \
+k 16.6 mV in nucleated patches from rat layer 5 pyramidal neurones at 22-25 C \
+(Bekkers 2000), against an I_A activation midpoint near -44 mV in dissociated mouse \
+tuberomammillary neurones (Jackson & Bean 2007). In hippocampal CA1 pyramidal neurones \
+the somatic and dendritic I_A is carried mainly by Kv4 subunits (Hoffman et al. 1997; \
+Kim et al. 2005).
+"""
+block = [
+  "4-aminopyridine (4-AP), 3-5 mM bath, blocks I_A. IC50 for peak step-evoked I_A is about 1 mM in tuberomammillary neurones (Jackson & Bean 2007); 5 mM was used to define I_A in layer 5 nucleated patches (Bekkers 2000). NOT SELECTIVE and NOT WELL BEHAVED: 4-AP binds closed channels and must unbind before they can inactivate, so during slow depolarising ramps it ENHANCES subthreshold I_A more than 15-fold rather than blocking it (Jackson & Bean 2007). Use it on step protocols only, and read a 4-AP-sensitive current as a hypothesis, not a definition.",
+  "4-AP at low concentrations (tens to low hundreds of uM) preferentially hits the slowly inactivating D-type current rather than I_A. The D-current in CA1 is Kv1-based and alpha-dendrotoxin sensitive (Metz et al. 2007), and it recovers from inactivation over tens of seconds (Storm 1988), which is why an interval of a few seconds leaves it inactivated and a long rest brings it back.",
+  "TEA, 10-30 mM bath, blocks the delayed rectifier: 30 mM defined I_K in layer 5 nucleated patches (Bekkers 2000). NOT SELECTIVE: TEA blocks BK and, at much lower concentrations, the M-current (IC50 0.7-1.4 mM in cultured hippocampal neurones; Shah et al. 2002), so low-mM TEA is not an innocent background.",
+  "TTX, 0.5-1 uM bath, blocks voltage-gated Na+ current (Hille 2001).",
+  "Cd2+, 100-200 uM bath, removes Ca2+ current and with it the Ca2+-activated K+ currents (BK, SK) that contaminate depolarising steps; 200 uM blocks all three neuronal Ca2+ components (Fox et al. 1987). NOT SELECTIVE: divalents screen surface charge and can shift the voltage dependence of the very channels being measured - a reason to keep the divalent identical between the two families of the pair.",
+  "alpha-dendrotoxin, sub-micromolar, blocks Kv1-containing channels and so the D-current (Metz et al. 2007); useful if a slowly inactivating component confuses the subtraction."
+]
+solutions = """
+External: ACSF plus TTX and Cd2+, plus synaptic blockers in slice. Internal: K+-based, \
+e.g. KCl or K-gluconate 130-140 mM, HEPES 10 mM, EGTA 0.1-1 mM (or 5-10 mM if you want \
+Ca2+-activated currents suppressed from the inside too), Mg-ATP 2-4 mM, Na-GTP \
+0.3-0.5 mM, pH 7.2-7.3. Keep the internal and external K+ identical between the two \
+families of the pair so E_K and the driving force do not move.
+"""
+watch_for = """
+Space clamp is the dominant error for K+ currents in neurones with intact dendrites: \
+I_A in CA1 is densest in the distal dendrites (Hoffman et al. 1997), which the somatic \
+electrode does not clamp, so the somatically recorded activation curve is a mixture over \
+an uncontrolled voltage profile and is biased to more positive potentials with an \
+inflated slope factor (Bar-Yehuda & Korngreen 2008; Williams & Mitchell 2008). Nucleated \
+or outside-out patches, or acutely dissociated cells, are the honest way to get \
+parameters; in slice, treat the numbers as relative.
+Series-resistance error grows with current: an uncompensated 10 MOhm access resistance \
+passing 2 nA costs 20 mV, and the error is largest exactly where the current is largest, \
+which flattens and right-shifts the activation curve. Compensate 70-80 percent, record \
+the value, and report the peak currents you actually saw.
+The subtraction assumes the only difference between the two families is I_A availability. \
+It is never exactly true: see the companion file's watch_for for the residual I_K \
+inactivation introduced by the conditioning step. Check the subtraction is sane by \
+confirming the difference current is transient, decays with tau of a few ms to about \
+10 ms, and is abolished by the inactivating prepulse at all test potentials.
+"""
+references = [
+  "Bekkers JM (2000) J Physiol 525:593-609. DOI 10.1111/j.1469-7793.2000.t01-1-00593.x (PMID 10856115)",
+  "Jackson AC, Bean BP (2007) J Neurosci 27:10785-10796. DOI 10.1523/JNEUROSCI.0935-07.2007 (PMID 17913912)",
+  "Hoffman DA, Magee JC, Colbert CM, Johnston D (1997) Nature 387:869-875. DOI 10.1038/43119 (PMID 9202119)",
+  "Kim J, Wei DS, Hoffman DA (2005) J Physiol 569:41-57. DOI 10.1113/jphysiol.2005.095042 (PMID 16141270)",
+  "Metz AE, Spruston N, Martina M (2007) J Physiol 581:175-187. DOI 10.1113/jphysiol.2006.127068 (PMID 17317746)",
+  "Storm JF (1988) Nature 336:379-381. DOI 10.1038/336379a0 (PMID 3194020)",
+  "Shah M, Mistry M, Marsh SJ, Brown DA, Delmas P (2002) J Physiol 544:29-37. DOI 10.1113/jphysiol.2002.028571 (PMID 12356878)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Coetzee WA, Amarillo Y, Chiu J, Chow A, Lau D, McCormack T, Moreno H, Nadal MS, Ozaita A, Pountney D, Saganich M, Vega-Saenz de Miera E, Rudy B (1999) Ann N Y Acad Sci 868:233-285. DOI 10.1111/j.1749-6632.1999.tb11293.x (PMID 10414301)",
+  "Jerng HH, Pfaffinger PJ, Covarrubias M (2004) Mol Cell Neurosci 27:343-369. DOI 10.1016/j.mcn.2004.06.011 (PMID 15555915)",
+  "Birnbaum SG, Varga AW, Yuan LL, Anderson AE, Sweatt JD, Schrader LA (2004) Physiol Rev 84:803-833. DOI 10.1152/physrev.00039.2003 (PMID 15269337)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]

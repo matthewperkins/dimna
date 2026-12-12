@@ -1,0 +1,70 @@
+name        = "General: passive check (input resistance and capacitance)"
+kind        = "segments"
+purpose     = "Small hyperpolarising steps for leak-subtractable input resistance, membrane capacitance and access resistance"
+holding_mv  = -70
+sweeps      = 5
+interval_ms = 1000
+repeats     = 3          # three passes, averaged, to beat the noise on a small step
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 100
+
+[[segment]]
+name          = "step"
+level_mv      = -72      # sweeps run -72 to -80 mV in 2 mV steps
+level_step_mv = -2
+duration_ms   = 200
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 200
+
+[hints]
+isolates = """
+The passive properties, and nothing else: the steps are 2 to 10 mV hyperpolarising from \
+-70 mV, which is below the activation range of every current in this gallery except a \
+trace of I_h and the standing Kir conductance. Three numbers come out of it. (1) INPUT \
+RESISTANCE: plot steady-state current at the end of the step against step potential and \
+take the reciprocal of the slope - using five small steps and a linear fit is better than \
+one step divided by one voltage, because it exposes any curvature (which means something \
+is gating and the steps are not small enough). (2) MEMBRANE CAPACITANCE: integrate the \
+capacity transient at step onset after subtracting the steady-state current, and divide by \
+the voltage step; or fit the transient with an exponential and take C = tau / R_access. \
+(3) ACCESS RESISTANCE: the peak of the capacity transient divided into the voltage step. \
+Run it at the start and end of every recording and keep the numbers with the data - a \
+20 percent change in access resistance invalidates the comparison between an early and a \
+late family.
+"""
+block = [
+  "None. This family is deliberately drug-free so that it can be repeated identically at any point in an experiment, in any solution, as the cell's health record.",
+  "If the cell has prominent I_h, even a 10 mV hyperpolarising step can show a small slow sag; ZD7288 (10-50 uM) or Cs+ (1-5 mM) will flatten it (Harris & Constanti 1995; McCormick & Pape 1990), but for a routine passive check it is better to measure the sag and note it than to add a drug."
+]
+solutions = "Whatever the experiment is in. The value of this family is that it is comparable within a recording, not between solutions."
+watch_for = """
+A 2 mV step on a 200 MOhm cell is 10 pA: the measurement is noise-limited, which is why \
+repeats = 3 and five step sizes are specified rather than a single step. If the current is \
+dominated by noise, increase the step range rather than the gain.
+THE CAPACITANCE FROM THIS FAMILY IS NOT A CLEAN NUMBER in a neurone with dendrites. The \
+charging transient is multi-exponential because the dendrites charge through axial \
+resistance, so a single-exponential fit gives an apparent capacitance that underestimates \
+total membrane area and depends on how much of the transient you fit. Report what you \
+measured and how (integral over a stated window, or fit over a stated range), not just a \
+number in pF. The amplifier's own whole-cell compensation reading is a different estimate \
+again and the two will not agree.
+Do not compensate capacitance or series resistance away before running this family if you \
+intend to measure them from it; the amplifier's compensation removes exactly the signal \
+you want. Run it once uncompensated, then compensate for the real families.
+A drifting holding current between the start and end of a recording is the most sensitive \
+early sign of a failing seal or a dying cell - more sensitive than input resistance, which \
+can rise as a cell seals over and falls as it leaks.
+"""
+references = [
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA",
+  "Harris NC, Constanti A (1995) J Neurophysiol 74:2366-2378. DOI 10.1152/jn.1995.74.6.2366 (PMID 8747199)",
+  "McCormick DA, Pape HC (1990) J Physiol 431:291-318. DOI 10.1113/jphysiol.1990.sp018331 (PMID 1712843)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)"
+]

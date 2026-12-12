@@ -1,0 +1,88 @@
+name        = "Delayed rectifier K+: activation with I_A removed"
+kind        = "segments"
+purpose     = "Sustained K+ current activation family; a short depolarised prepulse removes I_A first"
+holding_mv  = -70
+sweeps      = 11
+interval_ms = 4000
+repeats     = 1
+
+[[segment]]
+name        = "baseline"
+level_mv    = "hold"
+duration_ms = 50
+
+[[segment]]
+name        = "inactivate I_A"
+level_mv    = -30        # I_A inactivates within a few ms here; I_K barely
+duration_ms = 100
+
+[[segment]]
+name          = "test"
+level_mv      = -50      # sweeps run -50 to +50 mV
+level_step_mv = 10
+duration_ms   = 500      # long, so the sustained level is reached and the slow decay is visible
+
+[[segment]]
+name        = "return"
+level_mv    = "hold"
+duration_ms = 300
+
+[hints]
+isolates = """
+The delayed rectifier (sustained, slowly inactivating) K+ current, I_K, with the fast \
+transient I_A removed by the 100 ms prepulse to -30 mV. The separation rests on the \
+difference in inactivation rates: I_A inactivates with tau about 7 ms while I_K \
+inactivates bi-exponentially with time constants near 460 ms and 4.2 s, both only weakly \
+voltage dependent, in nucleated patches from rat layer 5 pyramidal neurones at 22-25 C \
+(Bekkers 2000). Analyse as the current at the end of the 500 ms step against test \
+potential, converted to conductance with the K+ driving force and fitted with a Boltzmann: \
+peak activation V_half -9.6 mV with k 13.2 mV for I_K in that preparation, against \
+-18.8 mV and 16.6 mV for I_A (Bekkers 2000). The 500 ms step also lets you fit the slow \
+inactivation; its steady-state inactivation V_half was -66.6 mV with k -9.2 mV, so a \
+-70 mV holding already leaves a substantial fraction inactivated (Bekkers 2000) - worth \
+knowing before you call the amplitude a density.
+"""
+block = [
+  "TEA, 10-30 mM bath, blocks the delayed rectifier: 30 mM defined I_K in layer 5 nucleated patches (Bekkers 2000). NOT SELECTIVE AND NOT SUBTLE: TEA blocks BK channels and, at far lower concentrations, the M-current (IC50 0.7 mM in 70 percent of cultured hippocampal pyramidal neurones and 1.4 mM in the rest; Shah et al. 2002), so a low-mM TEA background silently removes M-current. If you are comparing I_K across conditions, keep TEA out of the background and use it only as the identifying block.",
+  "4-aminopyridine, 3-5 mM bath, blocks I_A and should leave most of I_K (Bekkers 2000; IC50 about 1 mM for I_A; Jackson & Bean 2007). Useful as a cross-check that the prepulse has done its job: if 4-AP removes more current than the prepulse did, the prepulse was too short or too negative.",
+  "alpha-dendrotoxin, sub-micromolar, blocks Kv1-containing channels and so the slowly inactivating D-type current (Metz et al. 2007), which otherwise sits inside what this family calls I_K. The D-current recovers from inactivation over tens of seconds (Storm 1988), so at a 4 s interval it is partly inactivated throughout the family - a confound that changes with the interval you choose.",
+  "TTX, 0.5-1 uM bath (Hille 2001).",
+  "Cd2+, 100-200 uM bath, removes Ca2+ current and with it BK and SK contributions to the sustained outward current (Fox et al. 1987). NOT SELECTIVE; divalents can shift gating. Removing BK matters here: a Ca2+-activated outward current rising over hundreds of ms is easily mistaken for delayed rectifier."
+]
+solutions = """
+External: ACSF with TTX and Cd2+ (or a Ca2+-free, Mg2+-substituted external if you want \
+BK and SK gone entirely), plus synaptic blockers in slice. Internal: K+-based, KCl or \
+K-gluconate 130-140 mM, HEPES 10 mM, EGTA 5-10 mM (high, to suppress Ca2+-activated K+ \
+current from the inside), Mg-ATP 2-4 mM, Na-GTP 0.3-0.5 mM, pH 7.2-7.3. Keep K+ on both \
+sides fixed: the whole analysis depends on a known E_K.
+"""
+watch_for = """
+'DELAYED RECTIFIER' IS A WASTEBASKET. What survives the prepulse is a mixture of Kv2, Kv1 \
+and Kv3 currents plus whatever Ca2+-activated current the solutions did not remove, and \
+the mixture differs between cell types and between soma and dendrite (Coetzee et al. 1999; \
+Storm 1990). Fitted Boltzmann parameters describe that mixture, not a channel.
+The 100 ms prepulse to -30 mV costs about 20 percent of the fast-inactivating component of \
+I_K, taking the Bekkers (2000) 460 ms time constant at face value, so the amplitudes here \
+are systematically low. The prepulse also leaves a standing outward current at the moment \
+the test step begins; measure test current above the pre-step baseline.
+SERIES RESISTANCE IS THE DOMINANT ERROR at the positive end of this family - outward K+ \
+currents are the largest currents a neurone produces. Compensate hard, keep the peak under \
+a nanoamp or two if the cell allows, and treat the +30 to +50 mV points as compressed.
+SPACE CLAMP. Measuring an activation curve for a dendritic conductance from the soma is \
+not possible in a cell with intact dendrites (Bar-Yehuda & Korngreen 2008; Williams & \
+Mitchell 2008); for parameters, use nucleated or outside-out patches or dissociated cells \
+as Bekkers (2000) did.
+"""
+references = [
+  "Bekkers JM (2000) J Physiol 525:593-609. DOI 10.1111/j.1469-7793.2000.t01-1-00593.x (PMID 10856115)",
+  "Coetzee WA, Amarillo Y, Chiu J, Chow A, Lau D, McCormack T, Moreno H, Nadal MS, Ozaita A, Pountney D, Saganich M, Vega-Saenz de Miera E, Rudy B (1999) Ann N Y Acad Sci 868:233-285. DOI 10.1111/j.1749-6632.1999.tb11293.x (PMID 10414301)",
+  "Storm JF (1990) Prog Brain Res 83:161-187. DOI 10.1016/s0079-6123(08)61248-0 (PMID 2203097)",
+  "Storm JF (1988) Nature 336:379-381. DOI 10.1038/336379a0 (PMID 3194020)",
+  "Metz AE, Spruston N, Martina M (2007) J Physiol 581:175-187. DOI 10.1113/jphysiol.2006.127068 (PMID 17317746)",
+  "Jackson AC, Bean BP (2007) J Neurosci 27:10785-10796. DOI 10.1523/JNEUROSCI.0935-07.2007 (PMID 17913912)",
+  "Shah M, Mistry M, Marsh SJ, Brown DA, Delmas P (2002) J Physiol 544:29-37. DOI 10.1113/jphysiol.2002.028571 (PMID 12356878)",
+  "Fox AP, Nowycky MC, Tsien RW (1987) J Physiol 394:149-172. DOI 10.1113/jphysiol.1987.sp016864 (PMID 2451016)",
+  "Bar-Yehuda D, Korngreen A (2008) J Neurophysiol 99:1127-1136. DOI 10.1152/jn.01232.2007 (PMID 18184885)",
+  "Williams SR, Mitchell SJ (2008) Nat Neurosci 11:790-798. DOI 10.1038/nn.2137 (PMID 18552844)",
+  "Hille B (2001) Ion Channels of Excitable Membranes, 3rd ed. Sinauer Associates, Sunderland MA"
+]
