@@ -7,6 +7,11 @@
 //!
 //! Strings are basic strings with \" and \\ escapes. Anything else is a syntax error with a
 //! line number. (dimna only reads config; meta.toml is written by `record.zig`.)
+//!
+//! `parseWith(.., .{ .extended = true })` reads a little more, for protocol files (which
+//! carry prose): a text over several lines in `"""` (a `\` at a line's end joins it to the
+//! next, as in TOML), a list of texts, a list over several lines, and a table on one line
+//! in `{ }` of numbers, texts and true / false. The config is read without them, as ever.
 
 const std = @import("std");
 
@@ -15,6 +20,20 @@ pub const Value = union(enum) {
     number: f64,
     boolean: bool,
     numbers: []const f64,
+    /// A list of texts (extended only).
+    strings: []const []const u8,
+    /// `{ key = value, ... }` on one line (extended only): numbers, texts, true or false.
+    table: []const Pair,
+};
+
+pub const Pair = struct {
+    key: []const u8,
+    value: Value,
+};
+
+pub const Options = struct {
+    /// Multi-line texts, lists of texts and lists over several lines, tables in { }.
+    extended: bool = false,
 };
 
 pub const Entry = struct {
@@ -137,13 +156,7 @@ fn parseValue(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostics) E
             if (c == '\\') {
                 i += 1;
                 if (i >= text.len - 1) return bad(diag, "the text is not closed: its last \" has a \\ before it", .{});
-                c = switch (text[i]) {
-                    '"' => '"',
-                    '\\' => '\\',
-                    'n' => '\n',
-                    't' => '\t',
-                    else => return bad(diag, "\\{c} in a text: only \\\", \\\\, \\n and \\t are read (a \\ itself is written \\\\)", .{text[i]}),
-                };
+                c = try escaped(text[i], diag);
             } else if (c == '"') return bad(diag, "a \" in the middle of a text (inside one it is written \\\"), or something after the text's end", .{});
             try out.append(arena, c);
         }
@@ -162,11 +175,144 @@ fn parseValue(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostics) E
         return bad(diag, "'{s}' is not a number, true, false, a list in [ ] or a text in quotes (a text needs \" around it)", .{text}) };
 }
 
+fn escaped(c: u8, diag: ?*Diagnostics) Error!u8 {
+    return switch (c) {
+        '"' => '"',
+        '\\' => '\\',
+        'n' => '\n',
+        't' => '\t',
+        else => bad(diag, "\\{c} in a text: only \\\", \\\\, \\n and \\t are read (a \\ itself is written \\\\)", .{c}),
+    };
+}
+
+/// Where the `"""` that closes a text over several lines is in `text`, its escapes passed
+/// over; null if it is not there.
+fn tripleClose(text: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\') {
+            i += 1;
+        } else if (std.mem.startsWith(u8, text[i..], "\"\"\"")) return i;
+    }
+    return null;
+}
+
+/// The text between `"""` and `"""`, as it reads: a line break just after the opening
+/// one dropped, a `\` at a line's end joining it to the next line's first character
+/// that is not a space, and the escapes of a text.
+fn multilineString(arena: std.mem.Allocator, raw: []const u8, diag: ?*Diagnostics) Error![]const u8 {
+    var body = raw;
+    if (std.mem.startsWith(u8, body, "\r\n")) body = body[2..] else if (std.mem.startsWith(u8, body, "\n")) body = body[1..];
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        const c = body[i];
+        if (c == '\r') continue;
+        if (c != '\\') {
+            try out.append(arena, c);
+            continue;
+        }
+        i += 1;
+        if (i >= body.len) return bad(diag, "a text in \"\"\" ends with a \\", .{});
+        // A \ with nothing but spaces after it on its line: the line goes on in the next.
+        var j = i;
+        while (j < body.len and (body[j] == ' ' or body[j] == '\t')) j += 1;
+        if (j < body.len and (body[j] == '\n' or body[j] == '\r')) {
+            while (j < body.len and std.ascii.isWhitespace(body[j])) j += 1;
+            i = j -% 1;
+            continue;
+        }
+        try out.append(arena, try escaped(body[i], diag));
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// Splits `text` at the commas that are not in a text.
+fn splitTopLevel(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostics) Error![]const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var in_string = false;
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (in_string) {
+            if (c == '\\') i += 1 else if (c == '"') in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == ',') {
+            try parts.append(arena, std.mem.trim(u8, text[start..i], " \t\r\n"));
+            start = i + 1;
+        }
+    }
+    if (in_string) return bad(diag, "a text in the list or table is not closed with a \"", .{});
+    const last = std.mem.trim(u8, text[start..], " \t\r\n");
+    if (last.len > 0) try parts.append(arena, last);
+    return parts.toOwnedSlice(arena);
+}
+
+/// A list in [ ] (its brackets taken off): of numbers, or of texts; not of both.
+fn parseList(arena: std.mem.Allocator, inner: []const u8, diag: ?*Diagnostics) Error!Value {
+    const parts = try splitTopLevel(arena, inner, diag);
+    var numbers: std.ArrayList(f64) = .empty;
+    var strings: std.ArrayList([]const u8) = .empty;
+    for (parts) |part| {
+        if (part.len == 0) return bad(diag, "two commas with nothing between them in a list", .{});
+        if (part[0] == '"') {
+            const v = try parseValue(arena, part, diag);
+            try strings.append(arena, v.string);
+        } else try numbers.append(arena, std.fmt.parseFloat(f64, part) catch return bad(diag, "'{s}' in a list is not a number or a text in quotes", .{part}));
+        if (numbers.items.len > 0 and strings.items.len > 0) return bad(diag, "a list holds numbers or texts, not both", .{});
+    }
+    if (strings.items.len > 0) return .{ .strings = try strings.toOwnedSlice(arena) };
+    return .{ .numbers = try numbers.toOwnedSlice(arena) };
+}
+
+/// A table in { } on one line (its braces taken off): `key = value` pairs, each value a
+/// number, a text, or true or false.
+fn parseInlineTable(arena: std.mem.Allocator, inner: []const u8, diag: ?*Diagnostics) Error!Value {
+    const parts = try splitTopLevel(arena, inner, diag);
+    var pairs: std.ArrayList(Pair) = .empty;
+    for (parts) |part| {
+        const eq = std.mem.indexOfScalar(u8, part, '=') orelse return bad(diag, "'{s}' in {{ }} is not key = value", .{part});
+        const key = std.mem.trim(u8, part[0..eq], " \t");
+        if (key.len == 0) return bad(diag, "no key before an = in {{ }}", .{});
+        const vt = std.mem.trim(u8, part[eq + 1 ..], " \t");
+        if (vt.len > 0 and (vt[0] == '[' or vt[0] == '{')) return bad(diag, "{s} in {{ }} is a number, a text or true or false: not a list or a table", .{key});
+        const v = try parseValue(arena, vt, diag);
+        for (pairs.items) |p| if (std.mem.eql(u8, p.key, key)) return bad(diag, "'{s}' is set twice in {{ }}", .{key});
+        try pairs.append(arena, .{ .key = try arena.dupe(u8, key), .value = v });
+    }
+    return .{ .table = try pairs.toOwnedSlice(arena) };
+}
+
+/// Whether the brackets of a list are closed in `text`, texts passed over.
+fn bracketsClosed(text: []const u8) bool {
+    var depth: i32 = 0;
+    var in_string = false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (in_string) {
+            if (c == '\\') i += 1 else if (c == '"') in_string = false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '[') {
+            depth += 1;
+        } else if (c == ']') depth -= 1;
+    }
+    return depth <= 0 and !in_string;
+}
+
 /// Parses `text`. Everything returned lives in `arena`. After `error.Syntax`, `diag` (if
 /// given) holds the line of the error, the line itself and what is wrong with it. A
 /// `[table]` that is there twice and a key that is set twice in one table are errors: which
 /// of the two was meant cannot be known.
 pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostics) Error!Document {
+    return parseWith(arena, text, diag, .{});
+}
+
+/// `parse`, with `options`.
+pub fn parseWith(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostics, options: Options) Error!Document {
     var entries: std.ArrayList(Entry) = .empty;
     var table: []const u8 = "";
     var index: usize = 0;
@@ -212,14 +358,56 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8, diag: ?*Diagnostics) Er
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse return bad(diag, "neither a [table] nor key = value: there is no =", .{});
         const key = std.mem.trim(u8, line[0..eq], " \t");
         if (key.len == 0) return bad(diag, "no key before the =", .{});
-        const value = try parseValue(arena, std.mem.trim(u8, line[eq + 1 ..], " \t"), diag);
+        const value_text = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        const start_line = line_no;
+        const value: Value = if (!options.extended) try parseValue(arena, value_text, diag) else if (std.mem.startsWith(u8, value_text, "\"\"\"")) blk: {
+            // From the raw line: a # in the text is the text's.
+            const raw_eq = std.mem.indexOfScalar(u8, raw, '=').?;
+            const open = std.mem.indexOfPos(u8, raw, raw_eq, "\"\"\"").? + 3;
+            var body: std.ArrayList(u8) = .empty;
+            var rest = raw[open..];
+            while (true) {
+                if (tripleClose(rest)) |close| {
+                    try body.appendSlice(arena, rest[0..close]);
+                    const after = std.mem.trim(u8, stripComment(rest[close + 3 ..]), " \t\r");
+                    if (after.len > 0) return bad(diag, "something after the \"\"\" that closes the text", .{});
+                    break;
+                }
+                try body.appendSlice(arena, rest);
+                try body.append(arena, '\n');
+                rest = lines.next() orelse {
+                    if (diag) |d| d.line = start_line;
+                    return bad(diag, "the text that starts with \"\"\" is never closed with \"\"\"", .{});
+                };
+                line_no += 1;
+            }
+            break :blk .{ .string = try multilineString(arena, body.items, diag) };
+        } else if (value_text.len > 0 and value_text[0] == '[') blk: {
+            var list: std.ArrayList(u8) = .empty;
+            try list.appendSlice(arena, value_text);
+            while (!bracketsClosed(list.items)) {
+                const next = lines.next() orelse {
+                    if (diag) |d| d.line = start_line;
+                    return bad(diag, "the list that starts with [ is never closed with a ]", .{});
+                };
+                line_no += 1;
+                try list.append(arena, '\n');
+                try list.appendSlice(arena, std.mem.trim(u8, stripComment(next), " \t\r"));
+            }
+            const whole = std.mem.trim(u8, list.items, " \t\r\n");
+            if (whole[whole.len - 1] != ']') return bad(diag, "something after the ] that closes the list", .{});
+            break :blk try parseList(arena, whole[1 .. whole.len - 1], diag);
+        } else if (value_text.len > 0 and value_text[0] == '{') blk: {
+            if (value_text[value_text.len - 1] != '}') return bad(diag, "the table that starts with {{ is not closed with a }} on the same line", .{});
+            break :blk try parseInlineTable(arena, value_text[1 .. value_text.len - 1], diag);
+        } else try parseValue(arena, value_text, diag);
         for (entries.items) |*e| {
             if (e.index == index and std.mem.eql(u8, e.table, table) and std.mem.eql(u8, e.key, key))
                 return bad(diag, "'{s}' is set twice{s}{s}{s} (first on line {d}): which is meant cannot be known", .{
                     key, if (table.len > 0) " in [" else "", table, if (table.len > 0) "]" else "", e.line,
                 });
         }
-        try entries.append(arena, .{ .table = table, .index = index, .key = try arena.dupe(u8, key), .value = value, .line = line_no });
+        try entries.append(arena, .{ .table = table, .index = index, .key = try arena.dupe(u8, key), .value = value, .line = start_line });
     }
     return .{ .entries = try entries.toOwnedSlice(arena) };
 }
@@ -317,4 +505,69 @@ test "a syntax error is said in words, with the line as it stands; a table or a 
     try testing.expectEqual(2, doc.count("panel"));
     try testing.expectEqual(4, doc.entry("panel", 1, "scale").?.line);
     try testing.expectEqual(null, doc.entry("panel", 2, "scale"));
+}
+
+test "extended: texts over several lines, lists of texts and over several lines, tables in { }; the plain reader takes none of them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text =
+        \\purpose = "short" # a comment
+        \\isolates = """
+        \\The first line, \
+        \\   joined; a # is the text's.
+        \\A second line with \"quotes\"."""
+        \\inline = """on one line"""   # after it
+        \\block = [
+        \\  "one, with a comma", # a comment
+        \\  "two",
+        \\]
+        \\levels = [-110, -100,
+        \\   -90]
+        \\[[segment]]
+        \\duration_ms = { log_from = 2, log_to = 1000, n = 9 }
+        \\level_mv = "hold"
+    ;
+    var diag: Diagnostics = .{};
+    const doc = try parseWith(a, text, &diag, .{ .extended = true });
+    try testing.expectEqualStrings("short", doc.string("", 0, "purpose").?);
+    try testing.expectEqualStrings("The first line, joined; a # is the text's.\nA second line with \"quotes\".", doc.string("", 0, "isolates").?);
+    try testing.expectEqual(2, doc.entry("", 0, "isolates").?.line);
+    try testing.expectEqualStrings("on one line", doc.string("", 0, "inline").?);
+    const block = doc.get("", 0, "block").?.strings;
+    try testing.expectEqual(2, block.len);
+    try testing.expectEqualStrings("one, with a comma", block[0]);
+    try testing.expectEqualStrings("two", block[1]);
+    try testing.expectEqualSlices(f64, &.{ -110, -100, -90 }, doc.numbers("", 0, "levels").?);
+    const t = doc.get("segment", 0, "duration_ms").?.table;
+    try testing.expectEqual(3, t.len);
+    try testing.expectEqualStrings("log_from", t[0].key);
+    try testing.expectEqual(2, t[0].value.number);
+    try testing.expectEqual(9, t[2].value.number);
+    try testing.expectEqual(14, doc.entry("segment", 0, "duration_ms").?.line);
+    try testing.expectEqualStrings("hold", doc.string("segment", 0, "level_mv").?);
+
+    // What is wrong is said with the line it begins on.
+    const cases = [_]struct { text: []const u8, line: usize, what: []const u8 }{
+        .{ .text = "a = 1\nb = \"\"\"never\nclosed\n", .line = 2, .what = "the text that starts with \"\"\" is never closed with \"\"\"" },
+        .{ .text = "a = [1,\n2\n", .line = 1, .what = "the list that starts with [ is never closed with a ]" },
+        .{ .text = "a = [1, \"x\"]", .line = 1, .what = "a list holds numbers or texts, not both" },
+        .{ .text = "a = { b = 1, b = 2 }", .line = 1, .what = "'b' is set twice in { }" },
+        .{ .text = "a = { b = 1", .line = 1, .what = "the table that starts with { is not closed with a } on the same line" },
+        .{ .text = "a = { b = [1] }", .line = 1, .what = "b in { } is a number, a text or true or false: not a list or a table" },
+        .{ .text = "a = \"\"\"x\"\"\" y", .line = 1, .what = "something after the \"\"\" that closes the text" },
+    };
+    for (cases) |c| {
+        var d: Diagnostics = .{};
+        try testing.expectError(error.Syntax, parseWith(a, c.text, &d, .{ .extended = true }));
+        try testing.expectEqual(c.line, d.line);
+        try testing.expectEqualStrings(c.what, d.what());
+    }
+    // The config's reader: as before.
+    try testing.expectError(error.Syntax, parse(a, "a = \"\"\"x\"\"\"", null));
+    try testing.expectError(error.Syntax, parse(a, "a = [\"x\"]", null));
+    try testing.expectError(error.Syntax, parse(a, "a = { b = 1 }", null));
+    var d: Diagnostics = .{};
+    try testing.expectError(error.Syntax, parse(a, "a = [1,\n2]", &d));
+    try testing.expectEqualStrings("the list that starts with [ is not closed with a ] on the same line", d.what());
 }

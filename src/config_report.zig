@@ -84,6 +84,19 @@ pub fn valueText(buf: []u8, value: toml.Value) []const u8 {
                 for (list, 0..) |n, i| w.print("{s}{d}", .{ if (i > 0) ", " else "", n }) catch break :blk false;
                 w.writeAll("]") catch break :blk false;
             },
+            .strings => |list| {
+                w.writeAll("[") catch break :blk false;
+                for (list, 0..) |t, i| w.print("{s}\"{s}\"", .{ if (i > 0) ", " else "", t }) catch break :blk false;
+                w.writeAll("]") catch break :blk false;
+            },
+            .table => |pairs| {
+                w.writeAll("{ ") catch break :blk false;
+                for (pairs, 0..) |p, i| {
+                    var inner: [64]u8 = undefined;
+                    w.print("{s}{s} = {s}", .{ if (i > 0) ", " else "", p.key, valueText(&inner, p.value) }) catch break :blk false;
+                }
+                w.writeAll(" }") catch break :blk false;
+            },
         }
         break :blk true;
     };
@@ -98,6 +111,8 @@ pub const Kind = enum {
     number,
     boolean,
     numbers,
+    strings,
+    table,
     /// Read by its own code, which says what is wrong with it.
     any,
 
@@ -107,6 +122,8 @@ pub const Kind = enum {
             .number => .number,
             .boolean => .boolean,
             .numbers => .numbers,
+            .strings => .strings,
+            .table => .table,
         };
     }
 
@@ -117,6 +134,8 @@ pub const Kind = enum {
             .number => "a number",
             .boolean => "true or false",
             .numbers => "a list of numbers in [ ]",
+            .strings => "a list of texts in [ ]",
+            .table => "a table in { }",
             .any => "a value",
         };
     }
