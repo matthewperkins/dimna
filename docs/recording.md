@@ -60,6 +60,18 @@ append-only; `meta.toml` describes everything and is replaced atomically.
 | `events.tsv` | `sample<TAB>kind<TAB>text` |
 | `meta.toml` | channels, scales, headstages, board, settings; `[final]` only after a clean stop |
 
+The lines of `events.tsv` are in the order of their samples, never going back; lines of
+one sample are in the order they were made. The recorder holds each line until the
+samples it has written are two seconds past it, and then writes the held lines in sample
+order: lines come to it out of order (the acquisition thread writes a change of a scale
+at the sample it holds from, and the amplifier's line about the same change at the
+earlier sample being read when that line arrived). So a recording that is cut off
+without a clean stop can lack its last two seconds of lines. A line that comes more
+than two seconds late is written at once, out of order, and the log says so; none has
+been seen. Lines after the `stop` line, if any, are of samples after the recording's
+end (a protocol's `completed`, say). `tools/dimna_read.py` sorts the lines by sample
+all the same (stably), as recordings made before 2026-12-12 are not in order.
+
 `meta.toml` names the format `format = "dimna-recording"`, `format_version = 1`. Recordings
 made before the program was renamed from oEZ say `oez-recording`, in the same version 1;
 `tools/dimna_read.py` reads both.

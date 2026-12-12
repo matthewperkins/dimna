@@ -88,6 +88,9 @@ Cell and above the Protocol. Folded it is one line:
 ▸ Amplifier   VC · 500 MΩ · gain 1 · 10 kHz · hold 0 mV
 ```
 
+In a narrow column the line goes on under itself, broken only between its parts, so
+that `hold -70 mV` is never split.
+
 Its heading opens it: every setting of the table above, and the meters. In voltage
 clamp, with the amplifier answering, four of the rows have `-` and `+` buttons: holding,
 gain, filter and command (see [What dimna sets](#what-dimna-sets)). With no amplifier
@@ -104,6 +107,30 @@ each ("Run refused: see the log"); and at the very last the section folds again,
 the line "no room for its settings in a window this low". The Protocol below it always
 stays in the window. A change pending, its Apply, and Run are never under the window's
 edge.
+
+A change pending wins the room. While a value is pending or being typed, and once a
+value has been stepped, typed or set in the section, until the next Run, a section left
+to fold itself is kept as one opened by its heading is, except that what cannot be set
+gives way first: the rest of the column (the hints, the Cell's numbers, the protocol's
+values, the plot) gives way before the rows that can be set, so the section does not
+fold after a set and the pending line stays under its row. Where even that leaves no
+room, or the section was folded by its heading, the pending value is said in a line of
+its own under the section's heading, with Apply and discard:
+
+```
+▸ Amplifier   VC · 500 MΩ · gain 1 · 10 kHz · hold 0 mV
+holding: was 0 mV, will be -7 mV      Apply  Enter     discard  Esc
+```
+
+That holds for the holding a segments protocol offers at Run too
+([ced1401.md](ced1401.md#segments-protocols-potentials-at-the-cell)).
+
+Enter and Apply send only a value whose "was, will be" line the last frame drew inside
+the window. Otherwise, as in a window too low even for that line, or with Enter pressed
+before the frame that draws it, nothing is sent, the value stays pending, and the
+section says "not sent: the change was not on the screen". On the rig, 2026-12-12, before this rule, a typed holding of
+-7 mV was pending for 3 s with its line folded away and was sent by a second Enter
+unseen.
 
 ### The holding, over the panels
 
@@ -125,6 +152,18 @@ it silent, the potential is "not known" and the band says why; the current is sh
 all the same. In current clamp the band shows the primary output's mean in its own
 units, not as a holding current, and the holding current the amplifier injects; in I=0,
 "none in I=0".
+
+**The band against the amplifier's meter.** On the rig (2026-12-12, model cell, gain
+1, 2000 pA/V) the band read 2.0 to 3.3 pA more negative than the amplifier's own meter
+of the current, at every holding from -55 to +10 mV: an offset that stays, since the
+two agree on the slope (520 against 525 MΩ). About 1.8 pA of it is the 1401's: its ADC
+reads -0.92 mV with the input driven by nothing, and -0.92 mV at 2000 pA/V is -1.8 pA
+(at a gain of 20 it would be a tenth of that). The rest is an offset at or after the
+amplifier's output stage: the current at gain 1 and at gains 20 to 50 differs by
+2.3 pA, about -1.15 mV at the output. dimna takes nothing off: the band is the mean of
+the samples as recorded, so it agrees with the recording to 0.1 pA, and a change of
+the holding current is right while its absolute value carries these offsets. There is
+no "zero" for it yet.
 
 **Whether the holding is applied.** The amplifier cannot be asked whether its holding
 is switched on: Commander's "off" sends 0, and that reads as a holding of 0 mV. As a
@@ -233,7 +272,7 @@ was 10 kHz, will be 6 kHz      Apply  Enter     discard  Esc
 
 Apply, or Enter, sends it; discard, or Esc, lets it go. A click on the holding's value
 lets you type one, in mV; Enter makes it pending, and Enter again sends it. One setting
-is pending at a time. Each set is a line of the log and of `events.tsv`:
+is pending at a time. Nothing is sent whose line was not on the screen (see above). Each set is a line of the log and of `events.tsv`:
 
 ```
 multiclamp ch1 set holding 0 mV -> -60 mV (by dimna; sent <I1A-1792>)
@@ -250,7 +289,7 @@ A press is refused, and the section says why, when:
 The holding can be changed with the test pulse on, as at the rig.
 
 There is one function that sends a set, and one place that calls it: Apply (or Enter)
-in the Amplifier section. Nothing is set when the config is read, when dimna starts,
+in the Amplifier section, once its line was drawn. Nothing is set when the config is read, when dimna starts,
 when the amplifier is found again, when a protocol starts, or from `dimna-headless`. A
 second list of allowed commands holds exactly the set commands above, with their
 ranges, and a test holds every other set command of the protocol notes against it.

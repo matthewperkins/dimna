@@ -325,15 +325,18 @@ test "one way to a set of the amplifier: a press in the Amplifier section; none 
     try testing.expectEqual(1, Count.of("mc.setSetting(amp, ch, what)", "multiclamp_poll.zig"));
     // `serve` runs only for an `ask`: when no thread runs, and on the thread when asked.
     try testing.expectEqual(2, Count.of("self.serve(", "multiclamp_poll.zig"));
-    // The `ask` with a set is in `ampApply`, which a press calls: Apply, Enter while a
-    // value is pending, and a script's step (only with the imitated amplifier, or in a
-    // run for the rig's check).
+    // The `ask` with a set is in `ampSend`, which `ampApply` calls (a press: Apply, or
+    // Enter while a value is pending, and only once its line was drawn) and a script's
+    // step (only with the imitated amplifier, or in a run for the rig's check).
     const patch = scanned_files[10][1];
-    const apply_at = std.mem.indexOf(u8, patch, "pub fn ampApply(self: *Patch) void {").?;
-    const next_fn = std.mem.indexOfPos(u8, patch, apply_at + 10, "\n    pub fn ").?;
+    const send_at = std.mem.indexOf(u8, patch, "fn ampSend(self: *Patch) void {").?;
+    const next_fn = std.mem.indexOfPos(u8, patch, send_at + 10, "\n    pub fn ").?;
     const ask_at = std.mem.indexOf(u8, patch, "ask(.{ .set").?;
-    try testing.expect(ask_at > apply_at and ask_at < next_fn);
-    try testing.expectEqual(3, Count.of("ampApply()", "gui/patch.zig"));
+    try testing.expect(ask_at > send_at and ask_at < next_fn);
+    try testing.expectEqual(2, Count.of("ampSend()", "gui/patch.zig"));
+    try testing.expectEqual(1, Count.of("self.ampSend();\n    }\n\n    /// The pending value sent", "gui/patch.zig"));
+    try testing.expectEqual(1, Count.of("if (self.amp_pending != null) self.ampSend();", "gui/patch.zig"));
+    try testing.expectEqual(2, Count.of("ampApply()", "gui/patch.zig"));
     try testing.expectEqual(1, Count.of("if (ui.button(\"Apply   Enter\", true)) self.ampApply();", "gui/patch.zig"));
     try testing.expect(std.mem.indexOf(u8, patch, "if (!self.amp_script_ok) {") != null);
     // Nothing else reaches it: not dimna-headless (which has no set at all), not the
@@ -449,10 +452,17 @@ test "a gain set from dimna during a recording: its line, a scale line at its sa
     defer gpa.free(ev);
     var set_line: ?i64 = null;
     var scale_line: ?i64 = null;
+    var last: i64 = std.math.minInt(i64);
     var it = std.mem.tokenizeScalar(u8, ev, '\n');
     while (it.next()) |line| {
         var cols = std.mem.splitScalar(u8, line, '\t');
         const sample = std.fmt.parseInt(i64, cols.first(), 10) catch continue;
+        // The lines in sample order: the scale line came first, with the later sample.
+        testing.expect(sample >= last) catch |e| {
+            std.debug.print("events.tsv goes back in sample:\n{s}\n", .{ev});
+            return e;
+        };
+        last = sample;
         const kind = cols.next().?;
         const text = cols.next().?;
         if (std.mem.eql(u8, kind, "multiclamp")) {

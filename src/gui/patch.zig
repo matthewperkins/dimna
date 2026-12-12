@@ -271,6 +271,14 @@ fn holdMeterTolerance(holding_mv: f64) f64 {
 }
 const hold_meter_s = 3.0;
 
+/// The band's figure: how many of its last values are kept to judge their spread
+/// (8 s with the pulse on), and how many times that spread the median of the last
+/// three must be from the figure before it moves (`Patch.holdNumber`).
+const hold_recent_n = 16;
+const hold_band_spreads = 3.0;
+/// A newest mean this many spreads from the figure is taken at once, not the median.
+const hold_jump_spreads = 6.0;
+
 /// What is known of the amplifier's holding while a family was played.
 pub const FamilyHold = union(enum) {
     /// Not known when the run began: no amplifier, not answering, not in voltage clamp,
@@ -279,14 +287,23 @@ pub const FamilyHold = union(enum) {
     /// The holding from the first sweep to the last, in mV.
     known: f64,
     /// It was seen to change while the family played, or within `family_hold_after_s`
-    /// of its end: from, to.
-    changed: [2]f64,
+    /// of its end with the read before that still before the end.
+    changed: struct {
+        from: f64,
+        to: f64,
+        /// 0: seen while it played. Else seen at a read so many seconds after its end:
+        /// the change was made in the run or in those seconds after it.
+        after_s: f64 = 0,
+    },
     /// The amplifier stopped answering, or left voltage clamp, while the family played.
     lost,
 };
-/// For so long after a family ends a change of the holding is taken to have been made
+/// For so long after a family ends a change of the holding seen may have been made
 /// while it played: the amplifier is read about once a second, and its change seen up
-/// to two seconds late.
+/// to two seconds late. A change seen after the end is put on the family only when the
+/// read before it, which still had the old holding, was before the end (by the samples
+/// fed at each read); one dimna set itself is never (it sets no holding while a
+/// family plays).
 const family_hold_after_s = 2.5;
 
 /// A protocol's values as changed in the window: the file they belong to, the values,
@@ -387,6 +404,14 @@ pub const Patch = struct {
     hold_drawn: ?f64 = null,
     hold_drawn_unit: [24]u8 = undefined,
     hold_drawn_unit_len: usize = 0,
+    /// The last holding currents measured (pA), the newest last, for steadying the
+    /// band's figure (`setHold`, `holdNumber`).
+    hold_recent: [hold_recent_n]f64 = undefined,
+    hold_recent_len: usize = 0,
+    /// The band's figure as last drawn, when it is the holding current in pA: the
+    /// Cell's "holding current" says the same.
+    hold_text_buf: [24]u8 = undefined,
+    hold_text_len: usize = 0,
     /// The band as last drawn, and its large number.
     hold_box: Box = @splat(0),
     hold_number_box: Box = @splat(0),
@@ -397,6 +422,13 @@ pub const Patch = struct {
     hold_logged: bool = false,
     /// The amplifier's holding while the family shown was played (`FamilyHold`).
     family_hold: FamilyHold = .unknown,
+    /// The sample fed when a fresh read of the amplifier last had the family's
+    /// holding; and the family's holding is settled (a change after it was seen).
+    family_hold_seen_at: i64 = 0,
+    family_hold_done: bool = false,
+    /// The amplifier's count of reads and of dimna's sets in the last snapshot.
+    amp_reads_seen: u32 = 0,
+    amp_sets_seen: u32 = 0,
 
     /// The last measurement; null before the first.
     result: ?testpulse.Result = null,
@@ -548,6 +580,14 @@ pub const Patch = struct {
     amp_script_stopped: bool = false,
     /// The value stepped or typed to, not yet sent. One at a time.
     amp_pending: ?mc.Setting = null,
+    /// The pending value as the last frame drew its "was, will be" line, inside the
+    /// window; null: no such line was drawn. Enter sends only the value drawn so
+    /// (`ampApply`): a change is never sent that was not on the screen.
+    amp_pending_drawn: ?mc.Setting = null,
+    /// A value was stepped, typed or pending here since the last Run: an Amplifier
+    /// section left to fold itself keeps what can be set, and the pending line, before
+    /// the rest of the column (`amp_kept`).
+    amp_in_use: bool = false,
     amp_typing: bool = false,
     amp_typed_buf: [8]u8 = undefined,
     amp_typed_len: usize = 0,
@@ -729,18 +769,37 @@ pub const Patch = struct {
         self.amp_message_len = 0;
         const now = self.ampCurrent(which);
         self.amp_pending = if (now != null and std.meta.eql(now.?, what)) null else what;
+        // Not on the screen until the next frame draws it.
+        self.amp_pending_drawn = null;
+        if (self.amp_pending != null) self.amp_in_use = true;
     }
 
     pub fn ampDiscard(self: *Patch) void {
         self.amp_pending = null;
+        self.amp_pending_drawn = null;
         self.amp_typing = false;
         self.amp_message_len = 0;
     }
 
-    /// Apply: the pending value is sent to the amplifier and read back, and the section
-    /// says what came of it. This is the one place a setting of the amplifier is asked
-    /// to be changed: a press on Apply, or Enter while a value is pending.
+    /// Apply, as pressed or by Enter: the pending value is sent only if the last frame
+    /// drew its "was, will be" line in the window (`amp_pending_drawn`), so that what
+    /// will change has been seen before it does. Otherwise nothing is sent, the value
+    /// stays pending, and the section says so.
     pub fn ampApply(self: *Patch) void {
+        const want = self.amp_pending orelse return;
+        const seen = if (self.amp_pending_drawn) |d| std.meta.eql(d, want) else false;
+        if (!seen) {
+            log.warn("Apply: the pending change of the amplifier was not on the screen, so it was not sent", .{});
+            self.ampSay(true, "not sent: the change was not on the screen. Look at it, then Apply", .{});
+            return;
+        }
+        self.ampSend();
+    }
+
+    /// The pending value sent to the amplifier and read back, and the section says what
+    /// came of it. This is the one place a setting of the amplifier is asked to be
+    /// changed: Apply (`ampApply`), or a script's step (`ampScript`).
+    fn ampSend(self: *Patch) void {
         const want = self.amp_pending orelse return;
         const which = ampFieldOf(want);
         if (self.ampSetRefusal(which)) |why| {
@@ -757,6 +816,7 @@ pub const Patch = struct {
         const gate = self.amp_gate.?;
         const answer = gate.ask(.{ .set = want }, 1500);
         self.amp_pending = null;
+        self.amp_pending_drawn = null;
         self.amp_typing = false;
         self.ampSay(!answer.ok, "{s}{s}", .{ if (answer.ok) "set: " else "", answer.text() });
         // As the amplifier reads now, at once.
@@ -777,7 +837,7 @@ pub const Patch = struct {
             return self.ampSay(true, "a script may not set a real amplifier: nothing was sent", .{});
         }
         self.ampPend(what);
-        if (self.amp_pending != null) self.ampApply();
+        if (self.amp_pending != null) self.ampSend();
         log.info("script: amplifier: {s}", .{self.amp_message_buf[0..self.amp_message_len]});
         // A step refused, failed or read back otherwise: the script sets nothing more,
         // so that nothing is sent after something unexpected.
@@ -793,6 +853,8 @@ pub const Patch = struct {
         self.amp_typing = true;
         self.amp_typed_len = 0;
         self.amp_pending = null;
+        self.amp_pending_drawn = null;
+        self.amp_in_use = true;
     }
 
     /// Enter and Esc while a value of the amplifier is pending or typed, and the digits
@@ -914,21 +976,34 @@ pub const Patch = struct {
     pub fn setAmplifier(self: *Patch, snap: *const mc_poll.Snapshot, expect: *const mc_poll.Expect) void {
         self.amp = snap.*;
         self.amp_expect = expect.*;
+        const fresh = snap.reads != self.amp_reads_seen or snap.sets != self.amp_sets_seen;
+        const by_dimna = snap.sets != self.amp_sets_seen;
+        self.amp_reads_seen = snap.reads;
+        self.amp_sets_seen = snap.sets;
         // The holding while a family plays, and for a little after it (the amplifier is
         // read about once a second): one that moves, an amplifier that goes silent or
         // leaves voltage clamp, and the family's levels are no longer known as
         // potentials.
-        if (self.family != null and self.proto.run == self.family_run and self.familyHoldWatched()) switch (self.family_hold) {
+        if (self.family != null and self.proto.run == self.family_run and !self.family_hold_done and self.familyHoldWatched()) switch (self.family_hold) {
             .known => |was| if (self.holdingNow()) |now| {
-                if (@abs(now - was) > 0.05) {
-                    self.family_hold = .{ .changed = .{ was, now } };
-                    log.warn("the amplifier's holding changed while protocol \"{s}\" played: {d} mV to {d} mV. Its sweeps are shown as the command, from the holding", .{ self.family_p.name(), was, now });
+                const ended = self.proto.state != .running;
+                if (@abs(now - was) <= 0.05) {
+                    if (fresh) self.family_hold_seen_at = self.next;
+                } else if (ended and (by_dimna or self.family_hold_seen_at >= self.proto.ended)) {
+                    // Made after the family ended: it played at the holding it had.
+                    self.family_hold_done = true;
+                } else {
+                    const after_s = if (ended) @max(0, @as(f64, @floatFromInt(self.next - self.proto.ended)) / self.o.sample_rate) else 0;
+                    self.family_hold = .{ .changed = .{ .from = was, .to = now, .after_s = after_s } };
+                    if (after_s == 0) {
+                        log.warn("the amplifier's holding changed while protocol \"{s}\" played: {d} mV to {d} mV. Its sweeps are shown as the command, from the holding", .{ self.family_p.name(), was, now });
+                    } else log.warn("the amplifier's holding was {d} mV when protocol \"{s}\" ended and read {d} mV {d:.1} s later, the read before having been in the run: it may have changed in the run. Its sweeps are shown as the command, from the holding", .{ was, self.family_p.name(), now, after_s });
                 }
             } else {
                 self.family_hold = .lost;
             },
             .changed => |c| if (self.holdingNow()) |now| {
-                self.family_hold = .{ .changed = .{ c[0], now } };
+                self.family_hold = .{ .changed = .{ .from = c.from, .to = now, .after_s = c.after_s } };
             },
             .unknown, .lost => {},
         };
@@ -1354,6 +1429,8 @@ pub const Patch = struct {
             req.chooseSeed(@as(u64, @bitCast(self.clock_ms)) *% 0x9e37_79b9_7f4a_7c15 +% self.chosen);
         }
         self.hold_mismatch = null;
+        // The protocol's section has the room again (`ampKept`).
+        self.amp_in_use = false;
         self.family_from_mv = req.holding_mv orelse 0;
         self.family_seed = req.seed;
         self.proto_message = .{};
@@ -1411,6 +1488,8 @@ pub const Patch = struct {
                     self.family_run = st.run;
                     // The holding this family is played from: as the amplifier has it now.
                     self.family_hold = if (self.holdingNow()) |h| .{ .known = h } else .unknown;
+                    self.family_hold_seen_at = self.next;
+                    self.family_hold_done = false;
                     self.highlight = null;
                     self.view = .steps;
                     self.makeFamily(st) catch |e| self.proto_message.set("the sweeps cannot be shown ({t}); the run goes on", .{e});
@@ -2140,7 +2219,7 @@ pub const Patch = struct {
             if (r.total > rest_blocks and r.total % 2 != 0) continue;
             var sum: f64 = 0;
             for (0..r.count) |k| sum += r.means[(r.head + k) % rest_blocks];
-            self.hold = .{ .pa = sum / @as(f64, @floatFromInt(r.count)) * self.o.pa_per_count, .pa_per_v = self.paPerVolt(), .source = .rest, .of = r.count };
+            self.setHold(.{ .pa = sum / @as(f64, @floatFromInt(r.count)) * self.o.pa_per_count, .pa_per_v = self.paPerVolt(), .source = .rest, .of = r.count });
         }
     }
 
@@ -2157,7 +2236,7 @@ pub const Patch = struct {
             const row = self.sweeps[((self.sweep_head + j) % sweeps_shown) * self.period ..][0 .. self.pre - 2];
             for (row) |v| sum += v;
         }
-        self.hold = .{ .pa = sum / @as(f64, @floatFromInt(k * (self.pre - 2))), .pa_per_v = self.paPerVolt(), .source = .pulse_kept, .of = k };
+        self.setHold(.{ .pa = sum / @as(f64, @floatFromInt(k * (self.pre - 2))), .pa_per_v = self.paPerVolt(), .source = .pulse_kept, .of = k });
     }
 
     /// While a protocol plays: each sweep's current before its step, as soon as the
@@ -2168,7 +2247,7 @@ pub const Patch = struct {
         while (self.hold_sweeps_seen < f.begun) : (self.hold_sweeps_seen += 1) {
             const sw = &f.sweeps[self.hold_sweeps_seen];
             if (sw.baseline_known) {
-                self.hold = .{ .pa = sw.baseline_pa, .pa_per_v = if (self.o.adc_v_per_bit > 0) f.pa_per_count / self.o.adc_v_per_bit else 0, .source = .sweep, .of = self.hold_sweeps_seen };
+                self.setHold(.{ .pa = sw.baseline_pa, .pa_per_v = if (self.o.adc_v_per_bit > 0) f.pa_per_count / self.o.adc_v_per_bit else 0, .source = .sweep, .of = self.hold_sweeps_seen });
             } else if (!sw.broken and sw.base[1] > sw.base[0]) return; // its step has not begun
         }
     }
@@ -2188,6 +2267,7 @@ pub const Patch = struct {
             self.restClear();
             if (first < self.next) self.history_len = 0;
             if (first < self.next) self.hold = null;
+            if (first < self.next) self.hold_recent_len = 0;
         }
         if (self.settling and self.sent == self.seen and first >= self.clean_from) {
             // Past the change: measured afresh from here, as a step of the sign it has
@@ -2293,7 +2373,7 @@ pub const Patch = struct {
         self.windows += 1;
         // The holding current with the pulse on: the current before the step, as the
         // resistance is measured against it.
-        if (r.ok) self.hold = .{ .pa = r.holding_pa, .pa_per_v = self.paPerVolt(), .source = .pulse, .of = self.o.average };
+        if (r.ok) self.setHold(.{ .pa = r.holding_pa, .pa_per_v = self.paPerVolt(), .source = .pulse, .of = self.o.average });
         const point: Point = .{ .sample = self.next, .mohm = if (r.ok) @floatCast(r.resistance_mohm) else std.math.nan(f32) };
         self.history[(self.history_head + self.history_len) % self.history.len] = point;
         if (self.history_len < self.history.len) self.history_len += 1 else self.history_head = (self.history_head + 1) % self.history.len;
@@ -2470,6 +2550,8 @@ pub const Patch = struct {
         label: []const u8,
         value: ?f64,
         unit: []const u8,
+        /// The value's units in a pA of the mean.
+        per_pa: f64 = 1,
     };
 
     /// What the band's large number is, and what it is called. With the amplifier in
@@ -2498,18 +2580,77 @@ pub const Patch = struct {
         // Back to volts at the ADC, and from there by the amplifier's scale; without
         // it, in the config's units.
         if (scale == null or !(h.pa_per_v > 0)) return .{ .label = label, .value = h.pa, .unit = "pA by the config" };
-        return .{ .label = label, .value = h.pa / h.pa_per_v * scale.?.per_volt, .unit = @tagName(scale.?.units) };
+        return .{ .label = label, .value = h.pa / h.pa_per_v * scale.?.per_volt, .unit = @tagName(scale.?.units), .per_pa = scale.?.per_volt / h.pa_per_v };
     }
 
-    /// The mean as the band writes it: to 0.1 below 100, to 1 from there. The number
-    /// on the screen moves only when the mean is a whole last digit or more from it, so
-    /// that a mean that sits between two values does not flicker from one to the other
-    /// (what is shown is then within a last digit of the mean).
-    fn holdNumber(self: *Patch, buf: []u8, value: f64, unit: []const u8) []const u8 {
-        const step: f64 = if (@abs(value) < 99.95) 0.1 else 1;
+    /// A holding current measured anew: shown, and kept among the last for steadying
+    /// the band's figure (`holdNumber`).
+    fn setHold(self: *Patch, h: Hold) void {
+        self.hold = h;
+        if (self.hold_recent_len == hold_recent_n) {
+            std.mem.copyForwards(f64, self.hold_recent[0 .. hold_recent_n - 1], self.hold_recent[1..]);
+            self.hold_recent_len -= 1;
+        }
+        self.hold_recent[self.hold_recent_len] = h.pa;
+        self.hold_recent_len += 1;
+    }
+
+    /// How far apart the band's last values are, as the standard deviation of one of
+    /// them: the median of the differences between one and the next, over 0.954 (what
+    /// that median is for values with a normal spread). A real change is one large
+    /// difference among many and moves it little. 0: fewer than four values.
+    fn holdSpread(self: *const Patch) f64 {
+        const n = self.hold_recent_len;
+        if (n < 4) return 0;
+        var d: [hold_recent_n - 1]f64 = undefined;
+        for (0..n - 1) |i| d[i] = @abs(self.hold_recent[i + 1] - self.hold_recent[i]);
+        std.mem.sort(f64, d[0 .. n - 1], {}, std.sort.asc(f64));
+        const m = n - 1;
+        const median = if (m % 2 == 1) d[m / 2] else (d[m / 2 - 1] + d[m / 2]) / 2;
+        return median / 0.954;
+    }
+
+    /// The median of the band's last three values (fewer, at first).
+    fn holdMedian3(self: *const Patch) f64 {
+        const n = self.hold_recent_len;
+        const r = self.hold_recent[n - @min(n, 3) .. n];
+        if (r.len < 3) return r[r.len - 1];
+        return @max(@min(r[0], r[1]), @min(@max(r[0], r[1]), r[2]));
+    }
+
+    /// The mean as the band writes it: to 0.1 below 100, to 1 from there, steadied so
+    /// that it does not flicker with the noise of the mean. With the pulse on (and in a
+    /// protocol) the figure follows the median of the last three means; at rest, the
+    /// newest (each is of the last half second already). It moves only when that is
+    /// `hold_band_spreads` times the means' spread (`holdSpread`), and at least a last
+    /// digit, from what is shown. On the rig the 25-pulse means spread by 0.08 to
+    /// 0.13 pA, a last digit, and the figure moved nearly every half second; with these
+    /// rules a figure of normal noise moves about once a minute. A newest mean six
+    /// spreads or more from the figure is shown at once: a step of the holding (20 pA
+    /// for 10 mV on the model cell) shows in part at the first mean after it and whole
+    /// at the next, within a second with the pulse. A change smaller than three
+    /// spreads is not shown until it grows.
+    /// `reading`: the value in the band's units, and how many of them a pA is (the
+    /// last values are kept in pA).
+    fn holdNumber(self: *Patch, buf: []u8, reading: HoldReading) []const u8 {
+        const unit = reading.unit;
+        const k = reading.per_pa;
         const same_unit = std.mem.eql(u8, unit, self.hold_drawn_unit[0..self.hold_drawn_unit_len]);
+        // The means of 25 pulses, or of sweeps, are each of their own samples: the
+        // median of three. At rest each is of the last half second, taken five times a
+        // second, and so already a mean over the last two: the newest.
+        // A newest mean far from the figure (`hold_jump_spreads`) is a real change: it
+        // is taken as it is, at once.
+        const independent = if (self.hold) |h| h.source == .pulse or h.source == .sweep else false;
+        const newest = reading.value.?;
+        const spread = self.holdSpread() * @abs(k);
         var shown = self.hold_drawn orelse std.math.nan(f64);
-        if (!same_unit or std.math.isNan(shown) or !(@abs(value - shown) < step)) shown = @round(value / step) * step;
+        const step_newest: f64 = if (@abs(newest) < 99.95) 0.1 else 1;
+        const jump = !std.math.isNan(shown) and !(@abs(newest - shown) < @max(step_newest, hold_jump_spreads * spread));
+        const at = if (independent and !jump and self.hold_recent_len > 0 and std.math.isFinite(k)) self.holdMedian3() * k else newest;
+        const step: f64 = if (@abs(at) < 99.95) 0.1 else 1;
+        const band = @max(step, hold_band_spreads * spread);
+        if (!same_unit or std.math.isNan(shown) or !(@abs(at - shown) < band)) shown = @round(at / step) * step;
         self.hold_drawn = shown;
         self.hold_drawn_unit_len = @min(unit.len, self.hold_drawn_unit.len);
         @memcpy(self.hold_drawn_unit[0..self.hold_drawn_unit_len], unit[0..self.hold_drawn_unit_len]);
@@ -2571,8 +2712,14 @@ pub const Patch = struct {
         const reading = self.holdReading(&bufs[0]);
         const label_end = batch.text(x0, y_label, reading.label, theme.text_dim);
         var number_end = x0 + f.widthBig("-0000.0") + 6 + f.width(reading.unit);
-        if (reading.value) |v| {
-            const after = batch.textBig(x0, y_number, self.holdNumber(&bufs[1], v, reading.unit), theme.text_bright);
+        self.hold_text_len = 0;
+        if (reading.value != null) {
+            const figure = self.holdNumber(&bufs[1], reading);
+            if (std.mem.eql(u8, reading.label, "holding current") and figure.len <= self.hold_text_buf.len) {
+                @memcpy(self.hold_text_buf[0..figure.len], figure);
+                self.hold_text_len = figure.len;
+            }
+            const after = batch.textBig(x0, y_number, figure, theme.text_bright);
             const end = batch.text(after + 6, y_text, reading.unit, theme.text_bright);
             self.hold_number_box = .{ x0, y_number, end - x0, big_h };
             number_end = @max(number_end, end);
@@ -2885,9 +3032,17 @@ pub const Patch = struct {
         const down = amp < 0;
         const view: View = .{ .x = r[0], .w = r[2], .top = r[1] + line_h + 8, .bottom = r[1] + r[3] - 6, .centre = amp / 2, .half = @abs(amp) };
         if (self.sweep_count > 0) view.trace(batch, self.command, @intFromFloat(r[2]), 1.5, traceColour(1));
-        var buf: [96]u8 = undefined;
+        var buf: [160]u8 = undefined;
         const x = batch.label(r[0] + 10, r[1] + 5, self.nameOf(1), theme.text_bright) + 8;
-        _ = batch.label(x, r[1] + 5, "command at the cell, from the holding potential", theme.text_dim);
+        // In current clamp or I=0 the amplifier takes no potential from the DAC: what is
+        // drawn is only the DAC read back, in the config's mV (and dimna plays nothing).
+        const a = &self.amp;
+        const not_vc = a.has_state and (a.link == .answering or a.link == .lost) and a.state.mode != .vc;
+        const caption = if (not_vc)
+            std.fmt.bufPrint(&buf, "DAC 0 read back: the amplifier is in {s}, so it is no potential at the cell", .{a.state.mode.words()}) catch ""
+        else
+            "command at the cell, from the holding potential";
+        _ = batch.label(x, r[1] + 5, caption, if (not_vc) theme.text_warn else theme.text_dim);
         _ = batch.label(r[0] + 10, if (down) view.y(0) + 3 else view.y(0) - line_h - 2, "0 mV", theme.text_dim);
         if (measured(self.result)) |m| {
             _ = batch.label(x_edge + 8, if (down) view.y(amp) - line_h - 3 else view.y(amp) + 3, std.fmt.bufPrint(&buf, "{s}{d:.2} mV", .{ plus(m.step_mv), m.step_mv }) catch "", theme.text_dim);
@@ -2933,10 +3088,10 @@ pub const Patch = struct {
         const bottom = r[1] + r[3] - line_h - 6;
         self.steps_plot = .{ .top = top, .bottom = bottom, .centre = y_scale.centre, .step = y_scale.step };
         const view: View = .{ .x = r[0], .w = r[2], .top = top, .bottom = bottom, .centre = y_scale.centre, .half = half };
-        // A tick a division, and the pA at every other one. A scale a box set is not
-        // 1-2-5 of the panel: its ticks are at round values, wherever those fall.
-        const div = half / 4;
-        if (y_scale.half != null) {
+        // About eight ticks over the panel, at round values (multiples of a 1-2-5 step),
+        // wherever those fall: the middle of the panel is where the sweeps are, which is
+        // seldom round (it was labelled 1448 pA). The pA at every other tick.
+        {
             const tick = timezoom.tickStep(2 * half, 8);
             const places = timezoom.tickDecimals(tick);
             var n = @ceil((y_scale.centre - half) / tick - 1e-9);
@@ -2946,15 +3101,6 @@ pub const Patch = struct {
                 if (@mod(n, 2) != 0 or y - line_h - 1 < top - line_h) continue;
                 _ = batch.label(r[0] + 8, y - line_h - 1, std.fmt.bufPrint(&buf, "{d:.[1]} pA", .{ if (n == 0) 0 else n * tick, places }) catch "", theme.text_dim);
             }
-        } else for (0..9) |k| {
-            const y = @round(top + (bottom - top) * @as(f32, @floatFromInt(k)) / 8);
-            batch.rect(r[0], y, 5, 1, theme.text_dim);
-            if (k % 2 == 0) continue;
-            const value = y_scale.centre + (4 - @as(f64, @floatFromInt(k))) * div;
-            // As many decimals as a division has (12.5 pA: one; 1.25: two).
-            const places: usize = if (div == @floor(div)) 0 else if (div * 10 == @floor(div * 10)) 1 else 2;
-            const shown_value = if (@abs(value) < div * 1e-9) 0 else value;
-            _ = batch.label(r[0] + 8, y - line_h - 1, std.fmt.bufPrint(&buf, "{d:.[1]} pA", .{ shown_value, places }) catch "", theme.text_dim);
         }
         if (y_scale.centre - half < 0 and y_scale.centre + half > 0) dashed(batch, r[0], r[2], view.y(0), theme.rule);
 
@@ -3110,8 +3256,10 @@ pub const Patch = struct {
             .unknown => if (short) "command, from the holding" else "command, from the holding (the holding is not known)",
             .changed => |c| if (short)
                 "command: the holding changed"
+            else if (c.after_s == 0)
+                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run: {d} to {d} mV)", .{ c.from, c.to }) catch ""
             else
-                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run: {d} to {d} mV)", .{ c[0], c[1] }) catch "",
+                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run or in the {d:.1} s after it: {d} to {d} mV)", .{ c.after_s, c.from, c.to }) catch "",
             .lost => if (short) "command: holding not known" else "command, from the holding (the amplifier went silent or left VC in the run)",
         };
     }
@@ -3629,6 +3777,8 @@ pub const Patch = struct {
             .y = y0 + 12,
             .width = right,
         };
+        // What this frame draws of a pending value (`drawPendingLine`).
+        if (live) self.amp_pending_drawn = null;
         // The stop button is drawn later, over this: a press on it is its own.
         if (live and self.stopPressed()) {
             ui.clicked = false;
@@ -3695,7 +3845,9 @@ pub const Patch = struct {
         }
         // Smaller: what holds at every stage.
         y += 6;
-        const hold: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[0], "{d:.1}", .{unsigned0(m.holding_pa, 0.05)}) catch "", "pA") else .none;
+        // The holding current as the band over the panels shows it, the same figure
+        // (with the pulse off too: the mean at rest).
+        const hold: Value = if (self.hold_text_len > 0) .init(self.hold_text_buf[0..self.hold_text_len], "pA") else .none;
         const noise: Value = if (measured(r)) |m| .init(std.fmt.bufPrint(&bufs[1], "{d:.2}", .{m.noise_pa}) catch "", "pA") else .none;
         const yb = readout(batch, x, y, "holding current", hold, false);
         _ = readout(batch, x + col_w, y, "noise, rms", noise, false);
@@ -3783,27 +3935,34 @@ pub const Patch = struct {
             ui.x = ui.left;
             return;
         }
+        // Left to fold itself while in use (`ampKept`), it gives way as one opened by
+        // hand does, last of all, and what cannot be set gives way first.
+        const kept = self.amp_fold == .auto and self.ampKept();
         self.amp_shown = can_open and switch (self.amp_fold) {
-            .auto => self.autoShown(.amp),
+            .auto => self.autoShown(if (kept) .amp_open else .amp),
             .open => self.autoShown(.amp_open),
             .closed => false,
         };
-        const no_room = can_open and self.amp_fold == .open and !self.amp_shown;
+        const no_room = can_open and self.amp_fold != .closed and (self.amp_fold == .open or kept) and !self.amp_shown;
         self.amp_heading_box = .{ ui.x, ui.y, @round(batch.font.width("\u{25BE} Amplifier")) + 18, line_h + 8 };
         if (ui.heading("Amplifier", self.amp_shown) and can_open) self.amp_fold = if (self.amp_shown) .closed else .open;
         ui.indent = self.amp_heading_box[2] + 6;
         // Open in a window too low for all of it: what can be set here only, and the
         // summary (which those rows show) gives its line to saying so.
-        const compact = self.amp_shown and !self.autoShown(.amp_details);
-        if (compact and a.link == .answering) ui.text("the rest folded: no room", theme.text_dim) else ui.text(a.statusLine(&text, .screen), switch (a.link) {
+        const compact = self.amp_shown and !self.autoShown(if (kept) .amp else .amp_details);
+        if (compact and a.link == .answering) ui.text("the rest folded: no room", theme.text_dim) else textByParts(ui, a.statusLine(&text, .screen), switch (a.link) {
             .off, .absent => theme.text_dim,
             .lost => theme.text_warn,
             .answering => theme.text_bright,
         });
         ui.newline();
         ui.indent = 0;
+        // Folded (by hand, or for want of room) with a value pending or being typed: it
+        // is said here, in a line of its own, with Apply. A pending change is always on
+        // the screen before it can be sent.
+        if (!self.amp_shown) self.drawPendingFolded(ui, line_h);
         // The config against the amplifier: said whether the section is open or not.
-        if (no_room) {
+        if (no_room and self.amp_pending == null and !self.amp_typing) {
             ui.text("no room for its settings in a window this low", theme.text_dim);
             ui.newline();
         }
@@ -3900,22 +4059,7 @@ pub const Patch = struct {
             if (ui.button("-", false)) by = -1;
             const typing = st.which == .holding and self.amp_typing;
             if (st.which == .holding) self.amp_value_box = .{ ui.x, ui.y, value_w, line_h + 8 };
-            var shown: []const u8 = val(&v[0], s, st.field);
-            if (pending) |p| {
-                var ps = s.*;
-                switch (p) {
-                    .holding_mv => |mv| shown = std.fmt.bufPrint(&v[0], "{d} mV", .{mv}) catch "",
-                    .primary_gain => |g| shown = std.fmt.bufPrint(&v[0], "{d}", .{g}) catch "",
-                    .primary_filter_hz => |hz| {
-                        ps.codes[@backingInt(mc.Field.primary_filter)] = mc.filterIndex(hz) orelse 0;
-                        shown = mc.valueText(&v[0], &ps, .primary_filter, .screen);
-                    },
-                    .command_index => |c| {
-                        ps.codes[@backingInt(mc.Field.command_sensitivity)] = c;
-                        shown = mc.valueText(&v[0], &ps, .command_sensitivity, .screen);
-                    },
-                }
-            }
+            const shown: []const u8 = if (pending) |p| pendingText(&v[0], s, p) else val(&v[0], s, st.field);
             if (typing) {
                 ui.fill(ui.x, ui.y, value_w, line_h + 8, theme.button_on);
                 ui.value_colour = theme.text_bright;
@@ -3950,20 +4094,10 @@ pub const Patch = struct {
             };
             ui.x = ui.left;
             ui.y += line_h + 10;
-            if (pending != null) {
+            if (pending) |p| {
                 ui.x = ui.left + label_w;
                 const line = std.fmt.bufPrint(&text, "was {s}, will be {s}", .{ val(&v[1], s, st.field), shown }) catch "";
-                ui.x = ui.textAt(ui.x, ui.y + 4, line, theme.text_warn) + 12;
-                ui.indent = label_w;
-                ui.fit(ui.buttonWidth("Apply   Enter"));
-                self.amp_apply_box = .{ ui.x, ui.y, ui.buttonWidth("Apply   Enter"), line_h + 8 };
-                if (ui.button("Apply   Enter", true)) self.ampApply();
-                ui.fit(ui.buttonWidth("discard   Esc"));
-                self.amp_discard_box = .{ ui.x, ui.y, ui.buttonWidth("discard   Esc"), line_h + 8 };
-                if (ui.button("discard   Esc", false)) self.ampDiscard();
-                ui.indent = 0;
-                ui.x = ui.left;
-                ui.y += line_h + 10;
+                self.drawPendingLine(ui, line_h, p, line, label_w);
             }
         }
         // In a low window, what cannot be set here gives way before the section folds.
@@ -4000,6 +4134,77 @@ pub const Patch = struct {
         ui.y += 4;
     }
 
+    /// The Amplifier section, left to fold itself, keeps what can be set before the rest
+    /// of the column gives way: while a value is pending or typed, and once one was
+    /// stepped, typed or set here, until the next Run.
+    fn ampKept(self: *const Patch) bool {
+        return self.amp_pending != null or self.amp_typing or self.amp_in_use;
+    }
+
+    /// The pending value's line, `line` from `ui.x`, with Apply and discard after it
+    /// (a row on from `indent` where they do not fit). Noted as drawn
+    /// (`amp_pending_drawn`) when the line is inside the window: Enter sends only then.
+    fn drawPendingLine(self: *Patch, ui: *ui_mod.Ui, line_h: f32, p: mc.Setting, line: []const u8, indent: f32) void {
+        if (ui.y + line_h + 8 <= self.frame_h) self.amp_pending_drawn = p;
+        ui.x = ui.textAt(ui.x, ui.y + 4, line, theme.text_warn) + 12;
+        ui.indent = indent;
+        ui.fit(ui.buttonWidth("Apply   Enter"));
+        self.amp_apply_box = .{ ui.x, ui.y, ui.buttonWidth("Apply   Enter"), line_h + 8 };
+        if (ui.button("Apply   Enter", true)) self.ampApply();
+        ui.fit(ui.buttonWidth("discard   Esc"));
+        self.amp_discard_box = .{ ui.x, ui.y, ui.buttonWidth("discard   Esc"), line_h + 8 };
+        if (ui.button("discard   Esc", false)) self.ampDiscard();
+        ui.indent = 0;
+        ui.x = ui.left;
+        ui.y += line_h + 10;
+    }
+
+    /// With the section folded: the value pending ("holding: was 0 mV, will be -7 mV",
+    /// Apply, discard), or the one being typed, in a line under the heading.
+    fn drawPendingFolded(self: *Patch, ui: *ui_mod.Ui, line_h: f32) void {
+        const s = &self.amp.state;
+        if (self.amp.link != .answering or s.mode != .vc) return;
+        var text: [200]u8 = undefined;
+        if (self.amp_typing) {
+            ui.text(std.fmt.bufPrint(&text, "holding: {s}_ mV typed   Enter: pending   Esc: let go", .{self.amp_typed_buf[0..self.amp_typed_len]}) catch "", theme.text_warn);
+            ui.newline();
+            return;
+        }
+        const p = self.amp_pending orelse return;
+        var was_buf: [64]u8 = undefined;
+        var will_buf: [64]u8 = undefined;
+        const field = ampMcField(ampFieldOf(p));
+        const line = std.fmt.bufPrint(&text, "{t}: was {s}, will be {s}", .{ ampFieldOf(p), mc.valueText(&was_buf, s, field, .screen), pendingText(&will_buf, s, p) }) catch "";
+        ui.x = ui.left;
+        self.drawPendingLine(ui, line_h, p, line, 0);
+    }
+
+    fn ampMcField(which: AmpField) mc.Field {
+        return switch (which) {
+            .holding => .holding,
+            .gain => .primary_gain,
+            .filter => .primary_filter,
+            .command => .command_sensitivity,
+        };
+    }
+
+    /// A pending value as the section writes it ("-7 mV", "2", "1 kHz", "100 mV/V").
+    fn pendingText(buf: *[64]u8, s: *const mc.State, p: mc.Setting) []const u8 {
+        var ps = s.*;
+        return switch (p) {
+            .holding_mv => |mv| std.fmt.bufPrint(buf, "{d} mV", .{mv}) catch "",
+            .primary_gain => |g| std.fmt.bufPrint(buf, "{d}", .{g}) catch "",
+            .primary_filter_hz => |hz| blk: {
+                ps.codes[@backingInt(mc.Field.primary_filter)] = mc.filterIndex(hz) orelse 0;
+                break :blk mc.valueText(buf, &ps, .primary_filter, .screen);
+            },
+            .command_index => |c| blk: {
+                ps.codes[@backingInt(mc.Field.command_sensitivity)] = c;
+                break :blk mc.valueText(buf, &ps, .command_sensitivity, .screen);
+            },
+        };
+    }
+
     fn drawColumnNotes(self: *Patch, ui: *ui_mod.Ui, batch: *font.Batch, x0: f32, right: f32, line_h: f32, notes: *const notes_mod.Notes) void {
 
         // The notes, while the second row's Notes is open: a button that opens one to be
@@ -4019,6 +4224,20 @@ pub const Patch = struct {
 };
 
 /// A number and its unit, or nothing measured.
+/// `string` as `ui.text` puts it, but where it does not fit the row it is broken only
+/// between its parts (" · " between them), each kept whole: "hold -70 mV" is never
+/// split over two rows.
+fn textByParts(ui: *ui_mod.Ui, string: []const u8, colour: Colour) void {
+    const dot = " \u{B7} ";
+    if (ui.x + ui.batch.font.width(string) <= ui.width - 8 or std.mem.indexOf(u8, string, dot) == null) return ui.text(string, colour);
+    var buf: [128]u8 = undefined;
+    var it = std.mem.splitSequence(u8, string, dot);
+    while (it.next()) |part| {
+        const piece = if (it.peek() == null) part else std.fmt.bufPrint(&buf, "{s} \u{B7}", .{part}) catch part;
+        ui.text(piece, colour);
+    }
+}
+
 const Value = union(enum) {
     none,
     some: struct { number: []const u8, unit: []const u8 },
@@ -4189,7 +4408,8 @@ const View = struct {
     fn y(self: View, value: f64) f32 {
         const mid = (self.top + self.bottom) / 2;
         const at = mid - @as(f32, @floatCast((value - self.centre) / self.half)) * (self.bottom - self.top) / 2;
-        return std.math.clamp(at, self.top, self.bottom);
+        // (A panel with no height, in a window lower than its margins: at its top.)
+        return std.math.clamp(at, self.top, @max(self.top, self.bottom));
     }
 
     /// `values` as points `dx` pixels apart, the first at `x_first`, joined by straight
@@ -6417,7 +6637,8 @@ test "the sweeps' current scale: the wheel is about the pointer's height, a grab
     try testing.expectEqual(Patch.StepsY{ .centre = 0, .step = 10 }, p.stepsScale());
     var text = try z.rig.draw();
     try TestRig.expectHas(text, "500 pA/div");
-    for ([_][]const u8{ "1500 pA", "500 pA", "-500 pA", "-1500 pA" }) |label| try TestRig.expectHas(text, label);
+    // Labelled at round values, every other division.
+    for ([_][]const u8{ "1000 pA", "0 pA", "-1000 pA" }) |label| try TestRig.expectHas(text, label);
     testing.allocator.free(text);
     const top = p.steps_plot.top;
     const height = p.steps_plot.bottom - top;
@@ -6431,7 +6652,7 @@ test "the sweeps' current scale: the wheel is about the pointer's height, a grab
     try testing.expectEqual(Patch.StepsY{ .centre = 750, .step = 8 }, p.steps_y.?);
     text = try z.rig.draw();
     try TestRig.expectHas(text, "125 pA/div");
-    for ([_][]const u8{ "1125 pA", "875 pA", "625 pA", "375 pA" }) |label| try TestRig.expectHas(text, label);
+    for ([_][]const u8{ "1200 pA", "800 pA", "400 pA" }) |label| try TestRig.expectHas(text, label);
     testing.allocator.free(text);
     // And away again: as it was, but now the owner's (it no longer fits itself).
     try z.wheel(.{ .scroll_y = 30 }, 300, y_quarter);
@@ -6567,7 +6788,7 @@ test "currents from the ADC's limit down to a few pA: charging currents of 10 nA
     // At first all of it fits: 5 nA a division, and the labels say so.
     var text = try z.rig.draw();
     try TestRig.expectHas(text, "5000 pA/div");
-    for ([_][]const u8{ "15000 pA", "5000 pA", "-5000 pA", "-15000 pA" }) |label| try TestRig.expectHas(text, label);
+    for ([_][]const u8{ "10000 pA", "0 pA", "-10000 pA" }) |label| try TestRig.expectHas(text, label);
     try TestRig.expectHas(text, "sweep 11: +10 mV, 196.1 pA");
     testing.allocator.free(text);
     // The steady part of the bright sweep, fitted: its noise fills the plot, 10,000
@@ -7482,6 +7703,9 @@ test "the Amplifier section: no amplifier is one line; answering, a line of its 
     try TestRig.expectSays(text, "current clamp");
     try TestRig.expectSays(text, "Cp neut");
     try TestRig.expectSays(text, "bridge");
+    // The command's panel does not call the DAC a potential at the cell.
+    try TestRig.expectSays(text, "DAC 0 read back: the amplifier is in current clamp, so it is no potential at the cell");
+    try testing.expect(!TestRig.says(text, "command at the cell"));
     try testing.expect(std.mem.indexOf(u8, text, "Rs comp") == null);
     testing.allocator.free(text);
 
@@ -7618,9 +7842,12 @@ test "the Amplifier section sets: a step is pending as 'was, will be', Apply or 
     testing.allocator.free(text);
     ampKey(p, .enter);
     try testing.expectEqualStrings("<I1A-1792>", amp.fake.setCommand(1));
-    // The gain, by Enter.
+    // The gain, by Enter, once a frame has drawn what it will be.
     amp.step(p);
     try z.rig.press(&p.amp_boxes[1][1]);
+    ampKey(p, .enter);
+    try testing.expectEqual(2, amp.fake.sets);
+    try z.frame();
     ampKey(p, .enter);
     try testing.expectEqualStrings("<O1G1>", amp.fake.setCommand(2));
     // The command sensitivity while the pulse plays: refused, nothing pending or sent.
@@ -7906,6 +8133,139 @@ test "the Amplifier section opened with a change pending: whole at 1400 x 870; a
     try testing.expectEqual(0, amp.fake.not_questions);
 }
 
+test "a window too short for its panels draws without a fault: 150 and 240 pixels high and lower, on both screens, the pulse on and a family shown" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    p.setOn(true);
+    _ = z.rig.take();
+    z.rig.feed(1.0);
+    for ([_]Screen{ .sealing, .steps }) |screen| {
+        p.setView(screen);
+        for ([_]u32{ 240, 150, 100, 40, 1 }) |h| {
+            for ([_]u32{ 1400, 300 }) |w| testing.allocator.free(try z.rig.drawAt(w, h));
+        }
+    }
+}
+
+/// A press at the middle of `box` in a frame of `w` by `h`, then one more frame of it.
+fn pressAt(rig: *TestRig, which: *const Box, w: u32, h: u32) !void {
+    testing.allocator.free(try rig.drawAt(w, h));
+    const box = which.*;
+    var in: Input = .{};
+    in.clicks = 1;
+    rig.patch.input(&in, box[0] + box[2] / 2, box[1] + box[3] / 2);
+    testing.allocator.free(try rig.drawAt(w, h));
+}
+
+test "a pending change of the amplifier is on the screen before it can be sent: the section left to fold itself, folded or open, at 1400 x 1100 with the values open and in lower windows; Enter sends nothing that was not drawn" {
+    var z: ZoomRig = .{};
+    try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
+    defer z.rig.deinit();
+    const p = &z.rig.patch;
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    amp.step(p);
+    const sizes = [_][2]u32{ .{ 1400, 1100 }, .{ 1400, 1000 }, .{ 1400, 900 }, .{ 1400, 870 }, .{ 1400, 800 }, .{ 1200, 760 }, .{ 1000, 700 } };
+    var sets: usize = 0;
+    for ([_]Screen{ .sealing, .steps }) |screen| {
+        for ([_]Fold{ .auto, .closed, .open }) |fold| {
+            for ([_]Fold{ .open, .auto }) |values| {
+                for (sizes) |size| {
+                    p.setView(screen);
+                    p.ampDiscard();
+                    p.amp_in_use = false;
+                    p.amp_fold = fold;
+                    p.values_fold = values;
+                    p.cell_fold = .auto;
+                    const w = size[0];
+                    const h = size[1];
+                    const bottom: f32 = @floatFromInt(h);
+                    testing.allocator.free(try z.rig.drawAt(w, h));
+                    // Typed where the holding's value is drawn: a click on it, -7, Enter.
+                    if (p.amp_shown and p.amp_value_box[2] > 0 and p.amp_value_box[1] + p.amp_value_box[3] <= bottom) {
+                        try pressAt(&z.rig, &p.amp_value_box, w, h);
+                        try testing.expect(p.amp_typing);
+                        var in: Input = .{};
+                        @memcpy(in.text[0..2], "-7");
+                        in.text_len = 2;
+                        in.keys[0] = .{ .named = .enter };
+                        in.num_keys = 1;
+                        p.takeAmpKeys(&in);
+                        try testing.expectEqual(mc.Setting{ .holding_mv = -7 }, p.amp_pending.?);
+                        // Enter before a frame has drawn it: nothing is sent.
+                        ampKey(p, .enter);
+                        try testing.expectEqual(sets, amp.fake.sets);
+                        try testing.expect(p.amp_pending != null);
+                        const text = try z.rig.drawAt(w, h);
+                        defer testing.allocator.free(text);
+                        testing.expect(p.amp_pending_drawn != null) catch |e| {
+                            std.debug.print("typed, {t}, amp {t}, values {t}, {d} x {d}: the pending line was not drawn\n", .{ screen, fold, values, w, h });
+                            return e;
+                        };
+                        try TestRig.expectSays(text, "will be -7 mV");
+                        try testing.expect(p.amp_apply_box[2] > 0 and p.amp_apply_box[1] + p.amp_apply_box[3] <= bottom);
+                        ampKey(p, .enter);
+                        sets += 1;
+                        try testing.expectEqual(sets, amp.fake.sets);
+                        // (The imitated amplifier keeps the first 64 sets' commands.)
+                        if (sets <= 64) try testing.expectEqualStrings("<I1A-196>", amp.fake.setCommand(sets - 1));
+                        // After the set the section is still there, with what came of it.
+                        const after = try z.rig.drawAt(w, h);
+                        defer testing.allocator.free(after);
+                        try TestRig.expectSays(after, "set: holding 0 mV -> -7 mV");
+                        if (fold == .auto) try testing.expect(p.amp_shown);
+                        amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(0));
+                        amp.step(p);
+                        p.ampDiscard();
+                        p.amp_in_use = false;
+                    }
+                    // Pending without a press in the section, as a segments protocol's
+                    // holding is offered: drawn in the next frame, folded or not.
+                    p.ampPend(.{ .holding_mv = -70 });
+                    ampKey(p, .enter);
+                    try testing.expectEqual(sets, amp.fake.sets);
+                    const text = try z.rig.drawAt(w, h);
+                    defer testing.allocator.free(text);
+                    testing.expect(p.amp_pending_drawn != null) catch |e| {
+                        std.debug.print("offered, {t}, amp {t}, values {t}, {d} x {d}: the pending line was not drawn\n", .{ screen, fold, values, w, h });
+                        return e;
+                    };
+                    try TestRig.expectSays(text, "will be -70 mV");
+                    try testing.expect(p.amp_apply_box[2] > 0 and p.amp_apply_box[1] + p.amp_apply_box[3] <= bottom);
+                    // Nothing of the column under the window's edge (but for values
+                    // opened by hand, which never give way: in a low window they run
+                    // under it, pending or not).
+                    if (values == .auto) testing.expect(p.column_end <= bottom) catch |e| {
+                        std.debug.print("{t}, amp {t}, values {t}, {d} x {d}: column ends at {d}, level {d}, shown {}\n{s}\n", .{ screen, fold, values, w, h, p.column_end, p.auto_level, p.amp_shown, text });
+                        return e;
+                    };
+                    try pressAt(&z.rig, &p.amp_apply_box, w, h);
+                    sets += 1;
+                    try testing.expectEqual(sets, amp.fake.sets);
+                    try testing.expectEqualStrings("set: holding 0 mV -> -70 mV", p.amp_message_buf[0..p.amp_message_len]);
+                    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(0));
+                    amp.step(p);
+                }
+            }
+        }
+    }
+    // A window too low for even the folded line: never drawn, and Enter sends nothing.
+    p.ampDiscard();
+    p.amp_fold = .auto;
+    p.setView(.sealing);
+    p.ampPend(.{ .holding_mv = -20 });
+    for (0..3) |_| {
+        testing.allocator.free(try z.rig.drawAt(1000, 160));
+        try testing.expect(p.amp_pending_drawn == null);
+        ampKey(p, .enter);
+    }
+    try testing.expectEqual(sets, amp.fake.sets);
+    try testing.expectEqual(mc.Setting{ .holding_mv = -20 }, p.amp_pending.?);
+    try testing.expectEqual(sets, amp.fake.not_questions);
+}
+
 test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is under the window's edge, answering, warned of, in current clamp or silent, folded, open or left to itself; its settings give way first and its line stays" {
     var z: ZoomRig = .{};
     try z.init(.{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 }, true);
@@ -7953,8 +8313,10 @@ test "the column with the amplifier: at 1400 x 870 and at 1000 x 700 nothing is 
                     if (state == 3) {
                         try testing.expect(TestRig.says(text, "amplifier not answering since 14:16:08") or (TestRig.says(text, "amplifier not") and TestRig.says(text, "14:16:08")));
                     } else if (state == 2) {
-                        try testing.expect(TestRig.says(text, "IC \u{B7} 500 M?") or TestRig.says(text, "IC   current clamp"));
-                    } else try testing.expect(TestRig.says(text, "VC \u{B7} 500 M?") or TestRig.says(text, "the rest folded: no room"));
+                        try testing.expect(TestRig.says(text, "IC \u{B7} 500 M?") or (TestRig.has(text, "IC \u{B7}") and TestRig.has(text, "500 M? \u{B7}")) or TestRig.says(text, "IC   current clamp"));
+                    } else try testing.expect(TestRig.says(text, "VC \u{B7} 500 M?") or (TestRig.has(text, "VC \u{B7}") and TestRig.has(text, "500 M? \u{B7}")) or TestRig.says(text, "the rest folded: no room"));
+                    // Broken over rows only between its parts: never "hold" without its value.
+                    try testing.expect(!TestRig.has(text, "hold"));
                     // Said in full, or where there is no room at all, that they differ.
                     if (state == 1 or state == 2) try testing.expect(TestRig.says(text, "config says") or TestRig.says(text, "config, amplifier scales"));
                     if (state == 2 and screen == .steps) try testing.expect(TestRig.says(text, "the amplifier is in current clamp (IC)") or TestRig.says(text, "amplifier not in voltage"));
@@ -8164,6 +8526,67 @@ fn expectHoldInWindow(p: *const Patch, size: [2]u32) !void {
         return e;
     };
     try testing.expect(p.hold_box[1] + p.hold_box[3] <= h);
+}
+
+test "the band's holding current with the pulse on does not flicker with the noise of its 25-pulse means (spread about a last digit, as on the rig), and a step of 20 pA shows within a second" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const p = &rig.patch;
+    // Noise of 5 pA rms: the mean of 25 pulses' 100 samples before the step spreads
+    // by about 0.1 pA, as on the rig. The current sits between two last digits.
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 5 };
+    rig.rest_pa = -0.75;
+    _ = rig.take();
+    rig.feed(2.0);
+    testing.allocator.free(try rig.draw());
+    var means: [120]f64 = undefined;
+    var moves: usize = 0;
+    var last = p.hold_drawn.?;
+    for (&means) |*m| {
+        rig.feed(0.5);
+        testing.allocator.free(try rig.draw());
+        try testing.expectEqual(HoldSource.pulse, p.hold.?.source);
+        m.* = p.hold.?.pa;
+        if (p.hold_drawn.? != last) moves += 1;
+        last = p.hold_drawn.?;
+    }
+    // The means did spread by about a last digit (so a figure that followed them would
+    // move nearly every time), and the figure moved a few times in the minute at most.
+    var sum: f64 = 0;
+    for (means) |m| sum += m;
+    const mean = sum / means.len;
+    var sq: f64 = 0;
+    for (means) |m| sq += (m - mean) * (m - mean);
+    const sd = @sqrt(sq / (means.len - 1));
+    try testing.expect(sd > 0.06 and sd < 0.2);
+    testing.expect(moves <= 4) catch |e| {
+        std.debug.print("the figure moved {d} times in a minute (means spread by {d:.3} pA)\n", .{ moves, sd });
+        return e;
+    };
+    try testing.expect(@abs(last - mean) < 0.35);
+    // A step of the holding current of 20 pA (10 mV on the model cell): within a second
+    // the figure is at the new current, drawn as the window draws, ten times a second.
+    rig.rest_pa = -0.75 + 20;
+    for (0..10) |_| {
+        rig.feed(0.1);
+        testing.allocator.free(try rig.draw());
+    }
+    try testing.expectApproxEqAbs(-0.75 + 20, p.hold_drawn.?, 0.4);
+    // The Cell's "holding current" is the band's figure, with the pulse on and off.
+    for ([_]bool{ true, false }) |on| {
+        if (!on) {
+            p.setOn(false);
+            _ = rig.take();
+            rig.feed(1.0);
+        }
+        const text = try rig.draw();
+        defer testing.allocator.free(text);
+        try testing.expect(p.cell_shown and p.hold_text_len > 0);
+        var nb: [40]u8 = undefined;
+        const needle = try std.fmt.bufPrint(&nb, " \"{s}\"\n", .{p.hold_text_buf[0..p.hold_text_len]});
+        try testing.expectEqual(2, std.mem.count(u8, text, needle));
+    }
 }
 
 test "the band of the holding current and potential is in the window at 1400 x 870 and 1000 x 700, on both screens, with the pulse on or off, the Amplifier section folded, open or left to itself, and the Cell folded" {
@@ -8404,6 +8827,51 @@ test "the family's levels as the potential the cell sees: the command and the ho
     amp.step(p);
     try testing.expectEqual(@as(?f64, -80), p.familyHoldingMv());
 
+    // Set from the window 1.4 s after a family ended (as on the rig): read at once, and
+    // after the end, so not put on the family, though within the 2.5 s of watching.
+    p.amp_gate = &amp.poller;
+    p.runProtocol();
+    rig.takeProtocol();
+    while (p.proto.state == .running or p.proto_waiting) {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try testing.expectEqual(@as(?f64, -60), p.familyHoldingMv());
+    rig.feed(@as(f64, @floatFromInt(p.proto.ended + 28_000 - rig.n)) / 20_000.0);
+    amp.step(p);
+    p.ampPend(.{ .holding_mv = -50 });
+    testing.allocator.free(try rig.draw());
+    ampKey(p, .enter);
+    try testing.expectEqual(1, amp.fake.sets);
+    for (0..4) |_| {
+        rig.feed(0.25);
+        amp.step(p);
+    }
+    try testing.expectEqual(@as(?f64, -60), p.familyHoldingMv());
+    text = try rig.draw();
+    try TestRig.expectHas(text, "V at the cell (command + holding -60 mV)");
+    testing.allocator.free(text);
+
+    // Changed at the amplifier between a read in the run and one 0.6 s after its end:
+    // when is not known, and the panel says so.
+    p.runProtocol();
+    rig.takeProtocol();
+    while (true) {
+        rig.feed(0.25);
+        if (p.proto.state != .running and !p.proto_waiting) break;
+        amp.step(p);
+    }
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-40));
+    rig.feed(@as(f64, @floatFromInt(p.proto.ended + 12_000 - rig.n)) / 20_000.0);
+    amp.step(p);
+    amp.step(p);
+    try testing.expect(p.family_hold == .changed);
+    try testing.expectApproxEqAbs(0.6, p.family_hold.changed.after_s, 0.01);
+    p.setView(.steps);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "command, from the holding (it changed in the run or in the 0.6 s after it: -50 to -40 mV)");
+    testing.allocator.free(text);
+
     // The amplifier silent during a family: not known from then on.
     p.runProtocol();
     rig.takeProtocol();
@@ -8416,7 +8884,8 @@ test "the family's levels as the potential the cell sees: the command and the ho
     text = try rig.draw();
     try TestRig.expectHas(text, "command, from the holding (the amplifier went silent or left VC in the run)");
     testing.allocator.free(text);
-    try testing.expectEqual(0, amp.fake.not_questions);
+    // The one set made from the window.
+    try testing.expectEqual(1, amp.fake.not_questions);
 }
 
 /// A frame of `rig`'s display drawn with `face` (a real font, with its large and middle
@@ -8540,6 +9009,110 @@ test "pictures of the holding current and potential, and the family's levels, wr
     try holdPng(dir, &face, &rig, "i-amplifier-silent", 1400, 870);
 }
 
+// Pictures of what the rig's check of 2026-12-12 found and how it now is, with a real
+// font: written when DIMNA_PATCH_HOLD_PNG names a folder.
+test "pictures of the rig's findings, written as PNGs when DIMNA_PATCH_HOLD_PNG names a folder: a pending holding at 1400 x 1100 with the values open" {
+    const dir = std.mem.span(std.c.getenv("DIMNA_PATCH_HOLD_PNG") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    var face = try font.Font.init(gpa, "sans-serif", 14);
+    defer face.deinit(gpa);
+    try face.addBig("sans-serif", 35);
+    try face.addMid("sans-serif", 22);
+    face.addMono("monospace") catch {};
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    testing.allocator.free(rig.vertices);
+    rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    const p = &rig.patch;
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+    var amp: AmpRig = .{ .follow = true };
+    amp.init();
+    while (!p.amp.answering()) amp.step(p);
+    p.setOn(false);
+    _ = rig.take();
+    rig.feed(1.2);
+    amp.step(p);
+    // As on the rig: the values open, the Amplifier section left to fold itself; the
+    // holding typed, -7 and Enter: pending, and drawn.
+    p.values_fold = .open;
+    try holdPng(dir, &face, &rig, "p1-before-typing", 1400, 1100);
+    p.ampStartTyping();
+    {
+        var in: Input = .{};
+        @memcpy(in.text[0..2], "-7");
+        in.text_len = 2;
+        p.takeAmpKeys(&in);
+    }
+    try holdPng(dir, &face, &rig, "p2-typing", 1400, 1100);
+    ampKey(p, .enter);
+    // Lower windows first (what the last frame drew is what Enter may send).
+    try holdPng(dir, &face, &rig, "p3-pending-minus7", 1400, 860);
+    try holdPng(dir, &face, &rig, "p3-pending-minus7", 1000, 700);
+    try holdPng(dir, &face, &rig, "p3-pending-minus7", 1400, 1100);
+    try testing.expect(p.amp_pending_drawn != null);
+    ampKey(p, .enter);
+    try testing.expectEqual(1, amp.fake.sets);
+    amp.step(p);
+    rig.feed(1.0);
+    amp.step(p);
+    try holdPng(dir, &face, &rig, "p4-after-set", 1400, 1100);
+    // Folded by hand: the pending line under the heading.
+    p.amp_fold = .closed;
+    p.ampPend(.{ .holding_mv = -70 });
+    try holdPng(dir, &face, &rig, "p5-folded-by-hand-pending", 1400, 1100);
+    try holdPng(dir, &face, &rig, "p5-folded-by-hand-pending", 1000, 700);
+    p.ampDiscard();
+    p.amp_fold = .auto;
+    p.values_fold = .auto;
+    // The band with the pulse on, the means spreading by about a last digit: four
+    // frames a few seconds apart show the same figure; the Cell says the same.
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 5 };
+    rig.rest_pa = -0.75;
+    p.setOn(true);
+    _ = rig.take();
+    rig.feed(3.0);
+    for (0..4) |k| {
+        for (0..6) |_| {
+            rig.feed(0.5);
+            testing.allocator.free(try rig.draw());
+        }
+        var name: [32]u8 = undefined;
+        try holdPng(dir, &face, &rig, try std.fmt.bufPrint(&name, "b{d}-band-pulse-on", .{k + 1}), 1400, 870);
+    }
+    // The folded Amplifier line in the small window, kept whole by its parts.
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    amp.step(p);
+    amp.step(p);
+    p.amp_fold = .closed;
+    try holdPng(dir, &face, &rig, "w1-folded-line-small", 1000, 700);
+    p.amp_fold = .auto;
+    p.amp_in_use = false;
+    // Current clamp: the command's caption.
+    amp.fake.setInt("<M1C?>", 1);
+    amp.step(p);
+    amp.step(p);
+    p.setOn(false);
+    _ = rig.take();
+    rig.feed(1.0);
+    try holdPng(dir, &face, &rig, "c1-current-clamp-caption", 1400, 870);
+    amp.fake.setInt("<M1C?>", 0);
+    amp.step(p);
+    amp.step(p);
+    // The sweeps' current axis, at round values, for a family on a large current.
+    rig.cell = .{ .ra = 10, .rm = 503, .cm = 33, .noise = 1.2 };
+    rig.rest_pa = 1450;
+    rig.feed(1.0);
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..13) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try holdPng(dir, &face, &rig, "x1-sweeps-axis-round", 1400, 870);
+}
+
 /// Segments protocols for the window's tests, on the tests' rig with a limit of 2500 mV
 /// at 20 mV/V (50 mV either way of the holding; 800 ms that play). An I-V after a prepulse, shuffled; and
 /// a recovery family, whose levels never change: no I-V.
@@ -8623,6 +9196,16 @@ test "a segments protocol in the window: refused while the amplifier's holding i
     try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "is written for a holding of -70 mV, and the amplifier holds -60 mV") != null);
     try testing.expect(std.mem.indexOf(u8, p.proto_message.get(), "Run again to play it from -60 mV") != null);
     try testing.expectEqual(mc.Setting{ .holding_mv = -70 }, p.amp_pending.?);
+    // What Apply would set is on the screen, with the section left to fold itself and
+    // the values open, in a tall window and a low one, before Apply can send it.
+    p.values_fold = .open;
+    for ([_][2]u32{ .{ 1400, 1100 }, .{ 1000, 700 } }) |size| {
+        const t = try rig.drawAt(size[0], size[1]);
+        defer testing.allocator.free(t);
+        try TestRig.expectSays(t, "was -60 mV, will be -70 mV");
+        try testing.expectEqual(mc.Setting{ .holding_mv = -70 }, p.amp_pending_drawn.?);
+    }
+    p.values_fold = .auto;
     // Run again, nothing changed: played from -60 mV, the levels as written.
     p.runProtocol();
     rig.takeProtocol();
