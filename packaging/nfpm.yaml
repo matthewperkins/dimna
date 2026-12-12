@@ -193,6 +193,10 @@ contents:
     dst: /usr/share/doc/dimna/licenses/stb.LICENSE
     file_info:
       mode: 0644
+  - src: licenses/master8.LICENSE
+    dst: /usr/share/doc/dimna/licenses/master8.LICENSE
+    file_info:
+      mode: 0644
   - src: licenses/zig-wayland.LICENSE
     dst: /usr/share/doc/dimna/licenses/zig-wayland.LICENSE
     file_info:

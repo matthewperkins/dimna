@@ -71,6 +71,7 @@ cp "$root/tools/dimna_read.py" "$app/Contents/Resources/"
 cp "$root/LICENSE" "$app/Contents/Resources/licenses/dimna.LICENSE"
 cp "$root/vendor/liboni/LICENSE" "$app/Contents/Resources/licenses/liboni.LICENSE"
 cp "$root/vendor/stb/LICENSE" "$app/Contents/Resources/licenses/stb.LICENSE"
+cp "$root/vendor/master8/LICENSE" "$app/Contents/Resources/licenses/master8.LICENSE"
 cp "$root/packaging/icon/ICON-CREDITS.md" "$app/Contents/Resources/licenses/ICON-CREDITS.md"
 
 codesign --force -s - "$app/Contents/MacOS/dimna-headless"
