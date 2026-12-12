@@ -436,9 +436,10 @@ fn checkComplete(gpa: std.mem.Allocator, rec: *const Recording, c: Checked, sum:
     defer gpa.free(lines);
     if (lines.len < 2) return failure("events.tsv has {d} lines", .{lines.len});
     var buf: [64]u8 = undefined;
-    // One `start`, at the first sample. Not necessarily the first line: an event queued
-    // before the first block arrives is written as soon as it is drained, before `start`
-    // (seen in the events test; the format does not promise an order of lines).
+    // The lines in the order of their samples, never going back.
+    try checkEventOrder(lines);
+    // One `start`, at the first sample. Not necessarily the first line: an event of an
+    // earlier sample, queued before the first block arrived, comes before it.
     const start_line = try std.fmt.bufPrint(&buf, "{d}\tstart\t", .{c.first});
     var starts: usize = 0;
     for (lines) |l| {
@@ -830,6 +831,82 @@ fn failureScenario(root: []const u8) !void {
     try testing.expectEqual(@as(u64, 0), c.gaps);
     try checkTtl(&rec, false);
     if (rec.hasFinal()) return failure("a failed recording has [final]", .{});
+}
+
+/// events.tsv's lines never go back in sample.
+fn checkEventOrder(lines: []const []const u8) !void {
+    var last: i64 = std.math.minInt(i64);
+    for (lines) |l| {
+        const tab = std.mem.indexOfScalar(u8, l, '\t') orelse return failure("events.tsv line without a tab: '{s}'", .{l});
+        const sample = try std.fmt.parseInt(i64, l[0..tab], 10);
+        if (sample < last) {
+            for (lines) |x| std.debug.print("  events.tsv: {s}\n", .{x});
+            return failure("events.tsv goes back from sample {d} to {d}", .{ last, sample });
+        }
+        last = sample;
+    }
+}
+
+test "recorder: events.tsv is in sample order though lines come out of it: a scale line before the amplifier's line of an earlier sample, a note stamped earlier than lines already queued, and from both queues" {
+    const gpa = testing.allocator;
+    const tmp = try TmpRoot.init("events-order");
+    defer tmp.deinit();
+    var ring = try BlockRing.init(gpa, ring_slots, nch, bs);
+    defer ring.deinit(gpa);
+    const evq = try gpa.create(events.EventQueue);
+    defer gpa.destroy(evq);
+    evq.* = .{};
+    const notes = try gpa.create(events.EventQueue);
+    defer gpa.destroy(notes);
+    notes.* = .{};
+    const r = try Recorder.create(gpa, testing.io, &ring, tmp.path(), testInfo());
+    const path = try dupePath(gpa, r);
+    defer gpa.free(path);
+    r.events_in = evq;
+    r.notes_in = notes;
+    try r.start();
+    var s: i64 = 0;
+    for (0..3000) |k| {
+        if (k == 100) {
+            // As the acquisition thread pushes them for one set of the gain: the scale
+            // lines at the sample they hold from, then the amplifier's line at the
+            // sample being read when it arrived, which is earlier.
+            try testing.expect(evq.push(.init(s + 506, "scale", "channel=Im1 per_volt=400 was=2000 units=pA from=amplifier", .{})));
+            try testing.expect(evq.push(.init(s + 506, "scale", "channel=Vcmd1 per_volt=20 was=20 units=mV from=amplifier", .{})));
+            try testing.expect(evq.push(.init(s, "multiclamp", "ch1 set primary_gain 1 -> 5 (by dimna)", .{})));
+        }
+        // A note stamped a little before lines already queued, as the window stamps it.
+        if (k == 101) try testing.expect(notes.push(.init(s - 300, "note", "late note", .{})));
+        if (k == 150) try testing.expect(evq.push(.init(s + 3000, "protocol", "completed run=1 sweeps=3", .{})));
+        if (k == 151) try testing.expect(evq.push(.init(s, "protocol", "sweep run=1 sweep=3 of=3", .{})));
+        if (k == 2900) try testing.expect(notes.push(.init(s, "note", "held", .{})));
+        try produce(&ring, s, bs);
+        s += bs;
+    }
+    try caughtUp(r);
+    // While recording: the lines two seconds behind the samples are written, in order,
+    // and the newer one is still held.
+    {
+        const now = try readFile(gpa, path, "events.tsv");
+        defer gpa.free(now);
+        try testing.expect(std.mem.indexOf(u8, now, "completed run=1") != null);
+        try testing.expect(std.mem.indexOf(u8, now, "\tnote\theld") == null);
+    }
+    const sum = try stop(r);
+    var rec = try Recording.load(gpa, path);
+    defer rec.deinit();
+    const c = try checkIndexed(&rec);
+    try checkComplete(gpa, &rec, c, sum);
+    const lines = try rec.eventLines(gpa);
+    defer gpa.free(lines);
+    // start, the three of the set, the note, the two protocol lines, the later note, stop.
+    try testing.expectEqual(9, lines.len);
+    var b: [3][96]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&b[0], "{d}\tnote\tlate note", .{101 * bs - 300}), lines[1]);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&b[1], "{d}\tmulticlamp\tch1 set primary_gain 1 -> 5 (by dimna)", .{100 * bs}), lines[2]);
+    // Of one sample, in the order they came.
+    try testing.expect(std.mem.indexOf(u8, lines[3], "channel=Im1") != null and std.mem.indexOf(u8, lines[4], "channel=Vcmd1") != null);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&b[2], "{d}\tprotocol\tcompleted run=1 sweeps=3", .{150 * bs + 3000}), lines[6]);
 }
 
 test "recorder: events from both queues land in events.tsv with their samples" {

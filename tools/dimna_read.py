@@ -397,7 +397,10 @@ def event_words(text):
 
 
 def read_events(path):
-    """events.tsv as a list of (sample, kind, text); [] if the file is missing."""
+    """events.tsv as a list of (sample, kind, text) in the order of their samples (those
+    of one sample in the file's order); [] if the file is missing. dimna writes the
+    lines in that order; a recording made before it did, or a line that came more than
+    two seconds late, is put in its place here."""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except FileNotFoundError:
@@ -407,6 +410,7 @@ def read_events(path):
         f = line.split("\t", 2)
         if len(f) >= 2:
             out.append((int(f[0]), f[1], f[2] if len(f) > 2 else ""))
+    out.sort(key=lambda e: e[0])
     return out
 
 

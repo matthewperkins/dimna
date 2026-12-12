@@ -452,10 +452,17 @@ test "a gain set from dimna during a recording: its line, a scale line at its sa
     defer gpa.free(ev);
     var set_line: ?i64 = null;
     var scale_line: ?i64 = null;
+    var last: i64 = std.math.minInt(i64);
     var it = std.mem.tokenizeScalar(u8, ev, '\n');
     while (it.next()) |line| {
         var cols = std.mem.splitScalar(u8, line, '\t');
         const sample = std.fmt.parseInt(i64, cols.first(), 10) catch continue;
+        // The lines in sample order: the scale line came first, with the later sample.
+        testing.expect(sample >= last) catch |e| {
+            std.debug.print("events.tsv goes back in sample:\n{s}\n", .{ev});
+            return e;
+        };
+        last = sample;
         const kind = cols.next().?;
         const text = cols.next().?;
         if (std.mem.eql(u8, kind, "multiclamp")) {

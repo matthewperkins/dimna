@@ -178,6 +178,13 @@ pub const Stats = struct {
 const chunk_seconds = 0.1;
 const sync_ms = 1000;
 const max_pending_edges = 1 << 16;
+/// events.tsv lines are held until the samples recorded are this many seconds past
+/// them, and then written in sample order: a line can come up to that late. The latest
+/// seen are the acquisition thread's, a block or a fetch of the 1401 after their
+/// sample, and a note's, stamped with the newest sample the window drew.
+const event_hold_s = 2.0;
+/// The most lines held at once; more, and the earliest is written at once.
+const max_held_events = 1024;
 
 /// Makes `<root>/current` a link to the session folder `name`, replacing an older link in
 /// one step (a link under a temporary name, renamed over it). Best effort: a recording is
@@ -240,6 +247,15 @@ pub const Recorder = struct {
     events_in: ?*events.EventQueue = null,
     /// Notes typed by the user (from the display thread), written to events.tsv too.
     notes_in: ?*events.EventQueue = null,
+    /// events.tsv lines not yet written, in the order they came: held until the samples
+    /// recorded are `event_hold_s` past them, then written in the order of their
+    /// samples (`writeHeld`), so that the file's lines never go back in sample.
+    held: []events.Event,
+    held_len: usize = 0,
+    /// The sample of the last line written; and whether a line that came too late to
+    /// be put in its place was logged.
+    written_sample: i64 = std.math.minInt(i64),
+    late_logged: bool = false,
     /// events.tsv lines written that change a value of [settings] (for [final]).
     settings_events: SettingsEvents = .{},
     /// The protocols run during the recording, from their events.tsv lines (for meta.toml).
@@ -354,6 +370,8 @@ pub const Recorder = struct {
         errdefer gpa.free(edge_words);
         const adc_copy = try gpa.dupe(types.AdcChannel, info.layout.adc_channels);
         errdefer gpa.free(adc_copy);
+        const held = try gpa.alloc(events.Event, max_held_events);
+        errdefer gpa.free(held);
         var own_info = info;
         own_info.layout.adc_channels = adc_copy;
 
@@ -377,6 +395,7 @@ pub const Recorder = struct {
             .pending_index = pending_index,
             .edge_samples = edge_samples,
             .edge_words = edge_words,
+            .held = held,
             .wall_offset_ns = Io.Clock.real.now(io).nanoseconds - Io.Clock.awake.now(io).nanoseconds,
             .last_sync = Io.Clock.awake.now(io),
         };
@@ -477,6 +496,7 @@ pub const Recorder = struct {
         self.dir.close(self.io);
         const gpa = self.gpa;
         gpa.free(self.chunk);
+        gpa.free(self.held);
         gpa.free(self.pending_index);
         gpa.free(self.edge_samples);
         gpa.free(self.edge_words);
@@ -493,6 +513,8 @@ pub const Recorder = struct {
     fn run(self: *Recorder) void {
         defer self.done.store(true, .release);
         self.loop() catch |e| {
+            // What was held is written if it can be (the files may be what failed).
+            self.writeHeld(null) catch {};
             self.failure = e;
             log.err("recording FAILED ({t}); acquisition continues, recording stopped at {s}", .{ e, self.path });
             self.ring.detach(self.consumer);
@@ -518,6 +540,7 @@ pub const Recorder = struct {
                 if (self.sinceSyncMs() >= sync_ms) try self.sync();
             }
             try self.drainEvents();
+            try self.writeHeld(self.last_sample_end - self.holdSamples());
             if (end) |e| {
                 if (self.ring.position(self.consumer) == e) break;
             }
@@ -527,6 +550,7 @@ pub const Recorder = struct {
         try self.flushChunk();
         try self.drainEvents();
         try self.event(self.last_sample_end, "stop", self.stopReason());
+        try self.writeHeld(null);
         try self.sync();
         try self.writeMeta(self.last_sample_end);
         try self.syncDir();
@@ -684,8 +708,64 @@ pub const Recorder = struct {
         }
     }
 
-    /// Appends an event line. Tabs and newlines in `text` become spaces.
+    /// An event line for events.tsv: held, and written in the order of the samples
+    /// (`writeHeld`). Tabs and newlines in `text` become spaces. A line can come later
+    /// than one with a larger sample: the acquisition thread writes a change of a scale
+    /// at the sample it holds from, and the amplifier's line about the same change at
+    /// the sample being read when it arrived, which is earlier (on the rig 329905 came
+    /// before 329399).
     pub fn event(self: *Recorder, sample: i64, kind: []const u8, text: []const u8) !void {
+        // Full (some hundreds of lines in two seconds): the earliest goes out now.
+        if (self.held_len == self.held.len) try self.writeEarliest();
+        self.held[self.held_len] = .init(sample, kind, "{s}", .{text});
+        self.held_len += 1;
+    }
+
+    /// How many samples a line is held behind the last sample recorded.
+    fn holdSamples(self: *const Recorder) i64 {
+        return @intFromFloat(@ceil(event_hold_s * @max(self.info.layout.sample_rate, 1)));
+    }
+
+    /// Writes the held lines whose sample is at most `upto` (null: all of them), in the
+    /// order of their samples, those of one sample in the order they came. A line
+    /// earlier than one already written (it came more than `event_hold_s` late) is
+    /// written all the same, at once, and the log says so once.
+    fn writeHeld(self: *Recorder, upto: ?i64) !void {
+        while (self.held_len > 0) {
+            const i = self.earliestHeld();
+            if (upto) |u| if (self.held[i].sample > u) return;
+            try self.writeHeldAt(i);
+        }
+    }
+
+    fn writeEarliest(self: *Recorder) !void {
+        if (self.held_len > 0) try self.writeHeldAt(self.earliestHeld());
+    }
+
+    /// The held line with the smallest sample; of several, the first that came.
+    fn earliestHeld(self: *const Recorder) usize {
+        var best: usize = 0;
+        for (self.held[0..self.held_len], 0..) |*e, i| {
+            if (e.sample < self.held[best].sample) best = i;
+        }
+        return best;
+    }
+
+    fn writeHeldAt(self: *Recorder, i: usize) !void {
+        const e = self.held[i];
+        // Kept in the order they came: the rest move up.
+        std.mem.copyForwards(events.Event, self.held[i .. self.held_len - 1], self.held[i + 1 .. self.held_len]);
+        self.held_len -= 1;
+        if (e.sample < self.written_sample and !self.late_logged) {
+            self.late_logged = true;
+            log.warn("events.tsv: a {s} line at sample {d} came after one at {d} was written: it is out of sample order (readers sort by sample)", .{ e.kind(), e.sample, self.written_sample });
+        }
+        self.written_sample = @max(self.written_sample, e.sample);
+        try self.writeEvent(e.sample, e.kind(), e.text());
+    }
+
+    /// Appends an event line now. Tabs and newlines in `text` become spaces.
+    fn writeEvent(self: *Recorder, sample: i64, kind: []const u8, text: []const u8) !void {
         var buf: [1024]u8 = undefined;
         var w: Io.Writer = .fixed(&buf);
         try w.print("{d}\t{s}\t", .{ sample, kind });
