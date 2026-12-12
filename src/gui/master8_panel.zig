@@ -416,7 +416,7 @@ pub const Panel = struct {
         if (ui.heading("Master-8", self.shown) and f.live) self.fold = if (self.shown) .closed else .open;
         ui.indent = self.heading_box[2] + 6;
         if (s.link == .lost) {
-            ui.text(std.fmt.bufPrint(&text, "not answering since {s}: as last read", .{&s.lost_at}) catch "", theme.text_warn);
+            ui.text(std.fmt.bufPrint(&text, "not answering since {s}{s}", .{ &s.lost_at, if (self.shown) ": as last read" else "" }) catch "", theme.text_warn);
         } else if (self.shown) {
             ui.text(std.fmt.bufPrint(&text, "paradigm {d}, read at {s}", .{ s.paradigm.number, &s.read_at }) catch "", theme.text_dim);
         } else {
