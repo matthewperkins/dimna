@@ -271,6 +271,24 @@ fn holdMeterTolerance(holding_mv: f64) f64 {
 }
 const hold_meter_s = 3.0;
 
+/// What is known of the amplifier's holding while a family was played.
+pub const FamilyHold = union(enum) {
+    /// Not known when the run began: no amplifier, not answering, not in voltage clamp,
+    /// or the scale of its holding not read.
+    unknown,
+    /// The holding from the first sweep to the last, in mV.
+    known: f64,
+    /// It was seen to change while the family played, or within `family_hold_after_s`
+    /// of its end: from, to.
+    changed: [2]f64,
+    /// The amplifier stopped answering, or left voltage clamp, while the family played.
+    lost,
+};
+/// For so long after a family ends a change of the holding is taken to have been made
+/// while it played: the amplifier is read about once a second, and its change seen up
+/// to two seconds late.
+const family_hold_after_s = 2.5;
+
 /// A protocol's values as changed in the window: the file they belong to, the values,
 /// and the file's own when the first of them was changed.
 pub const ProtoEdit = struct {
@@ -377,6 +395,8 @@ pub const Patch = struct {
     hold_differs_since: ?i64 = null,
     hold_differs: bool = false,
     hold_logged: bool = false,
+    /// The amplifier's holding while the family shown was played (`FamilyHold`).
+    family_hold: FamilyHold = .unknown,
 
     /// The last measurement; null before the first.
     result: ?testpulse.Result = null,
@@ -887,7 +907,45 @@ pub const Patch = struct {
     pub fn setAmplifier(self: *Patch, snap: *const mc_poll.Snapshot, expect: *const mc_poll.Expect) void {
         self.amp = snap.*;
         self.amp_expect = expect.*;
+        // The holding while a family plays, and for a little after it (the amplifier is
+        // read about once a second): one that moves, an amplifier that goes silent or
+        // leaves voltage clamp, and the family's levels are no longer known as
+        // potentials.
+        if (self.family != null and self.proto.run == self.family_run and self.familyHoldWatched()) switch (self.family_hold) {
+            .known => |was| if (self.holdingNow()) |now| {
+                if (@abs(now - was) > 0.05) {
+                    self.family_hold = .{ .changed = .{ was, now } };
+                    log.warn("the amplifier's holding changed while protocol \"{s}\" played: {d} mV to {d} mV. Its sweeps are shown as the command, from the holding", .{ self.family_p.name(), was, now });
+                }
+            } else {
+                self.family_hold = .lost;
+            },
+            .changed => |c| if (self.holdingNow()) |now| {
+                self.family_hold = .{ .changed = .{ c[0], now } };
+            },
+            .unknown, .lost => {},
+        };
         self.checkHoldMeter();
+    }
+
+    /// The family shown is being played, or ended less than `family_hold_after_s` ago:
+    /// a change of the holding seen now may have been made while it played.
+    fn familyHoldWatched(self: *const Patch) bool {
+        return switch (self.proto.state) {
+            .running => true,
+            .completed, .stopped => @as(f64, @floatFromInt(self.next - self.proto.ended)) < family_hold_after_s * self.o.sample_rate,
+            .idle, .refused => false,
+        };
+    }
+
+    /// What the sweeps' levels are, in mV at the cell, as the sweeps' screen and the
+    /// plot of the family show them: the command alone, or the command and the holding
+    /// it was played from (`FamilyHold.known`).
+    pub fn familyHoldingMv(self: *const Patch) ?f64 {
+        return switch (self.family_hold) {
+            .known => |h| h,
+            .unknown, .changed, .lost => null,
+        };
     }
 
     /// The amplifier's holding potential in mV, to a tenth: while it answers, is in
@@ -1294,6 +1352,8 @@ pub const Patch = struct {
                     self.grab = null;
                     self.dropFamily();
                     self.family_run = st.run;
+                    // The holding this family is played from: as the amplifier has it now.
+                    self.family_hold = if (self.holdingNow()) |h| .{ .known = h } else .unknown;
                     self.highlight = null;
                     self.view = .steps;
                     self.makeFamily(st) catch |e| self.proto_message.set("the sweeps cannot be shown ({t}); the run goes on", .{e});
@@ -2885,17 +2945,24 @@ pub const Patch = struct {
             std.fmt.bufPrint(&buf, "{d} pA/div", .{half / 4}) catch "";
         x = batch.label(x, r[1] + 5, scale_text, theme.text_dim) + 8;
         if (begun > 0) _ = batch.label(x, r[1] + 5, std.fmt.bufPrint(&buf, "{d} of {d} sweeps", .{ begun, fam.sweeps.len }) catch "", theme.text_dim);
+        // The levels: the potential the cell was held at, the command and the holding
+        // together, where the holding is known for the whole family; else the command
+        // alone, from the holding, and said so.
+        const hold_mv = self.familyHoldingMv();
+        var level_end: f32 = c[0];
         if (shown) |sw| {
             const sweep = &fam.sweeps[sw];
             const level = self.family_p.levelMv(sw);
+            var lv: [48]u8 = undefined;
+            const level_text = levelText(&lv, level, hold_mv);
             const text = if (sweep.measured)
-                std.fmt.bufPrint(&buf, "sweep {d}: {s}{d} mV, {d:.1} pA", .{ sw + 1, plus(level), level, unsigned0(sweep.steady_pa, 0.05) }) catch ""
+                std.fmt.bufPrint(&buf, "sweep {d}: {s}, {d:.1} pA", .{ sw + 1, level_text, unsigned0(sweep.steady_pa, 0.05) }) catch ""
             else
-                std.fmt.bufPrint(&buf, "sweep {d}: {s}{d} mV{s}", .{ sw + 1, plus(level), level, if (sweep.broken) ", samples missing" else "" }) catch "";
+                std.fmt.bufPrint(&buf, "sweep {d}: {s}{s}", .{ sw + 1, level_text, if (sweep.broken) ", samples missing" else "" }) catch "";
             _ = batch.label(r[0] + 10, r[1] + line_h + 9, text, theme.text_bright);
             // At the step's start; with that out of view, after the panel's title.
             const level_x = if (edge_frac >= 0 and edge_frac < 0.9) x_edge + 8 else c[0] + 10 + batch.font.width(self.nameOf(1)) + 12;
-            _ = batch.label(level_x, c[1] + 5, std.fmt.bufPrint(&buf, "{s}{d} mV", .{ plus(level), level }) catch "", theme.text_bright);
+            level_end = batch.label(level_x, c[1] + 5, levelText(&lv, level, hold_mv), theme.text_bright);
         }
         const y_axis = r[1] + r[3] - line_h - 3;
         if (!zoomed) {
@@ -2961,9 +3028,33 @@ pub const Patch = struct {
             batch.rect(tx - 4, r[1] + 2 * line_h + 16, text_w + 8, line_h + 6, theme.zoom_label_back);
             _ = batch.label(tx, r[1] + 2 * line_h + 19, says, theme.text_bright);
         }
-        const cx = batch.label(c[0] + 10, c[1] + 5, self.nameOf(1), theme.text_bright) + 8;
-        if (cx + 380 < x_edge and edge_frac >= 0) _ = batch.label(cx, c[1] + 5, "command at the cell", theme.text_dim);
-        _ = batch.label(c[0] + 10, cview.y(0) - line_h - 2, "0 mV", theme.text_dim);
+        const name_end = batch.label(c[0] + 10, c[1] + 5, self.nameOf(1), theme.text_bright);
+        // What the command's levels are, at its top right: always said, in full where
+        // it fits beside the name and the bright sweep's level.
+        var says_buf: [160]u8 = undefined;
+        const says = self.familyLevelsSay(&says_buf, false);
+        const short = self.familyLevelsSay(&buf, true);
+        const caption_room = c[0] + c[2] - 10 - (@max(name_end, level_end) + 20);
+        const what = if (batch.font.width(says) <= caption_room) says else short;
+        _ = batch.label(c[0] + c[2] - batch.font.width(what) - 10, c[1] + 5, what, if (hold_mv == null and self.family_hold != .unknown) theme.text_warn else theme.text_dim);
+        // The holding's level, where the command is 0.
+        var zero_buf: [48]u8 = undefined;
+        _ = batch.label(c[0] + 10, cview.y(0) - line_h - 2, if (hold_mv) |h| levelText(&zero_buf, 0, h) else "0 mV", theme.text_dim);
+    }
+
+    /// What the levels of the family shown are, for the sweeps' screen: the potential
+    /// at the cell (command and holding), or the command from the holding and why.
+    /// `short`: in a few words, for a narrow panel.
+    fn familyLevelsSay(self: *const Patch, buf: []u8, short: bool) []const u8 {
+        return switch (self.family_hold) {
+            .known => |h| std.fmt.bufPrint(buf, "{s}{s}{d} mV)", .{ if (short) "V (cmd + holding " else "V at the cell (command + holding ", plus(h), h }) catch "",
+            .unknown => if (short) "command, from the holding" else "command, from the holding (the holding is not known)",
+            .changed => |c| if (short)
+                "command: the holding changed"
+            else
+                std.fmt.bufPrint(buf, "command, from the holding (it changed in the run: {d} to {d} mV)", .{ c[0], c[1] }) catch "",
+            .lost => if (short) "command: holding not known" else "command, from the holding (the amplifier went silent or left VC in the run)",
+        };
     }
 
     /// What has come of sweep `k` (its current in pA, or its command in mV) within the
@@ -3271,6 +3362,16 @@ pub const Patch = struct {
             if (by == 0 and !running and ui.wheel != 0 and inBox(.{ row_x, ui.y, ui.x - row_x, line_h + 8 }, .{ ui.mouse_x, ui.mouse_y })) by = if (ui.wheel < 0) 1 else -1;
             ui.x += 8;
             if (by != 0) self.stepField(fd.f, by, self.shift_held);
+            if (fd.f == .first_mv) if (self.holdingNow()) |h| {
+                // The levels are the command, from the holding: what they come to at the
+                // cell with the amplifier's holding as it is now. (Without it, nothing
+                // more is said here: the levels are from the holding, as ever.)
+                const last = w.first_mv + @as(f64, @floatFromInt(w.count -| 1)) * w.step_mv;
+                var a: [48]u8 = undefined;
+                var b: [48]u8 = undefined;
+                ui.text(std.fmt.bufPrint(&text, "at the cell {s} to {s} (holding {d} mV)", .{ levelText(&a, w.first_mv, h), levelText(&b, last, h), h }) catch "", theme.text_dim);
+                ui.newline();
+            };
             if (fd.f == .interval_ms) {
                 // The interval is from one step's start to the next one's: what that
                 // leaves between steps is said beside it.
@@ -3341,8 +3442,12 @@ pub const Patch = struct {
             batch.rect(at[0] - half, at[1] - half, 2 * half, 2 * half, if (bright) theme.text_bright else colour);
         }
         y += h + 2;
-        _ = batch.label(x0, y, std.fmt.bufPrint(&buf, "{s}{d} mV", .{ plus(mv[0]), mv[0] }) catch "", theme.text_dim);
-        const right_text = std.fmt.bufPrint(&buf, "{s}{d} mV", .{ plus(mv[1]), mv[1] }) catch "";
+        // The ends of the steps: as potentials at the cell where the holding is known
+        // ("V"), else as the command ("cmd").
+        const hold_mv = self.familyHoldingMv();
+        var lv: [48]u8 = undefined;
+        _ = batch.label(x0, y, std.fmt.bufPrint(&buf, "{s} {s}", .{ if (hold_mv != null) "V" else "cmd", levelText(&lv, mv[0], hold_mv) }) catch "", theme.text_dim);
+        const right_text = levelText(&lv, mv[1], hold_mv);
         _ = batch.label(x0 + w - batch.font.width(right_text), y, right_text, theme.text_dim);
         const mid_text = std.fmt.bufPrint(&buf, "steady current, {d:.1} to {d:.1} pA", .{ unsigned0(pa[0], 0.05), unsigned0(pa[1], 0.05) }) catch "";
         _ = batch.label(x0 + (w - batch.font.width(mid_text)) / 2, y, mid_text, theme.text_dim);
@@ -3877,6 +3982,13 @@ fn overlayText(buf: []u8, shown: usize, kept: usize) []const u8 {
 }
 
 /// "+" before a number that is above 0, so that a step's sign is always written.
+/// A level of a family as the sweeps' screen writes it: with the holding known, the
+/// potential at the cell ("-74 mV"); without, the command from the holding ("-4 mV").
+fn levelText(buf: []u8, command_mv: f64, holding_mv: ?f64) []const u8 {
+    const v = if (holding_mv) |h| @round((command_mv + h) * 1000) / 1000 else command_mv;
+    return std.fmt.bufPrint(buf, "{s}{d} mV", .{ if (holding_mv == null) plus(v) else "", v }) catch "";
+}
+
 fn plus(v: f64) []const u8 {
     return if (v > 0) "+" else "";
 }
@@ -8064,6 +8176,118 @@ test "the holding potential beside it: the amplifier's, plainly not known withou
     try TestRig.expectHas(text, "-1.0");
     try TestRig.expectHas(text, "mV");
     try TestRig.expectHas(text, "holding (current clamp)");
+    testing.allocator.free(text);
+    try testing.expectEqual(0, amp.fake.not_questions);
+}
+
+test "the family's levels as the potential the cell sees: the command and the holding together while the amplifier answers in voltage clamp; the command alone, said so, without it or when the holding changes in the run" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    testing.allocator.free(rig.vertices);
+    rig.vertices = try testing.allocator.alloc(font.Vertex, display_mod.patch_text_vertices);
+    rig.cell = .{ .rm = 500, .noise = 1 };
+    const p = &rig.patch;
+    p.on = false;
+    rig.step = 0;
+    try rig.useProtocols(&.{.{ "iv-steps.toml", protocol.example }});
+
+    // No amplifier: the command, as before, and said to be the command.
+    rig.feed(0.3);
+    p.runProtocol();
+    rig.takeProtocol();
+    rig.feed(6.0);
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    try testing.expect(p.family_hold == .unknown and p.familyHoldingMv() == null);
+    var text = try rig.draw();
+    try TestRig.expectHas(text, "command, from the holding (the holding is not known)");
+    try TestRig.expectSays(text, "sweep 11: +10 mV, ");
+    try TestRig.expectHas(text, "cmd -10 mV");
+    try TestRig.expectHas(text, "+10 mV");
+    try TestRig.expectHas(text, "0 mV");
+    try testing.expect(!TestRig.says(text, "at the cell -"));
+    testing.allocator.free(text);
+
+    // The amplifier at -70 mV in voltage clamp: the values say what they come to at
+    // the cell, and are still the command (what the file holds, and what is edited).
+    var amp: AmpRig = .{};
+    amp.init();
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-70));
+    while (!p.amp.answering()) amp.step(p);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "at the cell -80 mV to -60 mV (holding -70 mV)");
+    try TestRig.expectHas(text, "-10 mV");
+    testing.allocator.free(text);
+    // Played from it: the levels are potentials at the cell, and labelled so.
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..12) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    try testing.expectEqual(@as(?f64, -70), p.familyHoldingMv());
+    text = try rig.draw();
+    try TestRig.expectHas(text, "V at the cell (command + holding -70 mV)");
+    try TestRig.expectSays(text, "sweep 11: -60 mV, ");
+    try TestRig.expectHas(text, "-60 mV");
+    try TestRig.expectHas(text, "-70 mV");
+    try TestRig.expectHas(text, "V -80 mV");
+    try testing.expect(!TestRig.has(text, "+10 mV"));
+    testing.allocator.free(text);
+    // , and . go through the sweeps: each its own potential.
+    p.stepHighlight(-1);
+    text = try rig.draw();
+    try TestRig.expectSays(text, "sweep 10: -62 mV, ");
+    testing.allocator.free(text);
+
+    // The holding changed while a family played (as if at Commander): from then on
+    // that family is shown as the command, and why.
+    p.runProtocol();
+    rig.takeProtocol();
+    rig.feed(1.5);
+    amp.step(p);
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-80));
+    for (0..10) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try testing.expectEqual(protocol.State.completed, p.proto.state);
+    try testing.expect(p.family_hold == .changed and p.familyHoldingMv() == null);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "command, from the holding (it changed in the run: -70 to -80 mV)");
+    try TestRig.expectSays(text, "sweep 11: +10 mV, ");
+    try TestRig.expectHas(text, "cmd -10 mV");
+    // The values as they would be played now.
+    try TestRig.expectHas(text, "at the cell -90 mV to -70 mV (holding -80 mV)");
+    testing.allocator.free(text);
+
+    // A change well after a family is over is not put on it.
+    p.runProtocol();
+    rig.takeProtocol();
+    for (0..12) |_| {
+        rig.feed(0.5);
+        amp.step(p);
+    }
+    try testing.expectEqual(@as(?f64, -80), p.familyHoldingMv());
+    rig.feed(3.0);
+    amp.fake.setInt("<I1A?>", dimna.multiclamp_fake.FakeAmp.holdingCode(-60));
+    amp.step(p);
+    rig.feed(0.5);
+    amp.step(p);
+    try testing.expectEqual(@as(?f64, -80), p.familyHoldingMv());
+
+    // The amplifier silent during a family: not known from then on.
+    p.runProtocol();
+    rig.takeProtocol();
+    rig.feed(1.0);
+    amp.step(p);
+    amp.fake.present = false;
+    amp.step(p);
+    rig.feed(5.0);
+    try testing.expect(p.family_hold == .lost);
+    text = try rig.draw();
+    try TestRig.expectHas(text, "command, from the holding (the amplifier went silent or left VC in the run)");
     testing.allocator.free(text);
     try testing.expectEqual(0, amp.fake.not_questions);
 }
