@@ -648,6 +648,9 @@ pub const Sweep = struct {
     /// A sample of it never came (a gap): it is not measured.
     broken: bool = false,
     measured: bool = false,
+    /// `baseline_pa` is known: from the sample the step is played on, before the step
+    /// is over (the holding current while a family runs; gui/patch.zig).
+    baseline_known: bool = false,
     /// The step asked for, in mV at the cell.
     level_mv: f64 = 0,
     /// The current before the step (the second half of the time before it), the steady
@@ -747,6 +750,12 @@ pub const Family = struct {
             self.cur[k * len + off] = c;
             self.cmd[k * len + off] = frames[i * self.channels + self.command_index];
             s.filled += 1;
+            if (s.filled == self.t.pre and self.t.pre >= 2 and !s.broken) {
+                // The time before the step is all there: its second half, as `measure`
+                // takes it again when the step is over.
+                s.baseline_pa = mean(self.current(k)[self.t.pre / 2 .. self.t.pre]) * self.pa_per_count;
+                s.baseline_known = true;
+            }
             if (s.filled == self.t.pre + self.t.step and !s.broken) {
                 self.measure(k);
                 measured += 1;
@@ -1118,6 +1127,10 @@ test "a family: every sweep cut at its start, the steady currents measured, and 
         }
         measured += fam.feed(n, &block);
         n += 64;
+        // A sweep's current before its step is known as soon as its step begins.
+        if (n > start + 464 and n < start + 2000) try testing.expect(fam.sweeps[0].baseline_known and !fam.sweeps[0].measured);
+        if (n > start + 464 and n < start + 2000) try testing.expectApproxEqAbs(3.0, fam.sweeps[0].baseline_pa, 0.01);
+        if (n < start + 400) try testing.expect(!fam.sweeps[0].baseline_known);
     }
     try testing.expectEqual(11, measured);
     try testing.expectEqual(11, fam.begun);
@@ -1142,7 +1155,7 @@ test "a family: every sweep cut at its start, the steady currents measured, and 
     @memset(&block, 0);
     _ = gap.feed(0, &block);
     _ = gap.feed(128, &block);
-    try testing.expect(gap.sweeps[0].broken and gap.sweeps[0].filled == 64);
+    try testing.expect(gap.sweeps[0].broken and gap.sweeps[0].filled == 64 and !gap.sweeps[0].baseline_known);
     try testing.expect(gap.fit() == null);
 }
 
